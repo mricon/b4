@@ -895,6 +895,61 @@ def test_make_reply_me_too_never_keeps_us_as_addressee() -> None:
     assert tos == ['list@example.com', 'Test@example.com']
 
 
+_AM_EXAMPLE = str(
+    pathlib.Path(b4.__file__).parent / 'templates' / 'thanks-am-template.example'
+)
+_SUBSET_LINE = 'Only the patches listed below were applied.\n'
+
+
+@pytest.mark.parametrize(
+    'am_template,thanks_line',
+    [
+        pytest.param(None, 'Applied, thanks!\n', id='default'),
+        pytest.param(_AM_EXAMPLE, 'Applied to master, thanks!\n', id='example'),
+    ],
+)
+@pytest.mark.parametrize(
+    'cherrypick,subject,between',
+    [
+        pytest.param(False, 'Re: [PATCH] frobnicate', '\n', id='full'),
+        pytest.param(
+            True,
+            'Re: (subset) [PATCH] frobnicate',
+            '\n' + _SUBSET_LINE + '\n',
+            id='subset',
+        ),
+    ],
+)
+def test_generate_am_thanks_subset(
+    am_template: Optional[str],
+    thanks_line: str,
+    cherrypick: bool,
+    subject: str,
+    between: str,
+) -> None:
+    """A partial pickup says so in the body, because threaded views often
+    show only the first subject of a thread. The line has a blank line on
+    each side, and a full take keeps exactly one blank line before the
+    summary in both shipped templates."""
+    jsondata = _am_jsondata('0123456789abcdef0123456789abcdef01234567')
+    jsondata['cherrypick'] = cherrypick
+    target = b4.ty.ThanksTarget(
+        branch='master',
+        treename='local tree',
+        cidmask=None,
+        checkrepo=None,
+        am_template=am_template,
+        pr_template=None,
+    )
+    cmdargs = mock.Mock(metoo=False, since=None)
+
+    msg = b4.ty.generate_am_thanks(None, jsondata, 'master', cmdargs, target=target)
+
+    assert msg['Subject'] == subject
+    body = msg.get_content()
+    assert thanks_line + between + '[1/1] frobnicate\n' in body
+
+
 def test_queue_message_check_headers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:

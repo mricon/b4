@@ -23,7 +23,9 @@ ${quote}
 #   b4-check-repo = https://git.kernel.org/pub/scm/linux/kernel/git/uname/sound.git
 #   b4-commit-url-mask = https://git.kernel.org/uname/sound/c/%.8s
 Applied to ${branch}, thanks!
-
+# When only some patches of a series were applied, ${subset} adds a line
+# saying so; otherwise it is empty. Keep it on a line of its own.
+${subset}
 # for patch series, the summary is a list of each patch with a link
 # to the commit id in your tree. b4 builds these links itself for trees
 # on git.kernel.org, github.com and gitlab.com; for other hosts, set

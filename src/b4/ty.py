@@ -48,7 +48,7 @@ On ${sentdate}, ${fromname} wrote:
 ${quote}
 
 Applied, thanks!
-
+${subset}
 ${summary}
 
 Best regards,
@@ -505,6 +505,12 @@ def generate_am_thanks(
         else:
             slines.append('%s%s' % (' ' * len(prefix), cidmask % cid))
     jsondata['summary'] = '\n'.join(slines)
+    # Threaded views often show only the first subject, so the "(subset)"
+    # tag alone is easy to miss
+    if jsondata.get('cherrypick'):
+        jsondata['subset'] = '\nOnly the patches listed below were applied.\n'
+    else:
+        jsondata['subset'] = ''
     if nomatch == len(commits):
         logger.critical(
             '  WARNING: None of the patches matched for: %s', jsondata['subject']

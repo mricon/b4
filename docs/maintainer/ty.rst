@@ -127,6 +127,15 @@ can specify the path to the template to use via the
 :term:`b4.thanks-am-template` and :term:`b4.thanks-pr-template` configuration
 parameters. See :ref:`ty_settings` for details.
 
+When you apply only some patches of a series, the subject of the
+thank-you message starts with ``(subset)``. The ``${subset}`` variable
+also says it in the message body, because mail clients that group
+threads often show only the first subject. For a partial pickup it
+holds one line with a blank line above and below it. Otherwise it is
+empty, so put it on a line of its own.
+The default template already uses it. If you made your own template from
+an older example, add ``${subset}`` to it to get this line.
+
 Optional flags
 --------------
 ``-g GITDIR, --gitdir GITDIR``
