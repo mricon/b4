@@ -18,6 +18,19 @@ specific options, for example::
 
     b4 --config b4.midmask=https://some.host/%s
 
+.. _config_file_paths:
+
+File paths
+~~~~~~~~~~
+Options that point at a file, such as templates, accept an absolute
+path, a path starting with ``~``, or a relative path. A relative path is
+taken from the top of the work tree, so it works from any directory
+inside the repository. A relative path that starts with ``.git/`` is
+taken from the common git directory (``git rev-parse --git-common-dir``)
+instead. This way the same setting also works from linked worktrees,
+where ``.git`` is a file and not a directory. Outside a repository, a
+relative path is taken from the current directory.
+
 Per-project defaults
 ~~~~~~~~~~~~~~~~~~~~
 A project may ship their own b4 configuration file with some defaults,
@@ -447,8 +460,9 @@ These settings control ``b4 am`` and ``b4 shazam`` behavior.
      Default: ``--signoff``
 
    :term:`b4.shazam-merge-template`
-     Path to a template to use when creating a merge commit. Take the following
-     as example content for this file:
+     Path to a template to use when creating a merge commit (see
+     :ref:`config_file_paths`). Take the following as example content for
+     this file:
 
      .. literalinclude:: ../src/b4/templates/shazam-merge-template.example
 
@@ -605,8 +619,9 @@ Attestation settings
      .. versionadded:: v0.16.1
 
    :term:`b4.thanks-am-template`
-     Full paths to the templates to use when generating thank-you messages
-     for contributors. Take the following as example content for this file:
+     Paths to the templates to use when generating thank-you messages
+     for contributors (see :ref:`config_file_paths`). Take the following
+     as example content for this file:
 
      .. literalinclude:: ../src/b4/templates/thanks-am-template.example
 
@@ -715,8 +730,9 @@ Attestation settings
      .. versionadded:: v0.13
 
    :term:`b4.thanks-pr-template`
-     Full paths to the templates to use when generating thank-you messages
-     for contributors. Take the following as example content for this file:
+     Paths to the templates to use when generating thank-you messages
+     for contributors (see :ref:`config_file_paths`). Take the following
+     as example content for this file:
 
      .. literalinclude:: ../src/b4/templates/thanks-pr-template.example
 
@@ -912,10 +928,11 @@ These settings control ``b4 review`` TUI behaviour.
      .. versionadded:: v0.16
 
    :term:`b4.review-reply-template`
-     Path to a template file used to wrap outgoing review replies sent
-     from the review TUI (both per-patch replies and the cover-letter
-     reply). The template must contain the ``${reply}`` placeholder,
-     which expands to the reply content itself — the quoted patch
+     Path to a template file (see :ref:`config_file_paths`) used to wrap
+     outgoing review replies sent from the review TUI (both per-patch
+     replies and the cover-letter reply). The template must contain the
+     ``${reply}`` placeholder, which expands to the reply content itself
+     — the quoted patch
      context, your comments, and any trailers. Substitution follows
      the same rules as the ``b4 ty`` thank-you templates
      (``string.Template`` syntax; lines starting with ``#`` are
@@ -1020,10 +1037,7 @@ These settings control ``b4 review`` TUI behaviour.
      ``misc/agent-reviewer.md`` in the b4 source tree and can be adapted to
      your project's review guidelines.
 
-     A relative path is taken from the top of the work tree, except that
-     a path starting with ``.git/`` is taken from the common git
-     directory (``git rev-parse --git-common-dir``). This way the same
-     setting also works from linked worktrees, where ``.git`` is a file.
+     Relative paths are resolved as described in :ref:`config_file_paths`.
 
      Default: ``None``
 
@@ -1209,8 +1223,8 @@ Contributor-oriented settings
      Default: ``commit``
 
    :term:`b4.prep-cover-template`
-     Path to the template to use for the cover letter. The template supports the
-     following tokens:
+     Path to the template to use for the cover letter (see
+     :ref:`config_file_paths`). The template supports the following tokens:
 
      * ``${cover}``: the content of the cover letter itself
      * ``${shortlog}``: the ``git shortlog`` output for the series

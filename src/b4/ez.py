@@ -2896,10 +2896,11 @@ def get_prep_branch_as_patches(
                 )
                 sys.exit(1)
             cover_template = b4.read_template(ctf)
-        except FileNotFoundError:
+        except OSError as ex:
             logger.critical(
-                'ERROR: prep-cover-template says to use %s, but it does not exist',
+                'ERROR: prep-cover-template says to use %s, but it cannot be read: %s',
                 config['prep-cover-template'],
+                ex,
             )
             sys.exit(2)
     prereqs = get_dependencies(tracking['series'].get('prerequisites', list()))

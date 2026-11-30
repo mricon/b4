@@ -1,4 +1,5 @@
 import email.utils
+import logging
 import os
 import pathlib
 from email.message import EmailMessage
@@ -10,7 +11,7 @@ import pytest
 import b4
 import b4.ty
 
-from .helpers.tracking import seed_series
+from .helpers.tracking import add_worktree, seed_series
 
 
 def _review_sections() -> List[Tuple[str, List[str]]]:
@@ -768,6 +769,58 @@ def test_generate_am_thanks_does_not_leak_between_branches(
     assert second['summary'] == f'[1/1] frobnicate\n      commit: {commit}'
     assert second['treename'] == 'local tree'
     assert b4.MAIN_CONFIG['thanks-commit-url-mask'] is None
+
+
+def test_generate_am_thanks_template_from_worktree(tmp_path: pathlib.Path) -> None:
+    """A .git/ template set in repo config is found when thanking from a
+    linked worktree, where .git is a file and not the git dir."""
+    repo = str(tmp_path / 'repo')
+    _init_repo(repo)
+    b4.git_run_command(repo, ['commit', '--allow-empty', '-m', 'init'])
+    with open(os.path.join(repo, '.git', 'thanks-am-template'), 'w') as fh:
+        fh.write('Thanks from the common dir!\n\n${summary}\n')
+    b4.git_set_config(repo, 'remote.spi.b4-am-template', '.git/thanks-am-template')
+    b4.git_set_config(repo, 'branch.for-next.remote', 'spi')
+    worktree = add_worktree(repo)
+    commit = '0123456789abcdef0123456789abcdef01234567'
+    cmdargs = mock.Mock(metoo=False, since=None)
+
+    msg = b4.ty.generate_am_thanks(worktree, _am_jsondata(commit), 'for-next', cmdargs)
+
+    assert 'Thanks from the common dir!' in str(msg.get_payload())
+
+
+@pytest.mark.parametrize(
+    'kind', ['am', 'pr'], ids=['thanks-am-template', 'thanks-pr-template']
+)
+def test_generate_thanks_unreadable_template(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    """Any unreadable template path gets the clean error and exit code,
+    not a traceback. A path through a regular file raises
+    NotADirectoryError, not FileNotFoundError. The error names the
+    reason, because "cannot be read" alone doesn't say what to fix."""
+    repo = str(tmp_path / 'repo')
+    _init_repo(repo)
+    notadir = tmp_path / 'notadir'
+    notadir.write_text('')
+    target = b4.ty.ThanksTarget(
+        branch='master',
+        treename='local tree',
+        cidmask=None,
+        checkrepo=None,
+        am_template=str(notadir / 'tpt') if kind == 'am' else None,
+        pr_template=str(notadir / 'tpt') if kind == 'pr' else None,
+    )
+    generate = {'am': b4.ty.generate_am_thanks, 'pr': b4.ty.generate_pr_thanks}[kind]
+    cmdargs = mock.Mock(metoo=False, since=None)
+
+    with caplog.at_level(logging.CRITICAL, logger='b4'):
+        with pytest.raises(SystemExit) as exc:
+            generate(repo, _am_jsondata('0' * 40), 'master', cmdargs, target=target)
+
+    assert exc.value.code == 2
+    assert 'Not a directory' in caplog.text
 
 
 @pytest.mark.parametrize(

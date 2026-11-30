@@ -539,11 +539,14 @@ def make_am(msgs: List[EmailMessage], cmdargs: argparse.Namespace, msgid: str) -
         if config.get('shazam-merge-template'):
             # Try to load this template instead
             try:
-                merge_template = b4.read_template(str(config['shazam-merge-template']))
-            except FileNotFoundError:
+                merge_template = b4.read_template(
+                    str(config['shazam-merge-template']), topdir
+                )
+            except OSError as ex:
                 logger.critical(
-                    'ERROR: shazam-merge-template says to use %s, but it does not exist',
+                    'ERROR: shazam-merge-template says to use %s, but it cannot be read: %s',
                     config['shazam-merge-template'],
+                    ex,
                 )
                 sys.exit(2)
 

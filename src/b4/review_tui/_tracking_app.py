@@ -3294,11 +3294,14 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         merge_template = b4.mbox.DEFAULT_MERGE_TEMPLATE
         if config.get('shazam-merge-template'):
             try:
-                merge_template = b4.read_template(str(config['shazam-merge-template']))
-            except FileNotFoundError:
+                merge_template = b4.read_template(
+                    str(config['shazam-merge-template']), topdir
+                )
+            except OSError as ex:
                 logger.critical(
-                    'ERROR: shazam-merge-template says to use %s, but it does not exist',
+                    'ERROR: shazam-merge-template says to use %s, but it cannot be read: %s',
                     config['shazam-merge-template'],
+                    ex,
                 )
                 _wait_for_enter()
                 return None

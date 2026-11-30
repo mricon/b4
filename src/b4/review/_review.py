@@ -1527,24 +1527,6 @@ def _clear_other_comments(
     return cleared
 
 
-def resolve_agent_prompt_path(topdir: str, prompt_path: str) -> str:
-    """Return where b4.review-agent-prompt-path points for *topdir*.
-
-    A relative path whose first component is ``.git`` is resolved against
-    the common git dir, so the same repository config works from linked
-    worktrees, where ``.git`` is a file.  Other relative paths are taken
-    from the top of the work tree.
-    """
-    if os.path.isabs(prompt_path):
-        return prompt_path
-    parts = os.path.normpath(prompt_path).split(os.sep, 1)
-    if parts[0] == '.git' and len(parts) == 2:
-        common_dir = b4.git_get_common_dir(topdir)
-        if common_dir:
-            return os.path.join(common_dir, parts[1])
-    return os.path.join(topdir, prompt_path)
-
-
 def get_agent_review_dir(topdir: str, tip_sha: str) -> str:
     """Return the directory agent review files for *tip_sha* are read from.
 
@@ -1628,7 +1610,7 @@ def get_agent_command(topdir: str, batch: bool = False) -> AgentCommand:
         raise AgentConfigError(f'Could not parse b4.{command_key}: {ex}') from ex
     if not args or not args[0]:
         raise AgentConfigError(f'b4.{command_key} does not name a program')
-    prompt_path = resolve_agent_prompt_path(topdir, agent_prompt)
+    prompt_path = b4.resolve_repo_path(agent_prompt, topdir)
     if not os.path.isfile(prompt_path):
         raise AgentConfigError(f'Agent prompt file not found: {agent_prompt}')
     return AgentCommand(args=args, prompt_path=prompt_path)
@@ -4142,7 +4124,7 @@ def _get_reply_template() -> Optional[str]:
     ``b4.review-reply-template`` config option points at a template
     file which is read via :func:`b4.read_template` (lines starting
     with ``#`` are removed).  Returns None when no template is
-    configured or the configured file does not exist.
+    configured or the configured file cannot be read.
     """
     config = b4.get_main_config()
     tptpath = config.get('review-reply-template')
@@ -4150,10 +4132,11 @@ def _get_reply_template() -> Optional[str]:
         return None
     try:
         return b4.read_template(tptpath)
-    except FileNotFoundError:
+    except OSError as ex:
         logger.critical(
-            'ERROR: review-reply-template says to use %s, but it does not exist',
+            'ERROR: review-reply-template says to use %s, but it cannot be read: %s',
             tptpath,
+            ex,
         )
         return None
 

@@ -26,6 +26,7 @@ import b4
 import b4.command
 
 from .helpers.mail import make_msg
+from .helpers.tracking import add_worktree
 
 
 @pytest.mark.parametrize(
@@ -3773,3 +3774,91 @@ def test_patchwork_set_review_state(
     )
     b4.patchwork_set_review_state(msgids)
     assert calls == ([(msgids, state)] if called else [])
+
+
+@pytest.mark.parametrize(
+    ('path', 'expected'),
+    [
+        # .git is a file in a linked worktree, so this must go to the
+        # common dir for one repository config to work everywhere.
+        pytest.param(
+            '.git/agent-reviewer.md', '{common}/agent-reviewer.md', id='dotgit'
+        ),
+        pytest.param('misc/agent.md', '{top}/misc/agent.md', id='tree-relative'),
+        pytest.param('/etc/agent.md', '/etc/agent.md', id='absolute'),
+        # Expanded here, so that every file option accepts them and not
+        # only the ones that happen to be read as templates.
+        pytest.param('~/agent.md', '{home}/agent.md', id='tilde'),
+        pytest.param('$HOME/agent.md', '{home}/agent.md', id='envvar'),
+    ],
+)
+@pytest.mark.parametrize('use_worktree', [False, True], ids=['main_repo', 'worktree'])
+def test_resolve_repo_path(
+    gitdir: str,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_worktree: bool,
+    path: str,
+    expected: str,
+) -> None:
+    """Paths in repo config resolve the same way from any checkout."""
+    home = str(tmp_path / 'home')
+    monkeypatch.setenv('HOME', home)
+    topdir = add_worktree(gitdir) if use_worktree else gitdir
+    want = expected.format(common=os.path.join(gitdir, '.git'), top=topdir, home=home)
+    got = b4.resolve_repo_path(path, topdir)
+    assert os.path.normpath(got) == os.path.normpath(want)
+
+
+@pytest.mark.parametrize(
+    ('tptpath', 'where'),
+    [
+        pytest.param('.git/my-template', 'common', id='dotgit'),
+        pytest.param('templates/my-template', 'top', id='tree-relative'),
+    ],
+)
+def test_read_template_from_worktree_subdir(
+    gitdir: str, monkeypatch: pytest.MonkeyPatch, tptpath: str, where: str
+) -> None:
+    """A template path set in repo config must not depend on which
+    checkout, or which directory inside it, the command runs from."""
+    topdir = add_worktree(gitdir)
+    base = {'common': gitdir, 'top': topdir}[where]
+    tptfile = os.path.join(base, tptpath)
+    os.makedirs(os.path.dirname(tptfile), exist_ok=True)
+    with open(tptfile, 'w') as fh:
+        fh.write('# dropped comment\nHello ${name}\n')
+    subdir = os.path.join(topdir, 'some', 'subdir')
+    os.makedirs(subdir)
+    monkeypatch.chdir(subdir)
+    assert b4.read_template(tptpath) == 'Hello ${name}\n'
+
+
+@pytest.mark.parametrize('use_worktree', [False, True], ids=['main_repo', 'worktree'])
+def test_read_template_topdir_not_cwd(
+    gitdir: str,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_worktree: bool,
+) -> None:
+    """With --gitdir the command runs outside the repository it works
+    on, so the template must come from that repository and not from
+    wherever the cwd happens to be."""
+    topdir = add_worktree(gitdir) if use_worktree else gitdir
+    with open(os.path.join(topdir, 'tpt'), 'w') as fh:
+        fh.write('From topdir\n')
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    (elsewhere / 'tpt').write_text('From cwd\n')
+    monkeypatch.chdir(elsewhere)
+    assert b4.read_template('tpt', topdir) == 'From topdir\n'
+
+
+def test_read_template_outside_repo(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a repository there is no top to anchor to, so a relative
+    path is still read from the current directory."""
+    (tmp_path / 'tpt').write_text('Hi\n')
+    monkeypatch.chdir(tmp_path)
+    assert b4.read_template('tpt') == 'Hi\n'

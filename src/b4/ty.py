@@ -432,11 +432,12 @@ def generate_pr_thanks(
     if target.pr_template:
         # Try to load this template instead
         try:
-            thanks_template = b4.read_template(target.pr_template)
-        except FileNotFoundError:
+            thanks_template = b4.read_template(target.pr_template, gitdir)
+        except OSError as ex:
             logger.critical(
-                'ERROR: thanks-pr-template says to use %s, but it does not exist',
+                'ERROR: thanks-pr-template says to use %s, but it cannot be read: %s',
                 target.pr_template,
+                ex,
             )
             sys.exit(2)
 
@@ -473,11 +474,12 @@ def generate_am_thanks(
     if target.am_template:
         # Try to load this template instead
         try:
-            thanks_template = b4.read_template(target.am_template)
-        except FileNotFoundError:
+            thanks_template = b4.read_template(target.am_template, gitdir)
+        except OSError as ex:
             logger.critical(
-                'ERROR: thanks-am-template says to use %s, but it does not exist',
+                'ERROR: thanks-am-template says to use %s, but it cannot be read: %s',
                 target.am_template,
+                ex,
             )
             sys.exit(2)
     if 'commits' not in jsondata:

@@ -6416,13 +6416,40 @@ def get_mailinfo(
     return i, m, p
 
 
-def read_template(tptfile: str) -> str:
-    # bubbles up FileNotFound
+def resolve_repo_path(path: str, topdir: Optional[str] = None) -> str:
+    """Return where a file path from b4 config points for *topdir*.
+
+    ``~`` and environment variables are expanded first.  A relative path
+    whose first component is ``.git`` is resolved against the common git
+    dir, so the same repository config works from linked worktrees, where
+    ``.git`` is a file.  Other relative paths are taken from the top of
+    the work tree, so they don't depend on the directory b4 runs from.
+    Outside a repository they stay relative to the cwd.
+    """
+    path = os.path.expandvars(os.path.expanduser(path))
+    if os.path.isabs(path):
+        return path
+    if topdir is None:
+        topdir = git_get_toplevel()
+        if not topdir:
+            return path
+    parts = os.path.normpath(path).split(os.sep, 1)
+    if parts[0] == '.git' and len(parts) == 2:
+        common_dir = git_get_common_dir(topdir)
+        if common_dir:
+            return os.path.join(common_dir, parts[1])
+    return os.path.join(topdir, path)
+
+
+def read_template(tptfile: str, topdir: Optional[str] = None) -> str:
+    """Read a template, dropping lines that start with ``#``.
+
+    Relative paths are resolved with :func:`resolve_repo_path` for the
+    work tree at *topdir* (default: the one the cwd is in).  Raises
+    OSError when the file can't be read.
+    """
     tpt = ''
-    if tptfile.find('~') >= 0:
-        tptfile = os.path.expanduser(tptfile)
-    if tptfile.find('$') >= 0:
-        tptfile = os.path.expandvars(tptfile)
+    tptfile = resolve_repo_path(tptfile, topdir)
     with open(tptfile, 'r', encoding='utf-8') as fh:
         for line in fh:
             if len(line) and line[0] == '#':
