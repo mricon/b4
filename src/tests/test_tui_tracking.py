@@ -30,7 +30,7 @@ from textual.app import App
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widget import Widget
-from textual.widgets import Footer, Input, ListView, Static
+from textual.widgets import Footer, Input, Label, ListView, Static
 from textual.widgets._footer import FooterKey
 
 import b4
@@ -79,7 +79,7 @@ from b4.review_tui._tracking_app import (
 )
 
 from .helpers.mail import MINIMAL_DIFF, make_msg
-from .helpers.tracking import create_review_branch, seed_db, tag
+from .helpers.tracking import create_review_branch, seed_db, seed_series, tag
 from .helpers.tui import settle_tracking_app, static_text
 
 # ---------------------------------------------------------------------------
@@ -231,6 +231,15 @@ class TestTrackingNavigation:
             assert app._selected_series is not None
             change_id = app._selected_series['change_id']
 
+            # A series that leaves the list forces a rebuild.  It is below
+            # the cursor, so the cursor keeps its row number.
+            conn = tracking.get_db('test-scroll')
+            conn.execute(
+                "UPDATE series SET status = 'archived' "
+                "WHERE change_id = 'test-change-00'"
+            )
+            conn.commit()
+            conn.close()
             # Reload the same way _on_update_complete does after 'u'
             app._focus_change_id = change_id
             app._invalidate_caches()
@@ -424,6 +433,105 @@ class TestTrackingCursorStability:
             lv = app.query_one('#tracking-list', ListView)
             assert len(lv.children) == 3
             assert lv.index == 0
+
+
+def _external_write(app: TrackingApp, sql: str) -> None:
+    """Change the database as another process would, and let the app see it."""
+    conn = tracking.get_db(app._identifier)
+    conn.execute(sql)
+    conn.commit()
+    conn.close()
+    app._db_mtime = 0.0
+    app._check_db_changed()
+
+
+def _shown_rows(lv: ListView) -> List[str]:
+    """The text each row really shows, which can lag behind its series."""
+    return [static_text(item.query_one(Label)) for item in lv.children]
+
+
+class TestTrackingRefreshInPlace:
+    """A refresh that keeps the same rows must not build the list again.
+
+    Building the list removes and mounts every row, and its cost grows
+    with the length of the list.  The list is refreshed after most
+    actions and each time another process (cron, a second terminal)
+    writes to the database, and most of these refreshes change the text
+    of a row or two and nothing else.
+    """
+
+    @pytest.mark.asyncio
+    async def test_changed_row_is_updated_in_place(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        identifier = 'test-in-place'
+        # Tracked first, so it is the last row.  Two revisions put
+        # range-diff in the footer while the series is new.
+        seed_series(identifier, 'oldest', revision=2, revisions=[1, 2])
+        last = len(_seed_rows(identifier))
+
+        app = TrackingApp(identifier)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle_tracking_app(app, pilot)
+            lv = app.query_one('#tracking-list', ListView)
+            items = list(lv.children)
+            lv.index = last
+            await pilot.pause()
+            await pilot.pause()
+            before = _shown_rows(lv)
+            assert 'range_diff' in {key.action for key in app.query(FooterKey)}
+
+            # The series is already the last row, so it stays there when
+            # it goes to the inactive tier
+            _external_write(
+                app, "UPDATE series SET status = 'thanked' WHERE change_id = 'oldest'"
+            )
+            await pilot.pause()
+            await pilot.pause()
+
+            assert app.query_one('#tracking-list', ListView) is lv
+            assert list(lv.children) == items
+            assert lv.index == last
+            after = _shown_rows(lv)
+            assert after[last] != before[last]
+            assert after[:last] == before[:last]
+            assert items[last].has_class('non-actionable')
+            # The selection, the details panel and the footer all follow
+            # the new status without a cursor move
+            assert app._selected_series is not None
+            assert app._selected_series['status'] == 'thanked'
+            status = app.query_one('#detail-status', DetailValue)
+            assert 'thanked' in static_text(status)
+            assert 'range_diff' not in {key.action for key in app.query(FooterKey)}
+
+    @pytest.mark.asyncio
+    async def test_wider_column_realigns_every_row(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """One longer Msgs entry moves the columns of every row and the header."""
+        identifier = 'test-in-place-width'
+        _seed_rows(identifier)
+
+        app = TrackingApp(identifier)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle_tracking_app(app, pilot)
+            lv = app.query_one('#tracking-list', ListView)
+            items = list(lv.children)
+
+            _external_write(
+                app,
+                "UPDATE series SET message_count = 123456 WHERE change_id = 'row-0'",
+            )
+            await pilot.pause()
+            await pilot.pause()
+
+            assert list(app.query_one('#tracking-list', ListView).children) == items
+            header = static_text(app.query_one('#tracking-header', Static))
+            rows = _shown_rows(lv)
+            assert '123456' in rows[0]
+            # Every row puts its status symbol under the S of the header
+            column = header.index('S   Subject')
+            assert [row[column] for row in rows] == ['★'] * len(rows)
 
 
 class TestRefreshListWithoutFooter:

@@ -1049,14 +1049,30 @@ class TrackedSeriesItem(ListItem):
         self.series = series
         self.msgs_total_w = msgs_total_w
         self.msgs_badge_w = msgs_badge_w
-        status = series.get('status', 'new')
-        if _effective_tier(series) >= 2:
-            self.add_class('non-actionable')
-        if status == 'gone':
-            self.add_class('gone')
+        self._shown_label: Optional[RichText] = None
+        self._set_status_classes()
+
+    def _set_status_classes(self) -> None:
+        self.set_class(_effective_tier(self.series) >= 2, 'non-actionable')
+        self.set_class(self.series.get('status', 'new') == 'gone', 'gone')
 
     def compose(self) -> ComposeResult:
-        yield Label(self.render_label(), markup=False)
+        self._shown_label = self.render_label()
+        yield Label(self._shown_label, markup=False)
+
+    def show_series(
+        self, series: Dict[str, Any], msgs_total_w: int, msgs_badge_w: int
+    ) -> None:
+        """Show fresh data for the same series without mounting a new row."""
+        self.series = series
+        self.msgs_total_w = msgs_total_w
+        self.msgs_badge_w = msgs_badge_w
+        self._set_status_classes()
+        label = self.render_label()
+        # Most refreshes leave most rows as they are
+        if label != self._shown_label:
+            self._shown_label = label
+            self.query_one(Label).update(label)
 
     def render_label(self) -> RichText:
         """Build the styled one-line rendering of this series.
@@ -1660,6 +1676,76 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
                 pass
         self._listed_limit = self._limit_pattern
 
+        # Size the Msgs column to the widest entry actually on screen, so
+        # a 71(13) thread cannot push the S and Subject columns out of
+        # alignment with every other row.
+        widths = msgs_widths(display_series)
+
+        shown_lv = self._list_showing(display_series)
+        if shown_lv is not None:
+            # Building the list again costs more with every row it has,
+            # and most refreshes only change the text of a row or two.
+            lv = shown_lv
+            header = self.query_one('#tracking-header', Static)
+            header.update(self._header_text(widths))
+            for item, series in zip(lv.children, display_series):
+                if isinstance(item, TrackedSeriesItem):
+                    item.show_series(series, *widths)
+        else:
+            built_lv = await self._build_list(display_series, widths, scroll_y)
+            if built_lv is None:
+                return
+            lv = built_lv
+
+        lv.index = self._cursor_row(lv.children, old_row, old_series)
+        lv.focus()
+
+        # Populate the details panel for the highlighted item now that
+        # the widget tree is stable.  The Highlighted event may have
+        # fired during batch_update before #details-panel was queryable.
+        # Also sync _selected_series here so action_action() reads fresh
+        # status without waiting for the async Highlighted message to
+        # be processed from the queue.
+        highlighted = lv.highlighted_child
+        if isinstance(highlighted, TrackedSeriesItem):
+            self._selected_series = highlighted.series
+            self._show_details(highlighted.series)
+        # A row updated in place sends no Highlighted event, but its new
+        # data can enable other actions
+        self.refresh_bindings()
+
+    def _list_showing(self, display_series: List[Dict[str, Any]]) -> Optional[ListView]:
+        """Return the mounted list if it has a row for each series, in order."""
+        try:
+            lv = self.query_one('#tracking-list', ListView)
+        except NoMatches:
+            return None
+        shown = [
+            item.series.get('change_id')
+            if isinstance(item, TrackedSeriesItem)
+            else None
+            for item in lv.children
+        ]
+        if shown != [series.get('change_id') for series in display_series]:
+            return None
+        return lv
+
+    @staticmethod
+    def _header_text(widths: Tuple[int, int]) -> str:
+        total_w, badge_w = widths
+        msgs_header = f'{"Msgs":>{total_w}s}' + ' ' * badge_w
+        return (
+            f'{"Submitter":<20s}{"A":>1s} {"A·R·T":>7s}'
+            f'  {msgs_header}  {"S":<4s}{"Subject"}'
+        )
+
+    async def _build_list(
+        self,
+        display_series: List[Dict[str, Any]],
+        widths: Tuple[int, int],
+        scroll_y: float,
+    ) -> Optional[ListView]:
+        """Replace the list with a new one, or with a notice if it is empty."""
         try:
             footer: Optional[Footer] = self.query_one(Footer)
         except NoMatches:
@@ -1690,43 +1776,20 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
                     id='tracking-empty',
                 )
                 await self.mount(empty, before=footer)
-                return
+                return None
 
-            # Size the Msgs column to the widest entry actually on screen, so
-            # a 71(13) thread cannot push the S and Subject columns out of
-            # alignment with every other row.
-            total_w, badge_w = msgs_widths(display_series)
-            msgs_header = f'{"Msgs":>{total_w}s}' + ' ' * badge_w
-            header_text = (
-                f'{"Submitter":<20s}{"A":>1s} {"A·R·T":>7s}'
-                f'  {msgs_header}  {"S":<4s}{"Subject"}'
-            )
-            header = Static(header_text, id='tracking-header')
-
+            header = Static(self._header_text(widths), id='tracking-header')
             list_items: List[ListItem] = [
-                TrackedSeriesItem(s, total_w, badge_w) for s in display_series
+                TrackedSeriesItem(s, *widths) for s in display_series
             ]
             lv = ReplacementListView(*list_items, id='tracking-list', scroll_y=scroll_y)
             await self.mount(header, before=footer)
             await self.mount(lv, before=footer)
-
-        lv.index = self._cursor_row(list_items, old_row, old_series)
-        lv.focus()
-
-        # Populate the details panel for the highlighted item now that
-        # the widget tree is stable.  The Highlighted event may have
-        # fired during batch_update before #details-panel was queryable.
-        # Also sync _selected_series here so action_action() reads fresh
-        # status without waiting for the async Highlighted message to
-        # be processed from the queue.
-        highlighted = lv.highlighted_child
-        if isinstance(highlighted, TrackedSeriesItem):
-            self._selected_series = highlighted.series
-            self._show_details(highlighted.series)
+        return lv
 
     def _cursor_row(
         self,
-        items: List[ListItem],
+        items: Sequence[Widget],
         old_row: Optional[int],
         old_series: Optional[Dict[str, Any]],
     ) -> int:
