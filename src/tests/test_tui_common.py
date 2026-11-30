@@ -7,21 +7,23 @@ import importlib
 import pathlib
 import signal
 import subprocess
-from typing import Any, Dict, Iterator, List, Tuple, Type
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Type
 from unittest import mock
 
 import pytest
 
 pytest.importorskip('textual')
 
-from textual.app import App
+from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.widgets._footer import FooterKey
 
 import b4
 import b4.bugs
 from b4.tui._common import (
     QUIT_BINDINGS,
     LoreNodeShutdownMixin,
+    SeparatedFooter,
     limit_substring_matcher,
     matches_limit,
     notify_quit_hint,
@@ -426,3 +428,67 @@ class TestSendSuspended:
             sent = send_suspended(app, [mock.Mock()], patatt_sign=False, dryrun=True)
         assert sent == 0
         notify.assert_not_called()
+
+
+class _FooterHost(App[None]):
+    """An app whose 'extra' key is shown only while ``extra_shown`` is set."""
+
+    BINDINGS = [
+        Binding('a', 'always', 'always'),
+        Binding('x', 'extra', 'extra'),
+    ]
+
+    extra_shown = False
+
+    def compose(self) -> ComposeResult:
+        yield SeparatedFooter()
+
+    def check_action(self, action: str, parameters: Tuple[Any, ...]) -> Optional[bool]:
+        if action == 'extra':
+            return self.extra_shown
+        return True
+
+
+class TestSeparatedFooter:
+    """The footer is rebuilt only when the keys it shows change.
+
+    The apps refresh their bindings on every cursor move, because the
+    highlighted item decides which actions apply.  Rebuilding the footer
+    removes and mounts every key and lays out the whole screen again, so
+    with a long list it made holding j or k slow.  Neighbouring items
+    mostly offer the same actions, and then nothing has to be rebuilt.
+    """
+
+    @staticmethod
+    def _keys(app: App[None]) -> List[FooterKey]:
+        return [k for k in app.query(FooterKey) if k.action in ('always', 'extra')]
+
+    @pytest.mark.asyncio
+    async def test_same_keys_are_not_rebuilt(self) -> None:
+        app = _FooterHost()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            before = self._keys(app)
+            assert [k.action for k in before] == ['always']
+
+            app.refresh_bindings()
+            await pilot.pause()
+            after = self._keys(app)
+            assert len(after) == 1
+            assert after[0] is before[0]
+
+    @pytest.mark.asyncio
+    async def test_changed_keys_are_rebuilt(self) -> None:
+        """Skipping the rebuild must not leave a stale footer."""
+        app = _FooterHost()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.extra_shown = True
+            app.refresh_bindings()
+            await pilot.pause()
+            assert [k.action for k in self._keys(app)] == ['always', 'extra']
+
+            app.extra_shown = False
+            app.refresh_bindings()
+            await pilot.pause()
+            assert [k.action for k in self._keys(app)] == ['always']

@@ -11,7 +11,6 @@ import contextlib
 import email.message
 import email.utils
 import signal
-from collections import defaultdict
 from typing import (
     Any,
     Callable,
@@ -22,6 +21,7 @@ from typing import (
     Optional,
     Protocol,
     Sequence,
+    Tuple,
     TypeVar,
     Union,
 )
@@ -652,30 +652,59 @@ class SeparatedFooter(Footer):
     }
     """
 
+    # What the footer shows now: one tuple per key, None before the first
+    # build.  Kept to tell whether a bindings update changes anything.
+    _shown_keys: Optional[List[Tuple[Any, ...]]] = None
+
+    def _grouped_keys(self) -> List[Tuple[Binding, bool, str, str]]:
+        """List the keys to show, as (binding, enabled, tooltip, classes)."""
+        shown: Dict[str, Tuple[Binding, bool, str]] = {}
+        for _, binding, enabled, tooltip in self.screen.active_bindings.values():
+            # Several keys can share an action; the first one stands for it
+            if binding.show and binding.action not in shown:
+                shown[binding.action] = (binding, enabled, tooltip)
+
+        group_map = getattr(self.app, 'BINDING_GROUPS', {})
+        prev_group: object = _SENTINEL
+        keys: List[Tuple[Binding, bool, str, str]] = []
+        for binding, enabled, tooltip in shown.values():
+            cur_group = group_map.get(binding.action)
+            is_first = prev_group is not _SENTINEL and cur_group != prev_group
+            prev_group = cur_group
+            keys.append((binding, enabled, tooltip, '-group-first' if is_first else ''))
+        return keys
+
+    def _key_summary(self) -> List[Tuple[Any, ...]]:
+        """Describe everything about the keys that the footer displays."""
+        summary: List[Tuple[Any, ...]] = [
+            (binding, self.app.get_key_display(binding), enabled, tooltip, classes)
+            for binding, enabled, tooltip, classes in self._grouped_keys()
+        ]
+        palette = self.screen.active_bindings.get(self.app.COMMAND_PALETTE_BINDING)
+        if palette is not None:
+            _node, binding, enabled, _tooltip = palette
+            summary.append((binding, self.app.get_key_display(binding), enabled))
+        # A change to either setting also asks for a rebuild
+        summary.append((self.show_command_palette, self.compact))
+        return summary
+
+    async def recompose(self) -> None:
+        # Rebuilding removes and mounts every key and lays out the whole
+        # screen again.  The apps refresh their bindings on every cursor
+        # move, and most moves do not change what the footer shows.
+        if self._key_summary() != self._shown_keys:
+            await super().recompose()
+
     def compose(self) -> ComposeResult:
         if not self._bindings_ready:
             return
         active_bindings = self.screen.active_bindings
-        bindings = [
-            (binding, enabled, tooltip)
-            for (_, binding, enabled, tooltip) in active_bindings.values()
-            if binding.show
-        ]
-        action_to_bindings: defaultdict[str, list[tuple[Binding, bool, str]]]
-        action_to_bindings = defaultdict(list)
-        for binding, enabled, tooltip in bindings:
-            action_to_bindings[binding.action].append((binding, enabled, tooltip))
+        keys = self._grouped_keys()
+        self._shown_keys = self._key_summary()
 
-        self.styles.grid_size_columns = len(action_to_bindings)
+        self.styles.grid_size_columns = len(keys)
 
-        group_map = getattr(self.app, 'BINDING_GROUPS', {})
-        prev_group: object = _SENTINEL
-        for multi_bindings_list in action_to_bindings.values():
-            binding, enabled, tooltip = multi_bindings_list[0]
-            cur_group = group_map.get(binding.action)
-            is_first = prev_group is not _SENTINEL and cur_group != prev_group
-            prev_group = cur_group
-            classes = '-group-first' if is_first else ''
+        for binding, enabled, tooltip, classes in keys:
             yield FooterKey(
                 binding.key,
                 self.app.get_key_display(binding),
