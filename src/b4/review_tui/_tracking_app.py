@@ -41,6 +41,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
+from textual.widget import Widget
 from textual.widgets import Footer, Label, ListItem, ListView, Static
 from textual.worker import Worker, WorkerState
 
@@ -995,6 +996,37 @@ def _optional_detail_rows(
     return rows
 
 
+class DetailValue(Widget):
+    """The value in one row of the details panel.
+
+    The value fills the rest of its row whatever its text is, so new
+    text only needs a repaint.  ``Static.update()`` asks for a layout of
+    the whole screen, which gets slower as the list grows, and it can
+    skip that only from Textual 5.0.
+    """
+
+    DEFAULT_CSS = """
+    DetailValue {
+        width: 1fr;
+        height: 1;
+    }
+    """
+
+    def __init__(self, widget_id: str) -> None:
+        super().__init__(id=widget_id)
+        self.content: Union[str, RichText] = ''
+
+    def update(self, content: Union[str, RichText]) -> None:
+        self.content = content
+        self.refresh()
+
+    def render(self) -> RichText:
+        if isinstance(self.content, RichText):
+            return self.content
+        # Plain text: series subjects and names must not be read as markup
+        return RichText(self.content, no_wrap=True, overflow='ellipsis')
+
+
 class TrackedSeriesItem(ListItem):
     """A single tracked series entry in the listing."""
 
@@ -1337,37 +1369,37 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         with Vertical(id='details-panel'):
             with Horizontal(classes='details-row'):
                 yield Static('Subject:', classes='details-label')
-                yield Static('', id='detail-subject', markup=False)
+                yield DetailValue('detail-subject')
             with Horizontal(classes='details-row'):
                 yield Static('From:', classes='details-label')
-                yield Static('', id='detail-from', markup=False)
+                yield DetailValue('detail-from')
             with Horizontal(classes='details-row', id='detail-attestation-row'):
                 yield Static('Attestation:', classes='details-label')
-                yield Static('', id='detail-attestation')
+                yield DetailValue('detail-attestation')
             with Horizontal(classes='details-row', id='detail-landed-row'):
                 yield Static('Landed:', classes='details-label')
-                yield Static('', id='detail-landed', markup=False)
+                yield DetailValue('detail-landed')
             with Horizontal(classes='details-row'):
                 yield Static('Sent:', classes='details-label')
-                yield Static('', id='detail-sent', markup=False)
+                yield DetailValue('detail-sent')
             with Horizontal(classes='details-row'):
                 yield Static('Status:', classes='details-label')
-                yield Static('', id='detail-status', markup=False)
+                yield DetailValue('detail-status')
             with Horizontal(classes='details-row'):
                 yield Static('Change-ID:', classes='details-label')
-                yield Static('', id='detail-changeid', markup=False)
+                yield DetailValue('detail-changeid')
             with Horizontal(classes='details-row'):
                 yield Static('Link:', classes='details-label')
-                yield Static('', id='detail-link', markup=False)
+                yield DetailValue('detail-link')
             with Horizontal(classes='details-row', id='detail-revisions-row'):
                 yield Static('Revisions:', classes='details-label')
-                yield Static('', id='detail-revisions', markup=False)
+                yield DetailValue('detail-revisions')
             with Horizontal(classes='details-row', id='detail-branch-row'):
                 yield Static('Branch:', classes='details-label')
-                yield Static('', id='detail-branch', markup=False)
+                yield DetailValue('detail-branch')
             with Horizontal(classes='details-row', id='detail-target-row'):
                 yield Static('Target:', classes='details-label')
-                yield Static('', id='detail-target', markup=False)
+                yield DetailValue('detail-target')
         yield SeparatedFooter()
 
     def on_mount(self) -> None:
@@ -2628,17 +2660,17 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             if snoozed_until:
                 status_str += f' ({_format_snooze_until(snoozed_until)})'
 
-        self.query_one('#detail-subject', Static).update(subject)
-        self.query_one('#detail-from', Static).update(from_str)
-        self.query_one('#detail-sent', Static).update(sent_str)
-        self.query_one('#detail-status', Static).update(status_str)
-        self.query_one('#detail-changeid', Static).update(change_id)
-        self.query_one('#detail-link', Static).update(link_url)
+        self.query_one('#detail-subject', DetailValue).update(subject)
+        self.query_one('#detail-from', DetailValue).update(from_str)
+        self.query_one('#detail-sent', DetailValue).update(sent_str)
+        self.query_one('#detail-status', DetailValue).update(status_str)
+        self.query_one('#detail-changeid', DetailValue).update(change_id)
+        self.query_one('#detail-link', DetailValue).update(link_url)
 
         # Attestation row
         att = series.get('attestation') or ''
         att_row = self.query_one('#detail-attestation-row', Horizontal)
-        att_widget = self.query_one('#detail-attestation', Static)
+        att_widget = self.query_one('#detail-attestation', DetailValue)
         if att == 'pending' or att == '':
             att_widget.update(RichText('pending (run [u]pdate)', style='dim'))
             att_row.display = True
@@ -2668,11 +2700,11 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             else:
                 noun = 'patch' if len(landed) == 1 else 'patches'
                 landed_str = f'{noun} {_format_positions(landed)} of {num_patches}'
-            self.query_one('#detail-landed', Static).update(landed_str)
+            self.query_one('#detail-landed', DetailValue).update(landed_str)
 
         # Show known revisions (precomputed in _load_series)
         revs = series.get('_revisions', [])
-        rev_widget = self.query_one('#detail-revisions', Static)
+        rev_widget = self.query_one('#detail-revisions', DetailValue)
         if revs:
             rev_str = ', '.join(f'v{r["revision"]}' for r in revs)
             if series.get('has_newer'):
@@ -2686,12 +2718,12 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
 
         if 'branch' in optional_rows:
             branch_name = f'b4/review/{change_id}'
-            self.query_one('#detail-branch', Static).update(branch_name)
+            self.query_one('#detail-branch', DetailValue).update(branch_name)
 
         # Show target branch from preloaded series data or config default
         target_branch = series.get('target_branch') or default_target
         if target_branch:
-            self.query_one('#detail-target', Static).update(target_branch)
+            self.query_one('#detail-target', DetailValue).update(target_branch)
 
     def _resolve_target_branch(self, series: Dict[str, Any]) -> Optional[str]:
         """Resolve the target branch for a series.

@@ -29,6 +29,7 @@ pytest.importorskip('textual')
 from textual.app import App
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.widget import Widget
 from textual.widgets import Footer, Input, ListView, Static
 from textual.widgets._footer import FooterKey
 
@@ -62,6 +63,7 @@ from b4.review_tui._modals import (
     _test_apply_in_worktree,
 )
 from b4.review_tui._tracking_app import (
+    DetailValue,
     TrackedSeriesItem,
     TrackingApp,
     _build_base_suggestions,
@@ -705,7 +707,7 @@ class TestLandedSeries:
                 assert row.display is (text is not None)
                 if text:
                     assert (
-                        str(static_text(app.query_one('#detail-landed', Static)))
+                        str(static_text(app.query_one('#detail-landed', DetailValue)))
                         == text
                     )
 
@@ -1880,8 +1882,8 @@ class TestTrackingDetailPanel:
             assert panel.styles.height is not None
             assert app._selected_series is not None
             assert 'charlie' in app._selected_series.get('subject', '')
-            subject_widget = app.query_one('#detail-subject', Static)
-            from_widget = app.query_one('#detail-from', Static)
+            subject_widget = app.query_one('#detail-subject', DetailValue)
+            from_widget = app.query_one('#detail-from', DetailValue)
             assert (
                 static_text(subject_widget) == '[bpf,v2,0/7] charlie: verifier refactor'
             )
@@ -2001,6 +2003,52 @@ class TestTrackingDetailPanel:
             await pilot.pause()
             assert app._selected_series['change_id'] == 'without-revs'
             assert self._panel_sizes(app) == (height, shorter)
+
+    @pytest.mark.asyncio
+    async def test_cursor_move_does_not_lay_out_the_screen(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Showing another series in the panel only repaints the panel.
+
+        A layout arranges every widget on the screen again, so its cost
+        grows with the length of the list.  The panel rows do not change
+        size with their text, so no layout is needed.
+        """
+        identifier = 'test-detail-no-layout'
+        long_subject = 'a much longer subject ' * 3
+        seed_db(
+            identifier,
+            [
+                {'change_id': 'long', 'subject': f'[PATCH] {long_subject}'},
+                {'change_id': 'short', 'subject': '[PATCH] short'},
+            ],
+        )
+
+        app = TrackingApp(identifier)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle_tracking_app(app, pilot)
+            assert app._selected_series is not None
+            assert app._selected_series['change_id'] == 'short'
+
+            laid_out: List[Widget] = []
+            refresh = Widget.refresh
+
+            def spy(widget: Widget, *args: Any, **kwargs: Any) -> Widget:
+                if kwargs.get('layout'):
+                    laid_out.append(widget)
+                return refresh(widget, *args, **kwargs)
+
+            monkeypatch.setattr(Widget, 'refresh', spy)
+            await pilot.press('j')
+            await pilot.pause()
+            monkeypatch.undo()
+
+            assert app._selected_series['change_id'] == 'long'
+            assert laid_out == []
+            # The longer text still fits: the row is as wide as the panel
+            subject_widget = app.query_one('#detail-subject', DetailValue)
+            assert long_subject.strip() in static_text(subject_widget)
+            assert subject_widget.size.width > len(static_text(subject_widget))
 
 
 class TestTrackingStartupSettle:
@@ -2285,19 +2333,21 @@ class TestLinkRevisionAction:
                     # The revision cron recorded is in the DB now, so the
                     # list must show it even though this link added nothing.
                     assert 'v2' in static_text(
-                        app.query_one('#detail-revisions', Static)
+                        app.query_one('#detail-revisions', DetailValue)
                     )
                 if outcome == 'no-series':
                     assert warnings
                 if outcome in ('cancelled', 'no-series'):
                     assert 'v2' not in static_text(
-                        app.query_one('#detail-revisions', Static)
+                        app.query_one('#detail-revisions', DetailValue)
                     )
                 if outcome != 'linked':
                     return
 
                 assert 'Linked v2' in messages
-                assert 'v2' in static_text(app.query_one('#detail-revisions', Static))
+                assert 'v2' in static_text(
+                    app.query_one('#detail-revisions', DetailValue)
+                )
                 assert any('v1→v2' in row for row in _rendered_rows(app))
                 await pilot.press('a')
                 await pilot.pause()
@@ -3368,7 +3418,7 @@ class TestTargetBranch:
         async with app.run_test(size=(120, 30)) as pilot:
             await settle_tracking_app(app, pilot)
             # Detail panel should be visible after selecting series
-            target_widget = app.query_one('#detail-target', Static)
+            target_widget = app.query_one('#detail-target', DetailValue)
             text = static_text(target_widget)
             assert 'sound/for-next' in text
 
