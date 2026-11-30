@@ -1229,6 +1229,8 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         # unicode control-character guard, for this session only.
         self._badchars_ok: Set[str] = set()
         self._limit_pattern: str = ''
+        # The limit pattern the current list was built with
+        self._listed_limit: str = ''
         self._db_mtime: float = 0.0
         # Detect patchwork configuration
         config = b4.get_main_config()
@@ -1573,6 +1575,19 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         left.update(title_text)
 
         scroll_y = ReplacementListView.capture_scroll(self, '#tracking-list')
+        old_row: Optional[int] = None
+        old_series: Optional[Dict[str, Any]] = None
+        # A new limit pattern makes a different list, so the old row means
+        # nothing in it.
+        if self._listed_limit == self._limit_pattern:
+            try:
+                old_lv = self.query_one('#tracking-list', ListView)
+                old_row = old_lv.index
+                if isinstance(old_lv.highlighted_child, TrackedSeriesItem):
+                    old_series = old_lv.highlighted_child.series
+            except NoMatches:
+                pass
+        self._listed_limit = self._limit_pattern
 
         try:
             footer: Optional[Footer] = self.query_one(Footer)
@@ -1620,17 +1635,7 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             await self.mount(header, before=footer)
             await self.mount(lv, before=footer)
 
-        new_index = 0
-        if self._focus_change_id:
-            for idx, item in enumerate(list_items):
-                if (
-                    isinstance(item, TrackedSeriesItem)
-                    and item.series.get('change_id') == self._focus_change_id
-                ):
-                    new_index = idx
-                    break
-            self._focus_change_id = None
-        lv.index = new_index
+        lv.index = self._cursor_row(list_items, old_row, old_series)
         lv.focus()
 
         # Populate the details panel for the highlighted item now that
@@ -1643,6 +1648,42 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         if isinstance(highlighted, TrackedSeriesItem):
             self._selected_series = highlighted.series
             self._show_details(highlighted.series)
+
+    def _cursor_row(
+        self,
+        items: List[ListItem],
+        old_row: Optional[int],
+        old_series: Optional[Dict[str, Any]],
+    ) -> int:
+        """Pick the row to highlight in a rebuilt list.
+
+        The cursor follows the series it was on, so a refresh does not
+        move it, and goes to the series in ``_focus_change_id`` if one was
+        asked for.  But when an action moves the highlighted series to
+        another tier, or out of the list, following it would throw the
+        cursor across the list.  The cursor then stays on its row, which
+        now holds the next series: that is the one to triage next.
+        """
+        old_change_id = old_series.get('change_id') if old_series else None
+        target = self._focus_change_id or old_change_id
+        self._focus_change_id = None
+        for idx, item in enumerate(items):
+            if not (
+                isinstance(item, TrackedSeriesItem)
+                and item.series.get('change_id') == target
+            ):
+                continue
+            moved = (
+                old_series is not None
+                and target == old_change_id
+                and _effective_tier(item.series) != _effective_tier(old_series)
+            )
+            if not moved:
+                return idx
+            break
+        if old_row is None:
+            return 0
+        return min(old_row, len(items) - 1)
 
     def action_limit(self) -> None:
         self.push_screen(

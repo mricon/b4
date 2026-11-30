@@ -245,6 +245,140 @@ class TestTrackingNavigation:
             assert not isinstance(app.screen, HelpScreen)
 
 
+def _seed_rows(identifier: str, count: int = 5) -> List[str]:
+    """Seed *count* new series and return their change-ids in list order.
+
+    The list shows the most recently tracked series first, so they are
+    inserted in reverse to make row N hold ``row-N``.
+    """
+    change_ids = [f'row-{i}' for i in range(count)]
+    seed_db(
+        identifier,
+        [
+            {
+                'change_id': cid,
+                'subject': f'[PATCH] {cid}',
+                'message_id': f'{cid}@example.com',
+            }
+            for cid in reversed(change_ids)
+        ],
+    )
+    return change_ids
+
+
+async def _snooze_selected(app: TrackingApp, pilot: Any) -> None:
+    await pilot.press('a')
+    await pilot.pause()
+    await pilot.press('s')
+    await pilot.pause()
+    assert isinstance(app.screen, SnoozeScreen)
+    app.screen.query_one('#snooze-tag', Input).value = 'v6.15-rc1'
+    await pilot.press('ctrl+y')
+    await pilot.pause()
+
+
+async def _abandon_selected(app: TrackingApp, pilot: Any) -> None:
+    await pilot.press('a')
+    await pilot.pause()
+    await pilot.press('A')
+    await pilot.pause()
+    assert isinstance(app.screen, ConfirmScreen)
+    await pilot.press('y')
+    await pilot.pause()
+
+
+async def _escape_then_external_write(app: TrackingApp, pilot: Any) -> None:
+    await pilot.press('escape')
+    await pilot.pause()
+    # Another process (cron, a second terminal) touches the database and
+    # the mtime poll rebuilds the list.
+    conn = tracking.get_db(app._identifier)
+    conn.execute("UPDATE series SET message_count = 9 WHERE change_id = 'row-0'")
+    conn.commit()
+    conn.close()
+    app._db_mtime = 0.0
+    app._check_db_changed()
+
+
+class TestTrackingCursorStability:
+    """The cursor must stay where the maintainer is working.
+
+    Triaging a long list means acting on one series after another.  When
+    an action moves the series to another tier, or out of the list, the
+    cursor must stay on the same row, which now holds the next series.
+    Following the series down the list or jumping back to the top makes
+    the maintainer scroll back after every action.
+    """
+
+    @pytest.mark.parametrize(
+        'act, start_row, end_row, end_change_id',
+        [
+            # The snoozed series drops to the inactive tier at the bottom
+            pytest.param(_snooze_selected, 1, 1, 'row-2', id='snooze-leaves-tier'),
+            pytest.param(_abandon_selected, 1, 1, 'row-2', id='abandon-removes'),
+            pytest.param(_abandon_selected, 4, 3, 'row-3', id='abandon-last-row'),
+            # Escape used to forget the selection, so the next rebuild
+            # had nothing to refocus and went to the top.
+            pytest.param(
+                _escape_then_external_write, 3, 3, 'row-3', id='escape-then-rebuild'
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_cursor_keeps_row(
+        self,
+        tmp_path: pathlib.Path,
+        act: Callable[[TrackingApp, Any], Any],
+        start_row: int,
+        end_row: int,
+        end_change_id: str,
+    ) -> None:
+        identifier = 'test-keep-row'
+        change_ids = _seed_rows(identifier)
+
+        app = TrackingApp(identifier)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle_tracking_app(app, pilot)
+            lv = app.query_one('#tracking-list', ListView)
+            items = [c for c in lv.children if isinstance(c, TrackedSeriesItem)]
+            assert [i.series['change_id'] for i in items] == change_ids
+            lv.index = start_row
+            await pilot.pause()
+
+            await act(app, pilot)
+            await pilot.pause()
+            await pilot.pause()
+
+            lv = app.query_one('#tracking-list', ListView)
+            assert lv.index == end_row
+            assert app._selected_series is not None
+            assert app._selected_series['change_id'] == end_change_id
+
+    @pytest.mark.asyncio
+    async def test_new_limit_starts_at_top(self, tmp_path: pathlib.Path) -> None:
+        """A limit that hides the selected series shows its matches from the top.
+
+        The filtered list is a different list, so the old row number means
+        nothing in it.
+        """
+        identifier = 'test-limit-row'
+        _seed_rows(identifier, count=12)
+
+        app = TrackingApp(identifier)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle_tracking_app(app, pilot)
+            app.query_one('#tracking-list', ListView).index = 3
+            await pilot.pause()
+
+            # Matches row-1, row-10 and row-11, but not row-3
+            await TestTrackingLimit._apply_limit(pilot, app, 'row-1')
+            await pilot.pause()
+
+            lv = app.query_one('#tracking-list', ListView)
+            assert len(lv.children) == 3
+            assert lv.index == 0
+
+
 class TestRefreshListWithoutFooter:
     """Regression test for the Footer mount race (flaky NoMatches).
 
