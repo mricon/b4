@@ -4846,3 +4846,123 @@ class TestCreateReviewBranchCleanup:
         assert ecode == 0
         assert head.strip() == tip
         assert not b4.git_branch_exists(gitdir, branch)
+
+
+class TestCreateReviewBranchFollowups:
+    """Follow-up trailers are stored on the message they replied to.
+
+    The series-level follow-ups are shown on every patch and added to every
+    patch on take, so only replies to a real cover letter may go there.
+    Without a cover letter, patch 1 stands in for the cover subject, but a
+    Reviewed-by on patch 1 still belongs to patch 1 alone.
+    """
+
+    AUTHOR = 'Author <author@example.com>'
+    REVIEWER = 'Rev <rev@example.com>'
+    ACKER = 'Ack <ack@example.com>'
+
+    @staticmethod
+    def _msg(
+        msgid: str,
+        subject: str,
+        from_addr: str,
+        body: str,
+        in_reply_to: Optional[str] = None,
+    ) -> email.message.EmailMessage:
+        msg = email.message.EmailMessage()
+        msg['Subject'] = subject
+        msg['From'] = from_addr
+        msg['Date'] = 'Thu, 19 Mar 2026 08:51:12 +0530'
+        msg['Message-Id'] = f'<{msgid}>'
+        if in_reply_to:
+            msg['In-Reply-To'] = f'<{in_reply_to}>'
+            msg['References'] = f'<{in_reply_to}>'
+        msg.set_payload(body)
+        return msg
+
+    @staticmethod
+    def _diff(n: int) -> str:
+        return (
+            f'Change part {n}.\n\n'
+            'Signed-off-by: Author <author@example.com>\n'
+            '---\n'
+            f' f{n}.c | 1 +\n'
+            ' 1 file changed, 1 insertion(+)\n\n'
+            f'diff --git a/f{n}.c b/f{n}.c\n'
+            'index aaa..bbb 100644\n'
+            f'--- a/f{n}.c\n'
+            f'+++ b/f{n}.c\n'
+            '@@ -1,3 +1,4 @@\n'
+            f' void f{n}(void) {{\n'
+            f'+    bar{n}();\n'
+            ' }\n'
+        )
+
+    def _make_series(self, cover: bool) -> b4.LoreSeries:
+        msgs = []
+        if cover:
+            msgs.append(
+                self._msg(
+                    'fu-v1-p0@example.com',
+                    '[PATCH v1 0/2] fu: do things better',
+                    self.AUTHOR,
+                    'This series makes things better.\n',
+                )
+            )
+            msgs.append(
+                self._msg(
+                    'ack-p0@x',
+                    'Re: [PATCH v1 0/2] fu: do things better',
+                    self.ACKER,
+                    f'For the series:\n\nAcked-by: {self.ACKER}\n',
+                    in_reply_to='fu-v1-p0@example.com',
+                )
+            )
+        for i in (1, 2):
+            msgs.append(
+                self._msg(
+                    f'fu-v1-p{i}@example.com',
+                    f'[PATCH v1 {i}/2] fu: part {i}',
+                    self.AUTHOR,
+                    self._diff(i),
+                )
+            )
+        msgs.append(
+            self._msg(
+                'rb-p1@x',
+                'Re: [PATCH v1 1/2] fu: part 1',
+                self.REVIEWER,
+                f'Looks good.\n\nReviewed-by: {self.REVIEWER}\n',
+                in_reply_to='fu-v1-p1@example.com',
+            )
+        )
+        lmbx = b4.LoreMailbox()
+        for msg in msgs:
+            lmbx.add_message(msg)
+        lser = lmbx.get_series(1, codereview_trailers=False)
+        assert lser is not None
+        assert lser.has_cover is cover
+        return lser
+
+    @pytest.mark.parametrize('cover', [True, False], ids=['cover', 'coverless'])
+    def test_patch1_trailer_stays_on_patch1(self, gitdir: str, cover: bool) -> None:
+        base, _tip = TestCreateReviewBranchCleanup._seed_fetch_head(gitdir)
+        branch = 'b4/review/followups'
+
+        review.create_review_branch(
+            gitdir,
+            branch,
+            base,
+            self._make_series(cover),
+            'https://example.com/x',
+            'https://example.com/%s',
+        )
+
+        _cover, tracking = review.load_tracking(gitdir, branch)
+        series_trailers = [t for fu in tracking['followups'] for t in fu['trailers']]
+        assert series_trailers == ([f'Acked-by: {self.ACKER}'] if cover else [])
+        patch_trailers = [
+            [t for fu in p['followups'] for t in fu['trailers']]
+            for p in tracking['patches']
+        ]
+        assert patch_trailers == [[f'Reviewed-by: {self.REVIEWER}'], []]
