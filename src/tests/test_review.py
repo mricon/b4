@@ -19,7 +19,7 @@ from b4 import review, review_tui
 from b4.review import _review
 from b4.review._review import REVIEW_MAGIC_MARKER, check_series_attestation
 
-from .helpers.mail import AUTHOR, MINIMAL_DIFF, make_msg
+from .helpers.mail import AUTHOR, MINIMAL_DIFF, make_msg, series_msgs
 from .helpers.tracking import add_worktree, create_review_branch
 
 # The address-helper functions exposed via review_tui live in a module that
@@ -5632,3 +5632,70 @@ class TestCreateReviewBranchNoCheckout:
         with pytest.raises(SystemExit):
             self._create(gitdir, branch, sideways.strip())
         assert not b4.git_branch_exists(gitdir, branch)
+
+
+class TestCreateReviewBranchFollowups:
+    """Follow-up trailers are stored on the message they replied to.
+
+    The series-level follow-ups are shown on every patch and added to every
+    patch on take, so only replies to a real cover letter may go there.
+    Without a cover letter, patch 1 stands in for the cover subject, but a
+    Reviewed-by on patch 1 still belongs to patch 1 alone.
+    """
+
+    REVIEWER = 'Rev <rev@example.com>'
+    ACKER = 'Ack <ack@example.com>'
+
+    def _make_series(self, cover: bool) -> b4.LoreSeries:
+        msgs = series_msgs('fu', AUTHOR, 1, 2, cover=cover)
+        msgs.append(
+            make_msg(
+                'rb-p1@x',
+                'Re: [PATCH v1 1/2] fu: part 1',
+                from_addr=self.REVIEWER,
+                in_reply_to='fu-v1-p1@example.com',
+                references='<fu-v1-p1@example.com>',
+                body=f'Looks good.\n\nReviewed-by: {self.REVIEWER}\n',
+            )
+        )
+        if cover:
+            msgs.append(
+                make_msg(
+                    'ack-p0@x',
+                    'Re: [PATCH v1 0/2] fu: do things better',
+                    from_addr=self.ACKER,
+                    in_reply_to='fu-v1-p0@example.com',
+                    references='<fu-v1-p0@example.com>',
+                    body=f'For the series:\n\nAcked-by: {self.ACKER}\n',
+                )
+            )
+        lmbx = b4.LoreMailbox()
+        for msg in msgs:
+            lmbx.add_message(msg)
+        lser = lmbx.get_series(1, codereview_trailers=False)
+        assert lser is not None
+        assert lser.has_cover is cover
+        return lser
+
+    @pytest.mark.parametrize('cover', [True, False], ids=['cover', 'coverless'])
+    def test_patch1_trailer_stays_on_patch1(self, gitdir: str, cover: bool) -> None:
+        base, _tip = TestCreateReviewBranchNoCheckout._seed(gitdir)
+        branch = 'b4/review/followups'
+
+        review.create_review_branch(
+            gitdir,
+            branch,
+            base,
+            self._make_series(cover),
+            'https://example.com/x',
+            'https://example.com/%s',
+        )
+
+        _cover, tracking = review.load_tracking(gitdir, branch)
+        series_trailers = [t for fu in tracking['followups'] for t in fu['trailers']]
+        assert series_trailers == ([f'Acked-by: {self.ACKER}'] if cover else [])
+        patch_trailers = [
+            [t for fu in p['followups'] for t in fu['trailers']]
+            for p in tracking['patches']
+        ]
+        assert patch_trailers == [[f'Reviewed-by: {self.REVIEWER}'], []]

@@ -402,8 +402,12 @@ def create_review_branch(
     else:
         cover_content = 'NOTE: No cover letter or first patch available.'
 
-    # Build cover letter follow-ups and reply headers
-    cover_followups = _collect_followups(clmsg, linkmask) if clmsg else list()
+    # Series-level follow-ups get applied to every patch, so collect them
+    # only from a real cover letter; replies to a stand-in patch 1 stay
+    # on patch 1.
+    cover_followups = (
+        _collect_followups(clmsg, linkmask) if clmsg and lser.has_cover else list()
+    )
     cover_reply_headers = _collect_reply_headers(clmsg) if clmsg else {}
 
     # Build per-patch metadata
