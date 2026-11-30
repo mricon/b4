@@ -131,18 +131,21 @@ def run_tracking_tui(
     # revision is one -- and quitting from there must not strand the user on
     # it.  Restoring only after a ReviewApp pass misses every such path.
     focus_change_id: Optional[str] = None
+    details_shown = True
     try:
         while True:
             app = TrackingApp(
                 identifier,
                 original_branch,
                 focus_change_id=focus_change_id,
+                details_shown=details_shown,
                 email_dryrun=email_dryrun,
                 patatt_sign=patatt_sign,
                 original_head=original_head,
             )
             focus_change_id = None
             branch_name = app.run(mouse=use_mouse)
+            details_shown = app.details_shown
 
             if not branch_name:
                 # User quit - exit the loop

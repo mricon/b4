@@ -27,8 +27,10 @@ import pytest
 pytest.importorskip('textual')
 
 from textual.app import App
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Footer, Input, ListView, Static
+from textual.widgets._footer import FooterKey
 
 import b4
 import b4.review
@@ -42,6 +44,7 @@ from b4 import (
     _worktree_merge_in_progress,
 )
 from b4.review_tui._modals import (
+    TRACKING_HELP_LINES,
     ActionItem,
     ActionScreen,
     BadCharsScreen,
@@ -170,6 +173,20 @@ class TestTrackingAppStartup:
             assert 'charlie' in subjects[0]
             assert 'bravo' in subjects[1]
             assert 'alpha' in subjects[2]
+
+
+class TestTrackingHelp:
+    """The help screen must explain every key that the footer offers."""
+
+    def test_every_footer_key_has_a_help_line(self) -> None:
+        help_text = ''.join(TRACKING_HELP_LINES)
+        keys = [
+            binding.key_display or binding.key
+            for binding in TrackingApp.BINDINGS
+            if isinstance(binding, Binding) and binding.show
+        ]
+        missing = [key for key in keys if f'[bold]{key}[/bold]' not in help_text]
+        assert missing == []
 
 
 class TestTrackingNavigation:
@@ -353,6 +370,34 @@ class TestTrackingCursorStability:
             assert lv.index == end_row
             assert app._selected_series is not None
             assert app._selected_series['change_id'] == end_change_id
+
+    @pytest.mark.asyncio
+    async def test_empty_list_offers_no_series_actions(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """A limit that matches nothing leaves no series to act on.
+
+        The footer must stop offering the series keys, or it promises
+        actions that then do nothing.
+        """
+        identifier = 'test-empty-footer'
+        _seed_rows(identifier)
+
+        app = TrackingApp(identifier)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle_tracking_app(app, pilot)
+            assert 'review' in {key.action for key in app.query(FooterKey)}
+
+            await TestTrackingLimit._apply_limit(pilot, app, 'matches-nothing')
+            await pilot.pause()
+            await pilot.pause()
+
+            assert not app.query('#tracking-list')
+            assert app._selected_series is None
+            shown = {key.action for key in app.query(FooterKey)}
+            assert not shown & {'review', 'action'}
+            # The way out of the empty list stays
+            assert 'limit' in shown
 
     @pytest.mark.asyncio
     async def test_new_limit_starts_at_top(self, tmp_path: pathlib.Path) -> None:
@@ -1858,11 +1903,104 @@ class TestTrackingDetailPanel:
             assert app._selected_series is not None
             assert 'alpha' in app._selected_series.get('subject', '')
 
-            # Escape hides the panel
+            # Escape hides the panel, but the series stays selected so
+            # the action keys keep working on it
             await pilot.press('escape')
             await pilot.pause()
             assert panel.styles.height is not None
             assert panel.styles.height.value == 0
+            assert app._selected_series is not None
+            assert 'alpha' in app._selected_series.get('subject', '')
+
+            # The panel stays hidden while the maintainer moves around
+            await pilot.press('k')
+            await pilot.pause()
+            assert panel.styles.height.value == 0
+
+            # 'i' brings it back, showing the series under the cursor,
+            # and hides it again
+            await pilot.press('i')
+            await pilot.pause()
+            assert panel.styles.height.value > 0
+            assert (
+                static_text(subject_widget)
+                == '[drm,v1,0/1] bravo: fix cursor rendering'
+            )
+            await pilot.press('i')
+            await pilot.pause()
+            assert panel.styles.height.value == 0
+
+    @pytest.mark.asyncio
+    async def test_detail_panel_can_start_hidden(self, tmp_path: pathlib.Path) -> None:
+        """An app that takes over from one with a hidden panel keeps it hidden."""
+        seed_db('test-detail-hidden', SAMPLE_SERIES)
+
+        app = TrackingApp('test-detail-hidden', details_shown=False)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle_tracking_app(app, pilot)
+            panel = app.query_one('#details-panel', Vertical)
+            assert panel.styles.height is not None
+            assert panel.styles.height.value == 0
+            assert app._selected_series is not None
+
+            await pilot.press('i')
+            await pilot.pause()
+            assert panel.styles.height.value > 0
+            assert app.details_shown
+
+    @staticmethod
+    def _panel_sizes(app: TrackingApp) -> Tuple[int, int]:
+        """Return the height of the panel and the number of rows it shows."""
+        panel = app.query_one('#details-panel', Vertical)
+        assert panel.styles.height is not None
+        shown = sum(1 for row in panel.children if row.display)
+        return int(panel.styles.height.value), shown
+
+    @pytest.mark.asyncio
+    async def test_detail_panel_height_is_fixed(self, tmp_path: pathlib.Path) -> None:
+        """The panel keeps the height that the tallest tracked series needs.
+
+        A panel that grows and shrinks with its content resizes the list
+        above it on every cursor move, and the list then scrolls by itself.
+        A panel with room for every row that could ever show wastes lines
+        of the list on rows that no tracked series has.
+        """
+        identifier = 'test-detail-height'
+        seed_db(
+            identifier,
+            [
+                # Has a Revisions row
+                {
+                    'change_id': 'with-revs',
+                    'revision': 2,
+                    'revisions': [1, 2],
+                },
+                # Has no Revisions row
+                {'change_id': 'without-revs'},
+            ],
+        )
+
+        app = TrackingApp(identifier)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle_tracking_app(app, pilot)
+            assert app._selected_series is not None
+            assert app._selected_series['change_id'] == 'without-revs'
+            height, shorter = self._panel_sizes(app)
+
+            await pilot.press('j')
+            await pilot.pause()
+            assert app._selected_series['change_id'] == 'with-revs'
+            assert self._panel_sizes(app) == (height, shorter + 1)
+            # Nothing is tracked that needs more rows than this series,
+            # so the panel has no room to spare: border, rows, footer
+            assert height == shorter + 1 + 2
+
+            # A limit hides the tallest series but it is still tracked.
+            # The panel must not change size each time the limit does.
+            await TestTrackingLimit._apply_limit(pilot, app, 'without-revs')
+            await pilot.pause()
+            assert app._selected_series['change_id'] == 'without-revs'
+            assert self._panel_sizes(app) == (height, shorter)
 
 
 class TestTrackingStartupSettle:
@@ -5370,6 +5508,7 @@ class TestTrackingEntryBranchRestore:
 
         class _MovesHeadThenQuits:
             PATCHWORK_SENTINEL = TrackingApp.PATCHWORK_SENTINEL
+            details_shown = True
 
             def __init__(
                 self, identifier: str, original_branch: Optional[str], **kw: Any
@@ -5399,6 +5538,7 @@ class TestTrackingEntryBranchRestore:
 
         class _MovesHeadThenQuits:
             PATCHWORK_SENTINEL = TrackingApp.PATCHWORK_SENTINEL
+            details_shown = True
 
             def __init__(
                 self, identifier: str, original_branch: Optional[str], **kw: Any
@@ -5431,6 +5571,7 @@ class TestTrackingEntryBranchRestore:
 
         class _ReviewsThenQuits:
             PATCHWORK_SENTINEL = TrackingApp.PATCHWORK_SENTINEL
+            details_shown = True
 
             def __init__(
                 self, identifier: str, original_branch: Optional[str], **kw: Any
@@ -5458,6 +5599,47 @@ class TestTrackingEntryBranchRestore:
 
         assert b4.git_get_current_branch(gitdir) == 'work'
 
+    def test_hidden_details_panel_stays_hidden_after_a_review(
+        self, gitdir: str
+    ) -> None:
+        """Each return from a review starts a new tracking app.  A maintainer
+        who hid the details panel must not have to hide it again every time."""
+        review_branch = 'b4/review/entry-details-1'
+        started_with: List[bool] = []
+
+        class _HidesPanelThenReviews:
+            PATCHWORK_SENTINEL = TrackingApp.PATCHWORK_SENTINEL
+
+            def __init__(
+                self,
+                identifier: str,
+                original_branch: Optional[str],
+                details_shown: bool = True,
+                **kw: Any,
+            ) -> None:
+                self.details_shown = details_shown
+                started_with.append(details_shown)
+
+            def run(self, mouse: bool = True) -> Optional[str]:
+                if len(started_with) > 1:
+                    return None
+                self.details_shown = False
+                return review_branch
+
+        with (
+            patch.object(_entry, 'TrackingApp', _HidesPanelThenReviews),
+            patch.object(_entry, 'ReviewApp'),
+            patch.object(
+                b4.review,
+                '_prepare_review_session',
+                return_value={'series': {'revision': 1}},
+            ),
+            patch.object(b4.review, 'load_tracking', side_effect=SystemExit(1)),
+        ):
+            _entry.run_tracking_tui('test-entry-details')
+
+        assert started_with == [True, False]
+
     def test_a_failed_status_sync_closes_the_database(self, gitdir: str) -> None:
         """The connection is opened inside the guard that swallows the
         failure, so a write that raises used to skip the close and leave it
@@ -5474,6 +5656,7 @@ class TestTrackingEntryBranchRestore:
 
         class _ReviewsThenQuits:
             PATCHWORK_SENTINEL = TrackingApp.PATCHWORK_SENTINEL
+            details_shown = True
 
             def __init__(
                 self, identifier: str, original_branch: Optional[str], **kw: Any

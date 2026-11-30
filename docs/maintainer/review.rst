@@ -205,6 +205,9 @@ Key           Action
               by target branch, and
               ``up:`` shows only series with an upgrade available
               (``up:no`` inverts). Multiple tokens combine with AND
+``i``         Details — hide or show the details panel at the bottom.
+              ``Escape`` also hides it. It stays hidden while you move
+              the cursor, which leaves more room for the list
 ``s``         Shell — suspend to an interactive sub-shell
 ``p``         Patchwork — switch to the Patchwork browser (if configured)
 ``T``         Queue — view and deliver queued thank-you messages (visible

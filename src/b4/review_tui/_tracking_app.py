@@ -968,6 +968,33 @@ _TOFU_NOTES: Dict[str, str] = {
 }
 
 
+# The details rows that only some series show
+_OPTIONAL_DETAIL_ROWS = ('landed', 'revisions', 'branch', 'target')
+
+
+def _optional_detail_rows(
+    series: Dict[str, Any], default_target: Optional[str]
+) -> Set[str]:
+    """Tell which of the optional details rows *series* shows."""
+    rows = set()
+    if series.get('landed_positions'):
+        rows.add('landed')
+    if series.get('_revisions') or series.get('needs_update'):
+        rows.add('revisions')
+    # Only these states have a review branch
+    if series.get('status', 'new') in (
+        'reviewing',
+        'replied',
+        'partial',
+        'waiting',
+        'snoozed',
+    ):
+        rows.add('branch')
+    if series.get('target_branch') or default_target:
+        rows.add('target')
+    return rows
+
+
 class TrackedSeriesItem(ListItem):
     """A single tracked series entry in the listing."""
 
@@ -1174,6 +1201,7 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         'update_all': 'App',
         'process_queue': 'App',
         'limit': 'App',
+        'toggle_details': 'App',
         'suspend': 'App',
         'patchwork': 'App',
         'quit': 'App',
@@ -1195,6 +1223,7 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         Binding('d', 'range_diff', 'range-diff'),
         # App-global actions
         Binding('l', 'limit', 'limit'),
+        Binding('i', 'toggle_details', 'details'),
         Binding('s', 'suspend', 'shell'),
         Binding('p', 'patchwork', 'patchwork'),
         Binding('U', 'update_all', 'Update all', key_display='U'),
@@ -1211,6 +1240,7 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         email_dryrun: bool = False,
         patatt_sign: bool = True,
         original_head: Optional[List[str]] = None,
+        details_shown: bool = True,
     ) -> None:
         super().__init__()
         self._identifier = identifier
@@ -1225,6 +1255,10 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         self._patatt_sign = patatt_sign
         self._all_series: List[Dict[str, Any]] = []
         self._selected_series: Optional[Dict[str, Any]] = None
+        # Read back by the caller, which starts a new app after each review
+        self.details_shown = details_shown
+        # How many optional rows the tallest tracked series shows
+        self._details_optional_rows: int = 0
         # Message-IDs the reviewer has explicitly cleared through the
         # unicode control-character guard, for this session only.
         self._badchars_ok: Set[str] = set()
@@ -1500,6 +1534,11 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             reverse=True,
         )
         self._all_series.sort(key=_effective_tier)
+        default_target = b4.review.tracking.get_review_target_branch_default()
+        self._details_optional_rows = max(
+            (len(_optional_detail_rows(s, default_target)) for s in self._all_series),
+            default=0,
+        )
         self.call_later(self._refresh_list)
 
     def _check_db_changed(self) -> None:
@@ -1610,6 +1649,10 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
                 await widget.remove()
 
             if not display_series:
+                self._selected_series = None
+                self._size_details_panel()
+                # No Highlighted event follows to do this
+                self.refresh_bindings()
                 empty = Static(
                     'No tracked series. Use "b4 review track" to add series.',
                     id='tracking-empty',
@@ -2510,10 +2553,35 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         # Exit to review mode
         self.exit(branch_name)
 
-    def _show_details(self, series: Dict[str, Any]) -> None:
+    def _size_details_panel(self) -> None:
+        """Show or hide the details panel.
 
+        The panel is as tall as the tallest tracked series needs, even
+        when the series it shows has fewer rows.  A panel that grew and
+        shrank with its content would resize the list on every cursor
+        move, and the list would scroll by itself.  The series hidden by
+        a limit count too, so a new limit does not resize the panel.
+        """
         try:
             panel = self.query_one('#details-panel', Vertical)
+        except NoMatches:
+            return
+        if self.details_shown and self._selected_series is not None:
+            rows = (
+                len(panel.children)
+                - len(_OPTIONAL_DETAIL_ROWS)
+                + self._details_optional_rows
+            )
+            panel.styles.height = rows + 2  # border-top, footer
+        else:
+            panel.styles.height = 0
+
+    def _show_details(self, series: Dict[str, Any]) -> None:
+        self._size_details_panel()
+        if not self.details_shown:
+            return
+        try:
+            self.query_one('#details-panel', Vertical)
         except NoMatches:
             return
 
@@ -2585,9 +2653,13 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             else:
                 att_row.display = False
 
+        default_target = b4.review.tracking.get_review_target_branch_default()
+        optional_rows = _optional_detail_rows(series, default_target)
+        for name in _OPTIONAL_DETAIL_ROWS:
+            row = self.query_one(f'#detail-{name}-row', Horizontal)
+            row.display = name in optional_rows
+
         landed = series.get('landed_positions') or []
-        landed_row = self.query_one('#detail-landed-row', Horizontal)
-        landed_row.display = bool(landed)
         if landed:
             if len(landed) >= num_patches:
                 landed_str = (
@@ -2599,52 +2671,27 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             self.query_one('#detail-landed', Static).update(landed_str)
 
         # Show known revisions (precomputed in _load_series)
-        revisions_row = self.query_one('#detail-revisions-row', Horizontal)
         revs = series.get('_revisions', [])
+        rev_widget = self.query_one('#detail-revisions', Static)
         if revs:
             rev_str = ', '.join(f'v{r["revision"]}' for r in revs)
-            rev_widget = self.query_one('#detail-revisions', Static)
             if series.get('has_newer'):
                 newest = max(r['revision'] for r in revs)
                 rev_str += f' (v{newest} available — upgrade with [a]ction)'
-                rev_widget.add_class('has-upgrade')
-            else:
-                rev_widget.remove_class('has-upgrade')
+            rev_widget.set_class(bool(series.get('has_newer')), 'has-upgrade')
             rev_widget.update(rev_str)
-            revisions_row.display = True
-        else:
-            if series.get('needs_update'):
-                rev_widget = self.query_one('#detail-revisions', Static)
-                rev_widget.add_class('has-upgrade')
-                rev_widget.update('run [u]pdate to load revision data')
-                revisions_row.display = True
-            else:
-                revisions_row.display = False
+        elif series.get('needs_update'):
+            rev_widget.add_class('has-upgrade')
+            rev_widget.update('run [u]pdate to load revision data')
 
-        # Show branch name for series with a review branch
-        status = series.get('status', 'new')
-        branch_row = self.query_one('#detail-branch-row', Horizontal)
-        if status in ('reviewing', 'replied', 'partial', 'waiting', 'snoozed'):
+        if 'branch' in optional_rows:
             branch_name = f'b4/review/{change_id}'
             self.query_one('#detail-branch', Static).update(branch_name)
-            branch_row.display = True
-        else:
-            branch_row.display = False
 
         # Show target branch from preloaded series data or config default
-        target_row = self.query_one('#detail-target-row', Horizontal)
-        target_branch = (
-            series.get('target_branch')
-            or b4.review.tracking.get_review_target_branch_default()
-        )
+        target_branch = series.get('target_branch') or default_target
         if target_branch:
             self.query_one('#detail-target', Static).update(target_branch)
-            target_row.display = True
-        else:
-            target_row.display = False
-
-        visible_rows = sum(1 for child in panel.children if child.display)
-        panel.styles.height = visible_rows + 2  # +1 border-top, +1 footer
 
     def _resolve_target_branch(self, series: Dict[str, Any]) -> Optional[str]:
         """Resolve the target branch for a series.
@@ -2872,10 +2919,15 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         self._load_series()
 
     def action_hide_details(self) -> None:
-        panel = self.query_one('#details-panel', Vertical)
+        self.details_shown = False
+        self._size_details_panel()
+
+    def action_toggle_details(self) -> None:
+        self.details_shown = not self.details_shown
         if self._selected_series is not None:
-            panel.styles.height = 0
-            self._selected_series = None
+            self._show_details(self._selected_series)
+        else:
+            self._size_details_panel()
 
     def action_take(self) -> None:
         """Show take options dialog for the selected series."""
@@ -4294,8 +4346,6 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             return
         self.notify(f'Abandoned {change_id}')
         self._selected_series = None
-        panel = self.query_one('#details-panel', Vertical)
-        panel.styles.height = 0
         self._invalidate_caches(change_id)
         self._load_series()
 
@@ -5268,8 +5318,6 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         self._fetch_pw_key()
         if self._archive_branch(change_id, revision, review_branch):
             self._selected_series = None
-            panel = self.query_one('#details-panel', Vertical)
-            panel.styles.height = 0
             self._invalidate_caches(change_id)
             self._load_series()
 
@@ -5572,8 +5620,6 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             pw_state=b4.pw_config_state('pw-accept-state'),
         ):
             self._selected_series = None
-            panel = self.query_one('#details-panel', Vertical)
-            panel.styles.height = 0
 
     def _refresh_queue_indicator(self) -> None:
         """Update the title-bar queue count and Q binding visibility."""
