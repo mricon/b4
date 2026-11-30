@@ -5,9 +5,11 @@
 #
 __author__ = 'Konstantin Ryabitsev <konstantin@linuxfoundation.org>'
 
+import asyncio
 import contextlib
 import copy
 import datetime
+import difflib
 import email.message
 import email.parser
 import email.utils
@@ -1661,7 +1663,6 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             title_text += f' (limit: {self._limit_pattern})'
         left.update(title_text)
 
-        scroll_y = ReplacementListView.capture_scroll(self, '#tracking-list')
         old_row: Optional[int] = None
         old_series: Optional[Dict[str, Any]] = None
         # A new limit pattern makes a different list, so the old row means
@@ -1681,18 +1682,17 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         # alignment with every other row.
         widths = msgs_widths(display_series)
 
-        shown_lv = self._list_showing(display_series)
-        if shown_lv is not None:
-            # Building the list again costs more with every row it has,
-            # and most refreshes only change the text of a row or two.
-            lv = shown_lv
+        try:
+            mounted_lv: Optional[ListView] = self.query_one('#tracking-list', ListView)
+        except NoMatches:
+            mounted_lv = None
+        if mounted_lv is not None and display_series:
+            lv = mounted_lv
+            await self._sync_rows(lv, display_series, widths)
             header = self.query_one('#tracking-header', Static)
             header.update(self._header_text(widths))
-            for item, series in zip(lv.children, display_series):
-                if isinstance(item, TrackedSeriesItem):
-                    item.show_series(series, *widths)
         else:
-            built_lv = await self._build_list(display_series, widths, scroll_y)
+            built_lv = await self._build_list(display_series, widths)
             if built_lv is None:
                 return
             lv = built_lv
@@ -1714,21 +1714,76 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         # data can enable other actions
         self.refresh_bindings()
 
-    def _list_showing(self, display_series: List[Dict[str, Any]]) -> Optional[ListView]:
-        """Return the mounted list if it has a row for each series, in order."""
-        try:
-            lv = self.query_one('#tracking-list', ListView)
-        except NoMatches:
-            return None
+    async def _sync_rows(
+        self,
+        lv: ListView,
+        display_series: List[Dict[str, Any]],
+        widths: Tuple[int, int],
+    ) -> None:
+        """Make the mounted list show *display_series*, keeping its rows.
+
+        Building the list again costs more with every row it has.  Most
+        refreshes change the text of a row or two, and most of the others
+        take one series out of its place.  So keep every row whose series
+        stays in order, and remove or mount only the others.
+        """
         shown = [
             item.series.get('change_id')
             if isinstance(item, TrackedSeriesItem)
             else None
             for item in lv.children
         ]
-        if shown != [series.get('change_id') for series in display_series]:
-            return None
-        return lv
+        wanted = [series.get('change_id') for series in display_series]
+        mounted: Set[Widget] = set()
+        if shown != wanted:
+            changes = difflib.SequenceMatcher(
+                a=shown, b=wanted, autojunk=False
+            ).get_opcodes()
+            # Row numbers are about to change.  Take the highlight off
+            # while the cursor still points at the row that has it.
+            lv.index = None
+            with self.app.batch_update():
+                gone = [
+                    row
+                    for tag, start, end, _, _ in changes
+                    if tag in ('delete', 'replace')
+                    for row in range(start, end)
+                ]
+                if gone:
+                    await lv.remove_items(gone)
+                # In list order, so the rows before each new one are
+                # already in their place
+                for tag, _, _, start, end in changes:
+                    if tag not in ('insert', 'replace'):
+                        continue
+                    new_items = [
+                        TrackedSeriesItem(series, *widths)
+                        for series in display_series[start:end]
+                    ]
+                    mounted.update(new_items)
+                    if start < len(lv.children):
+                        await lv.insert(start, new_items)
+                    else:
+                        await lv.extend(new_items)
+            if gone:
+                await self._wait_for_layout()
+        for item, series in zip(lv.children, display_series):
+            if isinstance(item, TrackedSeriesItem) and item not in mounted:
+                item.show_series(series, *widths)
+
+    async def _wait_for_layout(self) -> None:
+        """Wait until the screen has been laid out without the removed rows.
+
+        Textual finds the widget under the mouse pointer in a map that it
+        brings up to date only when it lays out the screen.  A click that
+        is handled before that can reach a row that is gone, and Textual
+        crashes on a widget that has no parent.  Clicks wait behind this
+        refresh, so do not finish it while the map still has those rows.
+        """
+        laid_out = asyncio.Event()
+        # False when the screen is closing: then nothing is left to click
+        if self.screen.call_after_refresh(laid_out.set):
+            await laid_out.wait()
 
     @staticmethod
     def _header_text(widths: Tuple[int, int]) -> str:
@@ -1743,7 +1798,6 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         self,
         display_series: List[Dict[str, Any]],
         widths: Tuple[int, int],
-        scroll_y: float,
     ) -> Optional[ListView]:
         """Replace the list with a new one, or with a notice if it is empty."""
         try:
@@ -1782,7 +1836,7 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             list_items: List[ListItem] = [
                 TrackedSeriesItem(s, *widths) for s in display_series
             ]
-            lv = ReplacementListView(*list_items, id='tracking-list', scroll_y=scroll_y)
+            lv = ReplacementListView(*list_items, id='tracking-list')
             await self.mount(header, before=footer)
             await self.mount(lv, before=footer)
         return lv

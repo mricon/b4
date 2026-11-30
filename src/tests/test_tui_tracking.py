@@ -26,6 +26,7 @@ import pytest
 
 pytest.importorskip('textual')
 
+from textual import events
 from textual.app import App
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -198,7 +199,7 @@ class TestTrackingNavigation:
     async def test_refresh_preserves_scroll_position(
         self, tmp_path: pathlib.Path
     ) -> None:
-        """A list rebuild (e.g. after 'u') must not scroll the viewport."""
+        """A refresh that removes a row (e.g. after 'u') must not scroll the viewport."""
         many = [
             {
                 'change_id': f'test-change-{i:02d}',
@@ -231,8 +232,8 @@ class TestTrackingNavigation:
             assert app._selected_series is not None
             change_id = app._selected_series['change_id']
 
-            # A series that leaves the list forces a rebuild.  It is below
-            # the cursor, so the cursor keeps its row number.
+            # A series leaves the list.  It is below the cursor, so the
+            # cursor keeps its row number.
             conn = tracking.get_db('test-scroll')
             conn.execute(
                 "UPDATE series SET status = 'archived' "
@@ -248,11 +249,10 @@ class TestTrackingNavigation:
             await pilot.pause()
             await pilot.pause()
 
-            new_lv = app.query_one('#tracking-list', ListView)
-            assert new_lv is not lv
-            assert new_lv.index == 26
-            assert round(new_lv.scroll_y) == scroll_before
-            assert round(new_lv.vertical_scrollbar.position) == scroll_before
+            assert len(lv.children) == len(many) - 1
+            assert lv.index == 26
+            assert round(lv.scroll_y) == scroll_before
+            assert round(lv.vertical_scrollbar.position) == scroll_before
             assert app._selected_series is not None
             assert app._selected_series['change_id'] == change_id
 
@@ -503,6 +503,140 @@ class TestTrackingRefreshInPlace:
             status = app.query_one('#detail-status', DetailValue)
             assert 'thanked' in static_text(status)
             assert 'range_diff' not in {key.action for key in app.query(FooterKey)}
+
+    @staticmethod
+    def _archive_row_2(app: TrackingApp) -> None:
+        _external_write(
+            app, "UPDATE series SET status = 'archived' WHERE change_id = 'row-2'"
+        )
+
+    @staticmethod
+    def _snooze_row_2(app: TrackingApp) -> None:
+        _external_write(
+            app, "UPDATE series SET status = 'snoozed' WHERE change_id = 'row-2'"
+        )
+
+    @staticmethod
+    def _track_new_series(app: TrackingApp) -> None:
+        seed_series(app._identifier, 'newest')
+        app._db_mtime = 0.0
+        app._check_db_changed()
+
+    @pytest.mark.parametrize(
+        'change, order, mounted, selected',
+        [
+            pytest.param(
+                '_archive_row_2',
+                ['row-0', 'row-1', 'row-3', 'row-4'],
+                [],
+                'row-3',
+                id='row-leaves',
+            ),
+            # The snoozed series goes to the inactive tier at the bottom
+            pytest.param(
+                '_snooze_row_2',
+                ['row-0', 'row-1', 'row-3', 'row-4', 'row-2'],
+                ['row-2'],
+                'row-3',
+                id='row-moves',
+            ),
+            # The most recently tracked series is the first row, and the
+            # cursor follows its series one row down
+            pytest.param(
+                '_track_new_series',
+                ['newest', 'row-0', 'row-1', 'row-2', 'row-3', 'row-4'],
+                ['newest'],
+                'row-2',
+                id='row-arrives',
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_other_rows_stay_when_one_row_changes_place(
+        self,
+        tmp_path: pathlib.Path,
+        change: str,
+        order: List[str],
+        mounted: List[str],
+        selected: str,
+    ) -> None:
+        """Only the row that leaves, arrives or moves is removed or mounted.
+
+        Triage is a run of actions that each take one series out of its
+        place.  Building the whole list for each of them made every
+        action slower as the list became longer.
+        """
+        identifier = 'test-in-place-rows'
+        _seed_rows(identifier)
+
+        app = TrackingApp(identifier)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle_tracking_app(app, pilot)
+            lv = app.query_one('#tracking-list', ListView)
+            old_items = {
+                item.series['change_id']: item
+                for item in lv.children
+                if isinstance(item, TrackedSeriesItem)
+            }
+            lv.index = 2
+            await pilot.pause()
+
+            getattr(self, change)(app)
+            await pilot.pause()
+            await pilot.pause()
+
+            assert app.query_one('#tracking-list', ListView) is lv
+            items = [c for c in lv.children if isinstance(c, TrackedSeriesItem)]
+            assert [item.series['change_id'] for item in items] == order
+            new = [
+                item.series['change_id']
+                for item in items
+                if item is not old_items.get(item.series['change_id'])
+            ]
+            assert new == mounted
+            # Exactly the row under the cursor is highlighted
+            assert app._selected_series is not None
+            assert app._selected_series['change_id'] == selected
+            assert lv.index == order.index(selected)
+            assert [item for item in items if item.highlighted] == [items[lv.index]]
+
+    @pytest.mark.asyncio
+    async def test_click_on_a_row_that_just_left_is_harmless(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """A click that waits behind a refresh must find the rows on screen.
+
+        Textual finds the widget under the pointer in a map that it only
+        brings up to date when it lays out the screen.  A click handled
+        before that reached the removed row, and Textual crashed on it
+        because the row had no parent any more.
+        """
+        identifier = 'test-in-place-click'
+        _seed_rows(identifier)
+
+        app = TrackingApp(identifier)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle_tracking_app(app, pilot)
+            lv = app.query_one('#tracking-list', ListView)
+            label_region = lv.children[2].query_one(Label).region
+            x, y = label_region.x + 30, label_region.y
+
+            self._archive_row_2(app)
+            for event_type in (events.MouseDown, events.MouseUp):
+                app.post_message(
+                    event_type(
+                        None, x, y, 0, 0, 1, False, False, False, screen_x=x, screen_y=y
+                    )
+                )
+            await pilot.pause()
+            await pilot.pause()
+
+            # run_test() raises on exit if the click crashed the app
+            assert [
+                item.series['change_id']
+                for item in lv.children
+                if isinstance(item, TrackedSeriesItem)
+            ] == ['row-0', 'row-1', 'row-3', 'row-4']
 
     @pytest.mark.asyncio
     async def test_wider_column_realigns_every_row(
