@@ -6872,10 +6872,15 @@ class TestLatePatches:
         async with app.run_test(size=(140, 40)) as pilot:
             await settle_tracking_app(app, pilot)
             series = self._series(app, 'late-1')
-            with patch.object(app, '_add_late_patches') as add:
+            with (
+                patch.object(app, '_add_late_patches') as add,
+                patch.object(app, 'notify') as notify,
+            ):
                 app._on_late_patches_prepared(error, series)
                 await pilot.pause()
                 assert isinstance(app.screen, BadCharsScreen)
                 await pilot.press('enter')
                 await pilot.pause()
             add.assert_not_called()
+            # Named after what was asked for, not after a checkout
+            assert notify.call_args.args[0] == 'No late patches added'

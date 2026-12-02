@@ -2405,17 +2405,19 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         error: b4.BadCharsError,
         series: Dict[str, Any],
         retry: Callable[[], None],
+        declined: str = 'Checkout cancelled',
     ) -> None:
         """Show the control-character finding and retry if the user accepts.
 
         Acceptance is remembered per message-id for the rest of the session,
-        so the reviewer is not asked again for the same series.
+        so the reviewer is not asked again for the same series.  *declined*
+        is what to tell the reviewer otherwise.
         """
         message_id = series.get('message_id', '')
 
         def _on_choice(proceed: Optional[bool]) -> None:
             if not proceed:
-                self.notify('Checkout cancelled', severity='information')
+                self.notify(declined, severity='information')
                 return
             if message_id:
                 self._badchars_ok.add(message_id)
@@ -4110,7 +4112,12 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         if result is None:
             return
         if isinstance(result, b4.BadCharsError):
-            self._confirm_badchars(result, series, self.action_add_late_patches)
+            self._confirm_badchars(
+                result,
+                series,
+                self.action_add_late_patches,
+                declined='No late patches added',
+            )
             return
         lser, prepared = result
 
@@ -5038,6 +5045,7 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
                 result,
                 {'message_id': target_msgid},
                 lambda: self._do_update_revision(change_id, current_rev, target_rev),
+                declined='Update cancelled',
             )
             return
 
