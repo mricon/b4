@@ -5816,3 +5816,142 @@ class TestUpdateGivesWay(SampleSeriesBranch):
         assert trk['patches'][0]['reviews'] == mine
         trailers = [t for fu in trk['patches'][0]['followups'] for t in fu['trailers']]
         assert trailers == [f'Reviewed-by: {reviewer}']
+
+
+class TestAppendLatePatches(SampleSeriesBranch):
+    """A series tracked while it was still reaching lore gets a review
+    branch with only the patches that were there by then.  The maintainer
+    can add the ones that arrived since, so the branch does not stay
+    partial until the series is forgotten and tracked again."""
+
+    def _prepare(self, gitdir: str, msgs: List[Any]) -> Tuple[str, bytes]:
+        return review.prepare_late_patches(
+            gitdir, self.BRANCH, self._series(msgs), self.LINKMASK
+        )
+
+    def _add(self, gitdir: str, msgs: List[Any]) -> int:
+        """What the maintainer's action does when nothing conflicts."""
+        tip, ambytes = self._prepare(gitdir, msgs)
+        b4.git_fetch_am_into_repo(
+            gitdir, ambytes=ambytes, at_base=f'{tip}~1', am_flags=['-3']
+        )
+        return review.append_late_patches(
+            gitdir, self.BRANCH, tip, self._series(msgs), self.LINKMASK
+        )
+
+    @pytest.mark.parametrize(
+        'arrived, complete',
+        [
+            pytest.param([3, 4], True, id='all-arrived'),
+            pytest.param([3], False, id='next-one-arrived'),
+        ],
+    )
+    def test_late_patches_are_added(
+        self, gitdir: str, msgs: List[Any], arrived: List[int], complete: bool
+    ) -> None:
+        self._track(gitdir, msgs[:3])
+        now = msgs[:3] + [msgs[n] for n in arrived]
+
+        assert self._add(gitdir, now) == len(arrived)
+
+        _cover, trk = review.load_tracking(gitdir, self.BRANCH)
+        want = [m['Subject'] for m in now[1:]]
+        assert [p['title'] for p in trk['patches']] == want
+        assert [s.split('] ', 1)[1] for s in want] == self._patch_subjects(gitdir)
+        assert trk['series']['complete'] is complete
+
+    def test_patch_after_a_gap_is_not_offered(
+        self, gitdir: str, msgs: List[Any]
+    ) -> None:
+        """Patch 3 is still missing, and patch 4 cannot go on without it."""
+        self._track(gitdir, msgs[:3])
+
+        with pytest.raises(LookupError):
+            self._prepare(gitdir, [*msgs[:3], msgs[4]])
+
+    def test_patches_already_on_the_branch_are_not_offered(
+        self, gitdir: str, msgs: List[Any]
+    ) -> None:
+        """Tracking data may list fewer patches than the branch has, when
+        a writer that read it before the patches were added saved it back
+        afterwards.  Applying them a second time can only fail."""
+        self._track(gitdir, msgs[:3])
+        cover, stale = review.load_tracking(gitdir, self.BRANCH)
+        self._add(gitdir, msgs)
+        assert review.save_tracking_ref(gitdir, self.BRANCH, cover, stale)
+
+        with pytest.raises(LookupError):
+            self._prepare(gitdir, msgs)
+
+    def test_checked_out_branch_is_refused(self, gitdir: str, msgs: List[Any]) -> None:
+        """Moving a checked out branch to a tree with more patches would
+        show them as changes waiting to be committed."""
+        self._track(gitdir, msgs[:3])
+        worktree = os.path.join(os.path.dirname(gitdir), 'elsewhere')
+        ecode, _out = b4.git_run_command(
+            gitdir, ['worktree', 'add', worktree, self.BRANCH]
+        )
+        assert ecode == 0
+
+        with pytest.raises(LookupError, match='checked out'):
+            self._prepare(gitdir, msgs)
+
+    def test_review_saved_while_applying_is_kept(
+        self, gitdir: str, msgs: List[Any]
+    ) -> None:
+        """Applying takes a while, more so with a conflict to resolve, and
+        another session may save a review in that time."""
+        self._track(gitdir, msgs[:3])
+        tip, ambytes = self._prepare(gitdir, msgs)
+        b4.git_fetch_am_into_repo(
+            gitdir, ambytes=ambytes, at_base=f'{tip}~1', am_flags=['-3']
+        )
+        cover, trk = review.load_tracking(gitdir, self.BRANCH)
+        trk['patches'][0]['reviews'] = {'me@example.com': {'note': 'Keep me'}}
+        assert review.save_tracking_ref(gitdir, self.BRANCH, cover, trk)
+        saved = self._rev(gitdir, self.BRANCH)
+
+        with pytest.raises(RuntimeError, match='has changed'):
+            review.append_late_patches(
+                gitdir, self.BRANCH, tip, self._series(msgs), self.LINKMASK
+            )
+
+        assert self._rev(gitdir, self.BRANCH) == saved
+
+    def test_other_commits_are_not_taken_for_the_patches(
+        self, gitdir: str, msgs: List[Any]
+    ) -> None:
+        """After a conflict resolved by hand, a patch may have been
+        skipped: FETCH_HEAD then holds one commit where two are due."""
+        self._track(gitdir, msgs[:3])
+        tip, _ambytes = self._prepare(gitdir, msgs)
+        _tip, one_patch = self._prepare(gitdir, msgs[:4])
+        b4.git_fetch_am_into_repo(
+            gitdir, ambytes=one_patch, at_base=f'{tip}~1', am_flags=['-3']
+        )
+
+        with pytest.raises(RuntimeError, match='not the late patches'):
+            review.append_late_patches(
+                gitdir, self.BRANCH, tip, self._series(msgs), self.LINKMASK
+            )
+
+        assert self._rev(gitdir, self.BRANCH) == tip
+
+    def test_suspicious_characters_are_the_maintainers_call(
+        self, gitdir: str, msgs: List[Any]
+    ) -> None:
+        """A late patch gets the same scrutiny as the ones that were there
+        when the branch was created."""
+        self._track(gitdir, msgs[:3])
+        late = msgs[3]
+        late.set_payload(
+            late.get_payload().replace('Mostly junk.', 'Mostly‮ junk.'), 'utf-8'
+        )
+
+        with pytest.raises(b4.BadCharsError):
+            self._prepare(gitdir, msgs)
+
+        tip, _ambytes = review.prepare_late_patches(
+            gitdir, self.BRANCH, self._series(msgs), self.LINKMASK, allowbadchars=True
+        )
+        assert tip == self._rev(gitdir, self.BRANCH)
