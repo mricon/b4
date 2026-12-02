@@ -3091,8 +3091,16 @@ def update_series_tracking(
     if update_branch and topdir:
         wantver = current_rev
 
+        # Pin the tip: the save below must not overwrite what someone else
+        # saves while this update is at work.
+        ecode, out = b4.git_run_command(
+            topdir, ['rev-parse', '--verify', '--quiet', f'refs/heads/{branch}']
+        )
+        tip = out.strip()
         try:
-            cover_text, tracking = load_tracking(topdir, branch)
+            if ecode > 0 or not tip:
+                raise SystemExit(1)
+            cover_text, tracking = load_tracking(topdir, branch, rev=tip)
         except SystemExit:
             result['error'] = f'Could not load tracking data from {branch}'
             return result
@@ -3163,9 +3171,17 @@ def update_series_tracking(
             logger.debug('Could not refresh known-revisions: %s', ex)
 
         # Save using ref update (no checkout needed)
-        if not save_tracking_ref(topdir, branch, cover_text, tracking):
-            result['error'] = 'Error saving tracking data'
-            return result
+        if not save_tracking_ref(
+            topdir, branch, cover_text, tracking, expected_tip=tip
+        ):
+            ecode, out = b4.git_run_command(topdir, ['rev-parse', branch])
+            if ecode > 0 or out.strip() == tip:
+                result['error'] = 'Error saving tracking data'
+                return result
+            # Someone else got there first.  What they saved wins, and the
+            # next update starts from it.
+            logger.debug('%s changed during the update, not saving', branch)
+            result['new_trailers'] = 0
 
     # Auto-mark the maintainer's own messages as read.  Two passes:
     # replies sent through b4 were already flagged Seen at send time and

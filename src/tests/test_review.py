@@ -3,8 +3,10 @@ import copy
 import email.message
 import email.utils
 import importlib.util
+import io
 import json
 import logging
+import mailbox
 import os
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 from unittest import mock
@@ -5699,3 +5701,118 @@ class TestCreateReviewBranchFollowups:
             for p in tracking['patches']
         ]
         assert patch_trailers == [[f'Reviewed-by: {self.REVIEWER}'], []]
+
+
+class SampleSeriesBranch:
+    """Helpers for tests that update a review branch made from a sample
+    series: a cover letter and four patches."""
+
+    CHANGE_ID = 'sample-series'
+    BRANCH = f'b4/review/{CHANGE_ID}'
+    LINKMASK = 'https://example.com/%s'
+
+    @pytest.fixture
+    def msgs(self, sampledir: str) -> List[Any]:
+        """The cover letter followed by patches 1/4 to 4/4."""
+        return list(
+            mailbox.mbox(os.path.join(sampledir, 'shazam-git1-just-series.mbox'))
+        )
+
+    @staticmethod
+    def _series(msgs: List[Any]) -> b4.LoreSeries:
+        lmbx = b4.LoreMailbox()
+        for msg in msgs:
+            lmbx.add_message(msg)
+        lser = lmbx.get_series(1)
+        assert lser is not None
+        return lser
+
+    def _track(self, gitdir: str, msgs: List[Any]) -> None:
+        """Create the review branch from *msgs*, on top of HEAD."""
+        lser = self._series(msgs)
+        ifh = io.BytesIO()
+        b4.save_git_am_mbox(lser.get_am_ready(noaddtrailers=True), ifh)
+        b4.git_fetch_am_into_repo(gitdir, ambytes=ifh.getvalue(), at_base='HEAD')
+        review.create_review_branch(
+            gitdir, self.BRANCH, 'HEAD', lser, 'https://example.com/x', self.LINKMASK
+        )
+
+    @staticmethod
+    def _rev(gitdir: str, rev: str) -> str:
+        ecode, out = b4.git_run_command(gitdir, ['rev-parse', rev])
+        assert ecode == 0
+        return out.strip()
+
+    def _update(self, gitdir: str, msgs: List[Any]) -> Dict[str, Any]:
+        series = {
+            'change_id': self.CHANGE_ID,
+            'revision': 1,
+            'status': 'reviewing',
+            'message_id': msgs[0]['Message-Id'].strip('<>'),
+        }
+        with (
+            mock.patch('b4.review._review.retrieve_series_messages', return_value=msgs),
+            mock.patch('b4.review._review.check_series_attestation', return_value=None),
+        ):
+            return review.update_series_tracking(
+                series, 'sample-test', self.LINKMASK, topdir=gitdir
+            )
+
+    def _patch_subjects(self, gitdir: str) -> List[str]:
+        ecode, out = b4.git_run_command(
+            gitdir, ['log', '--reverse', '--format=%s', f'HEAD..{self.BRANCH}~1']
+        )
+        assert ecode == 0
+        return out.splitlines()
+
+
+class TestUpdateGivesWay(SampleSeriesBranch):
+    """An update reads the tracking data, asks lore and the database, and
+    saves.  The maintainer may save a review in that time, from a review
+    session in another terminal, and that must not be lost to an update
+    that nobody is watching (b4 review cron)."""
+
+    def test_review_saved_during_the_update_is_kept(
+        self, gitdir: str, msgs: List[Any]
+    ) -> None:
+        self._track(gitdir, msgs)
+        mine = {'me@example.com': {'note': 'Saved while the update was at work'}}
+        reviewer = 'Rev <rev@example.com>'
+        patch1 = msgs[1]['Message-Id'].strip('<>')
+        msgs.append(
+            make_msg(
+                'rb-p1@x',
+                f'Re: {msgs[1]["Subject"]}',
+                from_addr=reviewer,
+                in_reply_to=patch1,
+                references=f'<{patch1}>',
+                body=f'Looks good.\n\nReviewed-by: {reviewer}\n',
+            )
+        )
+
+        collect_followups = _review._collect_followups
+
+        def save_review_meanwhile(*args: Any) -> List[Any]:
+            cover, trk = review.load_tracking(gitdir, self.BRANCH)
+            trk['patches'][0]['reviews'] = mine
+            assert review.save_tracking_ref(gitdir, self.BRANCH, cover, trk)
+            return collect_followups(*args)
+
+        with mock.patch(
+            'b4.review._review._collect_followups', side_effect=save_review_meanwhile
+        ):
+            result = self._update(gitdir, msgs)
+
+        assert result['error'] is None
+        # Nothing was saved, so the trailer is not reported yet
+        assert result['new_trailers'] == 0
+        _cover, trk = review.load_tracking(gitdir, self.BRANCH)
+        assert trk['patches'][0]['reviews'] == mine
+
+        result = self._update(gitdir, msgs)
+
+        assert result['new_trailers'] == 1
+        _cover, trk = review.load_tracking(gitdir, self.BRANCH)
+        assert trk['patches'][0]['reviews'] == mine
+        trailers = [t for fu in trk['patches'][0]['followups'] for t in fu['trailers']]
+        assert trailers == [f'Reviewed-by: {reviewer}']
