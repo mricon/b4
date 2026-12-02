@@ -2403,7 +2403,8 @@ class ReviewApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[None]):
         """Take over agent reviews stored on the branch behind our back.
 
         ``b4 review batch agent`` can store a review while this session is
-        open, and saving what the session holds would then drop it.
+        open, and saving what the session holds would then drop it.  The
+        same goes for late patches added from the tracking list.
         """
         tip = self._branch_tip()
         if not tip or not self._tracking_tip or tip == self._tracking_tip:
@@ -2412,8 +2413,32 @@ class ReviewApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[None]):
             _cover, stored = b4.review.load_tracking(self._topdir, self._branch, tip)
         except (Exception, SystemExit):
             return
+        added = b4.review.adopt_appended_patches(self._tracking, stored)
+        if added:
+            self._patches = self._tracking['patches']
+            self._reload_commits()
+            self.notify(f'{added} late patch(es) were added to this series')
         if b4.review.adopt_agent_reviews(self._tracking, stored):
             self.notify('Agent review data added while this series was open')
+
+    def _reload_commits(self) -> None:
+        """Read the patch commits of the review branch again."""
+        first_patch = self._series.get('first-patch-commit', '')
+        start = f'{first_patch}~1' if first_patch else self._base_commit
+        ecode, out = b4.git_run_command(
+            self._topdir,
+            ['log', '--reverse', '--format=%H %s', f'{start}..{self._branch}~1'],
+        )
+        if ecode > 0 or not out.strip():
+            return
+        commits = [line.split(' ', 1) for line in out.strip().splitlines()]
+        self._commit_shas = [sha for sha, _subject in commits]
+        self._commit_subjects = [subject for _sha, subject in commits]
+        self._sha_map = {
+            sha[: self._abbrev_len]: (sha, idx)
+            for idx, sha in enumerate(self._commit_shas)
+        }
+        self._populate_patch_list()
 
     def _save_tracking(self) -> bool:
         """Save tracking data to the review branch.  True if it landed."""

@@ -2076,3 +2076,44 @@ async def test_delete_all_notes_asks_only_when_series_notes_shown(
 
     _, stored = b4.review.load_tracking(gitdir, app._branch)
     assert stored == expected
+
+
+class TestSaveAfterLatePatchAppend:
+    """Late patches can be added to a review branch from the tracking list
+    in another terminal while a session is open on it.  The session reads
+    the tracking data once, so saving what it holds would list fewer
+    patches than the branch now has."""
+
+    def test_save_keeps_appended_patches(self, gitdir: str) -> None:
+        branch, _shas = _create_review_branch_with_patches(
+            gitdir, 'late-append', ['patch 1', 'patch 2']
+        )
+        b4.git_run_command(gitdir, ['checkout', '-q', '--detach', f'{branch}~2'])
+        app = ReviewApp(_build_session(gitdir, branch))
+        # What adding does: a third patch, with the tracking commit on top
+        cover, tracking = b4.review.load_tracking(gitdir, branch)
+        ecode, out = b4.git_run_command(
+            gitdir,
+            ['commit-tree', f'{branch}^{{tree}}', '-p', f'{branch}~1', '-m', 'patch 3'],
+        )
+        assert ecode == 0
+        tracking['patches'].append({'title': 'patch 3'})
+        assert b4.review.save_tracking_ref(
+            gitdir, branch, cover, tracking, parent=out.strip()
+        )
+
+        with (
+            mock.patch.object(app, 'notify') as notify,
+            mock.patch.object(app, '_populate_patch_list') as populate,
+        ):
+            app._ensure_review(app._patches[0])['note'] = 'Mine'
+            assert app._save_tracking()
+
+        _cover, stored = b4.review.load_tracking(gitdir, branch)
+        assert [p['title'] for p in stored['patches']][2:] == ['patch 3']
+        assert app._commit_subjects == ['patch 1', 'patch 2', 'patch 3']
+        assert len(app._commit_shas) == len(app._patches) == 3
+        assert [idx for _sha, idx in app._sha_map.values()] == [0, 1, 2]
+        populate.assert_called_once()
+        notify.assert_called_once()
+        assert 'patch' in notify.call_args.args[0]

@@ -1658,6 +1658,29 @@ def adopt_agent_reviews(tracking: Dict[str, Any], stored: Dict[str, Any]) -> int
     return adopted
 
 
+def adopt_appended_patches(tracking: Dict[str, Any], stored: Dict[str, Any]) -> int:
+    """Add the patches that *stored* has after the ones in *tracking*.
+
+    For a writer that holds *tracking* while late patches are added to
+    the branch and saved as *stored*: writing *tracking* back as it is
+    would leave the branch with patches that the tracking data does not
+    list.  The list is extended in place, as the writer may hold a
+    reference to it.
+
+    Returns the number of patches added.
+    """
+    ours: List[Dict[str, Any]] = tracking.setdefault('patches', [])
+    theirs: List[Dict[str, Any]] = stored.get('patches', [])
+    if len(theirs) <= len(ours):
+        return 0
+    if [p.get('link') for p in ours] != [p.get('link') for p in theirs[: len(ours)]]:
+        return 0
+    added = copy.deepcopy(theirs[len(ours) :])
+    ours.extend(added)
+    tracking['series']['complete'] = stored['series'].get('complete')
+    return len(added)
+
+
 def _integrate_agent_reviews(
     topdir: str,
     cover_text: str,

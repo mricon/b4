@@ -5990,3 +5990,30 @@ class TestAppendLatePatches(SampleSeriesBranch):
 
         assert 'late_patches' not in result
         assert self._late_in_db() == 0
+
+    def test_adopt_appended_patches(self) -> None:
+        """A writer that holds tracking data from before the patches were
+        added takes them over, so that saving does not drop them."""
+        ours: Dict[str, Any] = {
+            'series': {'complete': False},
+            'patches': [{'link': 'l/1', 'reviews': {'me@x': {'note': 'mine'}}}],
+        }
+        theirs = {
+            'series': {'complete': True},
+            'patches': [{'link': 'l/1'}, {'link': 'l/2'}, {'link': 'l/3'}],
+        }
+        held = ours['patches']
+
+        assert review.adopt_appended_patches(ours, theirs) == 2
+
+        # In place: sessions keep a reference to the list itself
+        assert ours['patches'] is held
+        assert [p['link'] for p in held] == ['l/1', 'l/2', 'l/3']
+        assert held[0]['reviews'] == {'me@x': {'note': 'mine'}}
+        assert ours['series']['complete'] is True
+        assert review.adopt_appended_patches(ours, theirs) == 0
+        # Not the same series of patches, so not an append
+        other = {'series': {}, 'patches': [{'link': 'l/9'}, {'link': 'l/2'}]}
+        mine = {'series': {}, 'patches': [{'link': 'l/1'}]}
+        assert review.adopt_appended_patches(mine, other) == 0
+        assert len(mine['patches']) == 1
