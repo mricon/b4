@@ -79,12 +79,8 @@ requires an email address and AI agents typically use bogus addresses
 that interfere with patch-based workflows where valid contact
 information is expected.
 
-When a contribution is made with AI assistance, the AI tool MUST be
-credited with an ``Assisted-by:`` trailer that includes the full model
-version identifier. For example::
-
-  Signed-off-by: Your Name <your.email@example.com>
-  Assisted-by: claude-opus-4-6-20250925
+You do not need to add an ``Assisted-by:`` trailer for AI tools. If
+your patch already has one, you do not need to remove it.
 
 The human contributor remains responsible for reviewing all AI-generated
 changes, ensuring correctness, and certifying the DCO via their own
