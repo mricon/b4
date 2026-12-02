@@ -3039,7 +3039,8 @@ def update_series_tracking(
     configured remotes. Without one, the landed patches stay as they were.
 
     Returns {'new_revisions': int, 'new_trailers': int,
-             'error': Optional[str]}.
+             'error': Optional[str]}, and 'late_patches': int when patches
+    that the review branch lacks were newly found on lore.
     """
     result: Dict[str, Any] = {
         'new_revisions': 0,
@@ -3256,6 +3257,13 @@ def update_series_tracking(
         if lser is None:
             result['error'] = f'Could not find series v{wantver} in retrieved messages'
             return result
+
+        # Only say that they are there.  Adding them takes the maintainer:
+        # for suspicious characters, a conflict, or a signing key.
+        late = len(find_late_patches(topdir, tip, lser, tracking, linkmask))
+        b4.review.tracking.set_late_patches(identifier, change_id, current_rev, late)
+        if late and late != series.get('late_patches'):
+            result['late_patches'] = late
 
         # Collect fresh cover followups
         clmsg = (
@@ -3487,8 +3495,10 @@ def update_all_tracking(
     sweep.
 
     Returns a summary dict with keys: series_checked, series_updated,
-    errors, gone, followup_updated, checked_out_skipped, upstream,
-    error_details, cancelled.  ``upstream`` counts the series that
+    errors, gone, followup_updated, checked_out_skipped, late_patches,
+    upstream, error_details, cancelled.  ``late_patches`` counts the
+    series that newly have late patches to add.  ``upstream`` counts the
+    series that
     needed at least one answer from the upstream archive of a partial
     mirror (b4.midmask), because the mirror did not have them.
     """
@@ -3499,6 +3509,7 @@ def update_all_tracking(
         'gone': 0,
         'followup_updated': 0,
         'checked_out_skipped': 0,
+        'late_patches': 0,
         'upstream': 0,
         'error_details': [],
         'cancelled': False,
@@ -3552,6 +3563,8 @@ def update_all_tracking(
                 result['upstream'] += 1
             if r.get('new_revisions') or r.get('new_trailers'):
                 result['series_updated'] += 1
+            if r.get('late_patches'):
+                result['late_patches'] += 1
             if r.get('error'):
                 result['errors'] += 1
                 submitter = series.get('sender_name', 'unknown')
@@ -3652,6 +3665,11 @@ def _cron_update(identifier: str, topdir: Optional[str]) -> None:
         )
     else:
         logger.debug('Checked %s series, no updates', result['series_checked'])
+    if result.get('late_patches'):
+        logger.info(
+            '%s series have late patches to add in b4 review tui',
+            result['late_patches'],
+        )
     if result.get('checked_out_skipped'):
         # Normal while the maintainer works on a branch — debug, not
         # cron mail.  The branch catches up on a later sweep.

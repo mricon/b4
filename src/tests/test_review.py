@@ -22,7 +22,7 @@ from b4.review import _review
 from b4.review._review import REVIEW_MAGIC_MARKER, check_series_attestation
 
 from .helpers.mail import AUTHOR, MINIMAL_DIFF, make_msg, series_msgs
-from .helpers.tracking import add_worktree, create_review_branch
+from .helpers.tracking import add_worktree, create_review_branch, seed_db
 
 # The address-helper functions exposed via review_tui live in a module that
 # imports textual at load time, so the tests that exercise them need the [tui]
@@ -5743,12 +5743,14 @@ class SampleSeriesBranch:
         assert ecode == 0
         return out.strip()
 
-    def _update(self, gitdir: str, msgs: List[Any]) -> Dict[str, Any]:
+    def _update(self, gitdir: str, msgs: List[Any], **known: Any) -> Dict[str, Any]:
+        """Run an update; *known* adds to what the database row says."""
         series = {
             'change_id': self.CHANGE_ID,
             'revision': 1,
             'status': 'reviewing',
             'message_id': msgs[0]['Message-Id'].strip('<>'),
+            **known,
         }
         with (
             mock.patch('b4.review._review.retrieve_series_messages', return_value=msgs),
@@ -5955,3 +5957,36 @@ class TestAppendLatePatches(SampleSeriesBranch):
             gitdir, self.BRANCH, self._series(msgs), self.LINKMASK, allowbadchars=True
         )
         assert tip == self._rev(gitdir, self.BRANCH)
+
+    def _late_in_db(self) -> int:
+        rows = b4.review.tracking.get_all_tracked_series('sample-test')
+        return int(rows[0]['late_patches'])
+
+    def test_update_only_tells_that_late_patches_are_there(
+        self, gitdir: str, msgs: List[Any]
+    ) -> None:
+        """Updates run with nobody watching (b4 review cron, the TUI
+        sweep), and adding patches takes the maintainer: to decide about
+        suspicious characters, to resolve a conflict, to unlock a signing
+        key.  So an update records that the patches have arrived, like it
+        does for a newer revision, and leaves the branch as it is."""
+        seed_db('sample-test', [{'change_id': self.CHANGE_ID, 'status': 'reviewing'}])
+        self._track(gitdir, msgs[:3])
+        last_patch = self._rev(gitdir, f'{self.BRANCH}~1')
+
+        result = self._update(gitdir, msgs)
+
+        assert result['error'] is None
+        assert result['late_patches'] == 2
+        assert self._late_in_db() == 2
+        assert self._rev(gitdir, f'{self.BRANCH}~1') == last_patch
+        _cover, trk = review.load_tracking(gitdir, self.BRANCH)
+        assert len(trk['patches']) == 2
+        # Told once: the next update has no news
+        assert 'late_patches' not in self._update(gitdir, msgs, late_patches=2)
+
+        self._add(gitdir, msgs)
+        result = self._update(gitdir, msgs, late_patches=2)
+
+        assert 'late_patches' not in result
+        assert self._late_in_db() == 0

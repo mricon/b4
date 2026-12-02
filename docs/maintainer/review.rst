@@ -161,7 +161,9 @@ Each row in the tracking list shows:
   has been fetched
 * **Subject** — compact ``[subsystem,vN,0/M]`` prefix followed by the
   series subject. Snoozed series show their wake-up date/time or Git tag
-  before the subject, for example ``(until tag v6.15-rc3)``.
+  before the subject, for example ``(until tag v6.15-rc3)``. The
+  ``0/M`` part is shown in yellow when late patches wait to be added
+  to the review branch (see below).
 
 **Status symbols**
 
@@ -266,6 +268,8 @@ as an additional one (``a``), as a replacement (``r``), or reject it
 * ``[w]`` **Mark as waiting** — waiting on new revision
 * ``[s]`` **Snooze** — defer until a date, duration, or git tag
 * ``[U]`` **Upgrade** — switch to a newer revision (when available)
+* ``[L]`` **Add late patches** — add patches that reached the archive after the
+  review branch was created (when available)
 * ``[l]`` **Link a revision** — manually associate a revision by message-id
 * ``[A]`` **Abandon** / ``[x]`` **Archive**
 
@@ -277,6 +281,8 @@ as an additional one (``a``), as a replacement (``r``), or reject it
 * ``[w]`` **Mark as waiting** — waiting on a new revision
 * ``[s]`` **Snooze** — defer until later
 * ``[U]`` **Upgrade** — switch to a newer revision (when available)
+* ``[L]`` **Add late patches** — add patches that reached the archive after the
+  review branch was created (when available)
 * ``[A]`` **Abandon** / ``[x]`` **Archive**
 
 **New / gone:**
@@ -290,6 +296,8 @@ as an additional one (``a``), as a replacement (``r``), or reject it
 **Waiting:**
 
 * ``[U]`` **Upgrade** — switch to the newer revision (when available)
+* ``[L]`` **Add late patches** — add patches that reached the archive after the
+  review branch was created (when available)
 * ``[r]`` **Review** — return to reviewing
 * ``[l]`` **Link a revision** — manually associate a revision by message-id
 * ``[A]`` **Abandon** / ``[x]`` **Archive**
@@ -314,6 +322,23 @@ as an additional one (``a``), as a replacement (``r``), or reject it
 The details panel at the bottom shows the full original subject, sender,
 attestation status, send date, status, change-ID, lore link, known
 revisions, and the review branch name for active and snoozed series.
+
+**Late patches**
+
+A series tracked while its patches are still reaching the archive (sent
+a few minutes apart, or not archived yet) gets a review branch with
+only the patches that were there by then. When an update finds that
+more of them have arrived, the details panel shows a ``Late`` row and
+the ``0/M`` part of the subject turns yellow. Nothing is applied
+without you: use ``a`` then ``L`` to add the patches on top of the ones
+on the review branch. As with a new review branch, b4 shows suspicious
+characters before applying, and opens a shell if a patch needs a
+conflict resolved.
+
+Only patches that follow the ones on the branch can be added. When a
+patch is missing in the middle, forget the series and track it again
+once it is complete. A review branch that is checked out must be
+switched away from first.
 
 **Attestation display**
 

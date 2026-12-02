@@ -6695,3 +6695,131 @@ class TestUpdateSummary:
             monkeypatch,
         )
         assert messages == expected
+
+
+class TestLatePatches:
+    """Patches that reached lore after the review branch was created are
+    pointed out to the maintainer, who adds them with an action: nothing
+    is applied to the branch without being asked for."""
+
+    IDENT = 'test-late-patches'
+
+    def _app(self, gitdir: str) -> TrackingApp:
+        statuses = {
+            'late-1': 'reviewing',
+            'snoozed-1': 'snoozed',
+            'whole-1': 'reviewing',
+        }
+        for cid, status in statuses.items():
+            create_review_branch(gitdir, cid, identifier=self.IDENT, status=status)
+        seed_db(
+            self.IDENT,
+            [
+                {'change_id': cid, 'status': status, 'num_patches': 4}
+                for cid, status in statuses.items()
+            ],
+        )
+        for cid in ('late-1', 'snoozed-1'):
+            tracking.set_late_patches(self.IDENT, cid, 1, 2)
+        return TrackingApp(self.IDENT)
+
+    @staticmethod
+    def _series(app: TrackingApp, change_id: str) -> Dict[str, Any]:
+        for item in app.query_one('#tracking-list', ListView).children:
+            if isinstance(item, TrackedSeriesItem):
+                if item.series['change_id'] == change_id:
+                    return item.series
+        raise AssertionError(f'{change_id} is not listed')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'change_id, notice, action',
+        [
+            pytest.param(
+                'late-1',
+                '2 more patches reached lore — add with [a]ction',
+                True,
+                id='late',
+            ),
+            # Says only what the action menu of this status can do
+            pytest.param(
+                'snoozed-1', '2 more patches reached lore', False, id='late-snoozed'
+            ),
+            pytest.param('whole-1', None, False, id='whole'),
+        ],
+    )
+    async def test_notice_and_action_only_with_late_patches(
+        self, gitdir: str, change_id: str, notice: Optional[str], action: bool
+    ) -> None:
+        app = self._app(gitdir)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle_tracking_app(app, pilot)
+            series = self._series(app, change_id)
+
+            app._show_details(series)
+            row = app.query_one('#detail-late-row', Horizontal)
+            assert row.display is (notice is not None)
+            if notice:
+                text = str(static_text(app.query_one('#detail-late', DetailValue)))
+                assert text == notice
+
+            app._selected_series = series
+            app.action_action()
+            await pilot.pause()
+            assert ('late' in _get_action_keys(app)) is action
+            await pilot.press('escape')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('resolved', [True, False], ids=['resolved', 'given-up'])
+    async def test_conflict_is_the_maintainers_to_resolve(
+        self, gitdir: str, resolved: bool
+    ) -> None:
+        """A late patch that does not apply goes to a shell, like any
+        other apply.  The patches are added only when that worked out."""
+        app = self._app(gitdir)
+        lser = Mock()
+        conflict = b4.AmConflictError('/wt', 'conflict', 'f' * 40)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle_tracking_app(app, pilot)
+            series = self._series(app, 'late-1')
+            with (
+                patch.object(b4, 'git_get_toplevel', return_value='/repo'),
+                patch.object(b4, 'git_fetch_am_into_repo', side_effect=conflict) as am,
+                patch.object(b4, 'resolve_am_conflict_in_shell', return_value=resolved),
+                patch.object(
+                    b4.review, 'append_late_patches', return_value=2
+                ) as append,
+                patch.object(_tracking_app, '_wait_for_enter'),
+            ):
+                added = app._add_late_patches(series, lser, 'abc123', b'mbox', 'l/%s')
+
+            assert am.call_args.kwargs['at_base'] == 'abc123~1'
+            assert am.call_args.kwargs['resolve'] is True
+            if resolved:
+                assert added == 2
+                append.assert_called_once_with(
+                    '/repo', 'b4/review/late-1', 'abc123', lser, 'l/%s'
+                )
+            else:
+                assert added == 0
+                append.assert_not_called()
+        rows = tracking.get_all_tracked_series(self.IDENT)
+        late = {r['change_id']: r['late_patches'] for r in rows}
+        assert late['late-1'] == (0 if resolved else 2)
+
+    @pytest.mark.asyncio
+    async def test_suspicious_characters_are_shown_before_adding(
+        self, gitdir: str
+    ) -> None:
+        app = self._app(gitdir)
+        error = b4.BadCharsError('[PATCH 3/4] Late', 'a\u200cb', 1, '\u200c')
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle_tracking_app(app, pilot)
+            series = self._series(app, 'late-1')
+            with patch.object(app, '_add_late_patches') as add:
+                app._on_late_patches_prepared(error, series)
+                await pilot.pause()
+                assert isinstance(app.screen, BadCharsScreen)
+                await pilot.press('enter')
+                await pilot.pause()
+            add.assert_not_called()

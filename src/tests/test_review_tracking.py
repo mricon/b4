@@ -38,7 +38,12 @@ from .helpers.mail import (
     make_msg,
     series_msgs,
 )
-from .helpers.tracking import add_worktree, create_review_branch, make_tracking_data
+from .helpers.tracking import (
+    add_worktree,
+    create_review_branch,
+    make_tracking_data,
+    seed_db,
+)
 
 
 def _insert_patches(
@@ -5905,3 +5910,43 @@ class TestParseFollowupComments:
         entries = {e['msgid']: e for e in comments.get(1, [])}
         assert 'late@x' in entries
         assert entries['late@x']['depth'] == depth
+
+
+class TestLatePatchesCount:
+    """The number of patches that reached lore after the review branch was
+    created is kept with the series, for the tracking list to show."""
+
+    def test_count_is_stored_with_the_series(self) -> None:
+        seed_db('late-count', [{'change_id': 'late-1'}, {'change_id': 'whole-1'}])
+
+        review_tracking.set_late_patches('late-count', 'late-1', 1, 2)
+
+        rows = review_tracking.get_all_tracked_series('late-count')
+        assert {r['change_id']: r['late_patches'] for r in rows} == {
+            'late-1': 2,
+            'whole-1': 0,
+        }
+
+    def test_same_count_does_not_touch_the_database(self) -> None:
+        """The tracking list reloads when the database file changes, and
+        every update of every series records its count."""
+        seed_db('late-same', [{'change_id': 'late-1'}])
+        review_tracking.set_late_patches('late-same', 'late-1', 1, 2)
+        db_path = review_tracking.get_db_path('late-same')
+        os.utime(db_path, (1, 1))
+
+        review_tracking.set_late_patches('late-same', 'late-1', 1, 2)
+
+        assert os.path.getmtime(db_path) == 1
+
+    def test_older_database_gets_the_column(self) -> None:
+        seed_db('late-older', [{'change_id': 'late-1'}])
+        raw = sqlite3.connect(review_tracking.get_db_path('late-older'))
+        raw.execute('ALTER TABLE series DROP COLUMN late_patches')
+        raw.execute('UPDATE schema_version SET version = 11')
+        raw.commit()
+        raw.close()
+
+        rows = review_tracking.get_all_tracked_series('late-older')
+
+        assert [r['late_patches'] for r in rows] == [0]

@@ -120,6 +120,7 @@ _ACTION_SHORTCUTS: Dict[str, str] = {
     'snooze': 's',
     'unsnooze': 'u',
     'upgrade': 'U',
+    'late': 'L',
     'link': 'l',
     'thank': 't',
     'abandon': 'A',
@@ -971,8 +972,11 @@ _TOFU_NOTES: Dict[str, str] = {
 }
 
 
+# The statuses whose action menu offers to add late patches
+_LATE_PATCH_STATUSES = ('reviewing', 'replied', 'partial', 'waiting')
+
 # The details rows that only some series show
-_OPTIONAL_DETAIL_ROWS = ('landed', 'revisions', 'branch', 'target')
+_OPTIONAL_DETAIL_ROWS = ('landed', 'late', 'revisions', 'branch', 'target')
 
 
 def _optional_detail_rows(
@@ -982,6 +986,8 @@ def _optional_detail_rows(
     rows = set()
     if series.get('landed_positions'):
         rows.add('landed')
+    if series.get('late_patches'):
+        rows.add('late')
     if series.get('_revisions') or series.get('needs_update'):
         rows.add('revisions')
     # Only these states have a review branch
@@ -1138,7 +1144,10 @@ class TrackedSeriesItem(ListItem):
         label.append(f'  {symbol}{flag}  ')
         label.append(prefix_head)
         label.append(ver_token, style=accent if ver_accent else '')
-        label.append(prefix_tail)
+        # Late patches wait to be added to the review branch
+        label.append(
+            prefix_tail, style=accent if self.series.get('late_patches') else ''
+        )
         if status == 'snoozed':
             snoozed_until = self.series.get('snoozed_until')
             if snoozed_until:
@@ -1206,7 +1215,7 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
     .details-row {
         height: 1;
     }
-    #detail-revisions.has-upgrade {
+    #detail-revisions.has-upgrade, #detail-late {
         color: ansi_bright_yellow;
         text-style: bold;
     }
@@ -1397,6 +1406,9 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             with Horizontal(classes='details-row', id='detail-landed-row'):
                 yield Static('Landed:', classes='details-label')
                 yield DetailValue('detail-landed')
+            with Horizontal(classes='details-row', id='detail-late-row'):
+                yield Static('Late:', classes='details-label')
+                yield DetailValue('detail-late')
             with Horizontal(classes='details-row'):
                 yield Static('Sent:', classes='details-label')
                 yield DetailValue('detail-sent')
@@ -2048,6 +2060,10 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
                 'thanked',
             ) and self._selected_series.get('has_newer'):
                 actions.append(('upgrade', 'Upgrade to newer revision'))
+            if status in _LATE_PATCH_STATUSES and self._selected_series.get(
+                'late_patches'
+            ):
+                actions.append(('late', 'Add late patches'))
             if status == 'waiting':
                 actions.append(('review', 'Review'))
             if status in ('accepted', 'partial'):
@@ -2079,6 +2095,7 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             'abandon': self.action_abandon,
             'thank': self.action_thank,
             'upgrade': self.action_update_revision,
+            'late': self.action_add_late_patches,
             'link': self.action_link_revision,
             'archive': self.action_archive,
             'waiting': self.action_waiting,
@@ -2819,6 +2836,14 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
                 landed_str = f'{noun} {_format_positions(landed)} of {num_patches}'
             self.query_one('#detail-landed', DetailValue).update(landed_str)
 
+        late = series.get('late_patches') or 0
+        if late:
+            noun = 'patch' if late == 1 else 'patches'
+            late_str = f'{late} more {noun} reached lore'
+            if series.get('status') in _LATE_PATCH_STATUSES:
+                late_str += ' — add with [a]ction'
+            self.query_one('#detail-late', DetailValue).update(late_str)
+
         # Show known revisions (precomputed in _load_series)
         revs = series.get('_revisions', [])
         rev_widget = self.query_one('#detail-revisions', DetailValue)
@@ -3045,6 +3070,9 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             parts.append(f'{updated} updated')
         if errors:
             parts.append(f'{errors} error(s)')
+        late = result.get('late_patches', 0)
+        if late:
+            parts.append(f'{late} with late patches to add')
         skipped = result.get('checked_out_skipped', 0)
         if skipped:
             parts.append(f'{skipped} checked-out branch(es) left alone')
@@ -4042,6 +4070,99 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             self._finalize_take(topdir, target_branch, change_id, series, new_status)
             _wait_for_enter()
             return new_status
+
+    def action_add_late_patches(self) -> None:
+        """Add the patches that reached lore after the branch was created."""
+        series = self._selected_series
+        topdir = b4.git_get_toplevel()
+        if not series or not series.get('late_patches') or not topdir:
+            return
+        branch = f'b4/review/{series.get("change_id", "")}'
+        message_id = series.get('message_id', '')
+        config = b4.get_main_config()
+        linkmask = str(config.get('linkmask', 'https://lore.kernel.org/r/%s'))
+
+        def _fetch_and_prepare() -> Union[
+            Tuple[b4.LoreSeries, str, bytes, str], b4.BadCharsError
+        ]:
+            with _quiet_worker():
+                msgs = b4.review.retrieve_series_messages(series, self._identifier)
+                lser = b4.review._get_lore_series(msgs, wantver=series.get('revision'))
+                try:
+                    tip, ambytes = b4.review.prepare_late_patches(
+                        topdir,
+                        branch,
+                        lser,
+                        linkmask,
+                        allowbadchars=message_id in self._badchars_ok,
+                    )
+                except b4.BadCharsError as ex:
+                    # Returned rather than raised: the caller offers the
+                    # reviewer a chance to look at it and continue.
+                    return ex
+                return lser, tip, ambytes, linkmask
+
+        self.push_screen(
+            WorkerScreen('Retrieving late patches\u2026', _fetch_and_prepare),
+            callback=lambda result: self._on_late_patches_prepared(result, series),
+        )
+
+    def _on_late_patches_prepared(self, result: Any, series: Dict[str, Any]) -> None:
+        """Handle the result from the late patches worker."""
+        if result is None:
+            return
+        if isinstance(result, b4.BadCharsError):
+            self._confirm_badchars(result, series, self.action_add_late_patches)
+            return
+        lser, tip, ambytes, linkmask = result
+        # Suspended, so the maintainer sees the patches go on, and can
+        # resolve a conflict or unlock a signing key
+        with suspended(self):
+            added = self._add_late_patches(series, lser, tip, ambytes, linkmask)
+        if added:
+            self.notify(f'Added {added} late patch(es)')
+        self._focus_change_id = series.get('change_id')
+        self._invalidate_caches()
+        self._load_series()
+
+    def _add_late_patches(
+        self,
+        series: Dict[str, Any],
+        lser: b4.LoreSeries,
+        tip: str,
+        ambytes: bytes,
+        linkmask: str,
+    ) -> int:
+        """Apply the late patches and add them to the review branch."""
+        topdir = b4.git_get_toplevel()
+        if not topdir:
+            return 0
+        change_id = series.get('change_id', '')
+        branch = f'b4/review/{change_id}'
+        origin = linkmask % series.get('message_id', '')
+        try:
+            try:
+                b4.git_fetch_am_into_repo(
+                    topdir,
+                    ambytes=ambytes,
+                    at_base=f'{tip}~1',
+                    origin=origin,
+                    am_flags=['-3'],
+                    resolve=True,
+                )
+            except b4.AmConflictError as cex:
+                if not b4.resolve_am_conflict_in_shell(topdir, cex, origin=origin):
+                    _wait_for_enter()
+                    return 0
+            added = b4.review.append_late_patches(topdir, branch, tip, lser, linkmask)
+        except RuntimeError as ex:
+            logger.critical('Could not add late patches: %s', ex)
+            _wait_for_enter()
+            return 0
+        b4.review.tracking.set_late_patches(
+            self._identifier, change_id, series.get('revision', 1), 0
+        )
+        return added
 
     def action_rebase(self) -> None:
         """Rebase the review branch on top of current HEAD."""

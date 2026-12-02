@@ -28,7 +28,7 @@ logger = b4.logger
 REVIEW_METADATA_DIR = 'b4-review'
 REVIEW_METADATA_FILE = 'metadata.json'
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 SERIES_PATCHES_DDL = """
 CREATE TABLE IF NOT EXISTS series_patches (
@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS series (
     target_branch TEXT,
     is_rethreaded INTEGER DEFAULT 0,
     thread_msgids TEXT,
+    late_patches INTEGER DEFAULT 0,
     UNIQUE (change_id, revision)
 );
 
@@ -217,6 +218,10 @@ def _migrate_db_if_needed(conn: sqlite3.Connection) -> None:
         existing = {row[1] for row in conn.execute('PRAGMA table_info(series)')}
         if 'thread_msgids' not in existing:
             conn.execute('ALTER TABLE series ADD COLUMN thread_msgids TEXT')
+    if version < 12:
+        existing = {row[1] for row in conn.execute('PRAGMA table_info(series)')}
+        if 'late_patches' not in existing:
+            conn.execute('ALTER TABLE series ADD COLUMN late_patches INTEGER DEFAULT 0')
     conn.execute('UPDATE schema_version SET version = ?', (SCHEMA_VERSION,))
     conn.commit()
 
@@ -1242,9 +1247,11 @@ def get_all_tracked_series(identifier: str) -> list[dict[str, Any]]:
 
     Returns a list of dicts with keys: track_id, change_id, revision, subject,
     sender_name, sender_email, sent_at, added_at, status, num_patches,
-    message_id, pw_series_id, message_count, seen_message_count, and
-    landed_positions (the 1-based positions of the tracked revision's
-    patches that have landed on a checked remote).
+    message_id, pw_series_id, message_count, seen_message_count,
+    late_patches (how many patches reached lore after the review branch
+    was created and can be added to it), and landed_positions (the 1-based
+    positions of the tracked revision's patches that have landed on a
+    checked remote).
 
     The ``attestation`` field carries the live trust-on-first-use status
     of each signature, and ``tofu`` its details (see
@@ -1259,7 +1266,7 @@ def get_all_tracked_series(identifier: str) -> list[dict[str, Any]]:
             SELECT track_id, change_id, revision, subject, sender_name, sender_email,
                    sent_at, added_at, status, num_patches, message_id, pw_series_id,
                    message_count, seen_message_count, last_activity_at, attestation,
-                   target_branch, is_rethreaded, snoozed_until
+                   target_branch, is_rethreaded, snoozed_until, late_patches
             FROM series
             ORDER BY added_at DESC
         """)
@@ -1286,6 +1293,7 @@ def get_all_tracked_series(identifier: str) -> list[dict[str, Any]]:
                     'target_branch': row[16],
                     'is_rethreaded': bool(row[17]),
                     'snoozed_until': row[18],
+                    'late_patches': row[19] or 0,
                 }
             )
         # One query for every series, rather than one per row
@@ -2274,6 +2282,25 @@ def update_attestation(
         conn.close()
     except Exception:
         pass
+
+
+def set_late_patches(
+    identifier: str, change_id: str, revision: int, count: int
+) -> None:
+    """Record how many late patches can be added to the review branch."""
+    try:
+        conn = get_db(identifier)
+        # An unchanged count must not touch the file: the tracking list
+        # reloads whenever the database changes.
+        conn.execute(
+            'UPDATE series SET late_patches = ? WHERE change_id = ?'
+            ' AND revision = ? AND COALESCE(late_patches, 0) != ?',
+            (count, change_id, revision, count),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as ex:
+        logger.debug('Could not record late patches: %s', ex)
 
 
 def update_series_status(
