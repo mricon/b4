@@ -5820,6 +5820,49 @@ class TestUpdateGivesWay(SampleSeriesBranch):
         assert trailers == [f'Reviewed-by: {reviewer}']
 
 
+class TestUpdateFollowupsWithGap(SampleSeriesBranch):
+    """A review branch made from a series with a patch missing in the
+    middle has fewer patches than the series has positions.  Follow-up
+    trailers are added to the patch on take, so each must stay with the
+    patch that it was sent for."""
+
+    REVIEWER = 'Rev <rev@example.com>'
+
+    def _reviewed_by(self, patch: Any) -> Any:
+        msgid = patch['Message-Id'].strip('<>')
+        return make_msg(
+            f'rb-{msgid}',
+            f'Re: {patch["Subject"]}',
+            from_addr=self.REVIEWER,
+            in_reply_to=msgid,
+            references=f'<{msgid}>',
+            body=f'Looks good.\n\nReviewed-by: {self.REVIEWER}\n',
+        )
+
+    @pytest.mark.parametrize(
+        'reviewed, want',
+        [
+            # Patches 1 and 3 are on the branch
+            pytest.param(
+                3, [[], ['Reviewed-by: Rev <rev@example.com>']], id='on-branch'
+            ),
+            pytest.param(2, [[], []], id='not-on-branch'),
+        ],
+    )
+    def test_trailer_stays_with_its_patch(
+        self, gitdir: str, msgs: List[Any], reviewed: int, want: List[List[str]]
+    ) -> None:
+        self._track(gitdir, [msgs[0], msgs[1], msgs[3]])
+
+        result = self._update(gitdir, [*msgs, self._reviewed_by(msgs[reviewed])])
+
+        assert result['error'] is None
+        _cover, trk = review.load_tracking(gitdir, self.BRANCH)
+        assert [
+            [t for fu in p['followups'] for t in fu['trailers']] for p in trk['patches']
+        ] == want
+
+
 class TestAppendLatePatches(SampleSeriesBranch):
     """A series tracked while it was still reaching lore gets a review
     branch with only the patches that were there by then.  The maintainer

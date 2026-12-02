@@ -4105,8 +4105,11 @@ class TestUpdateSeriesTrackingCodeReviewSearch:
             sender_email='author@example.com',
             expected=2,
             patches=[
-                {'subject': 'thing: part 1', 'message-id': 'thing-v2-p1@example.com'},
-                {'subject': 'thing: part 2', 'message-id': 'thing-v2-p2@example.com'},
+                {
+                    'title': f'thing: part {n}',
+                    'header-info': {'msgid': f'thing-v2-p{n}@example.com'},
+                }
+                for n in (1, 2)
             ],
         )
 

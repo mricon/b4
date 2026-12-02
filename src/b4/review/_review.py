@@ -3294,13 +3294,13 @@ def update_series_tracking(
         )
         new_cover_followups = _collect_followups(clmsg, linkmask) if clmsg else list()
 
-        # Collect fresh per-patch followups
-        new_patch_followups: List[Any] = []
-        for pmsg in lser.patches[1:]:
-            if pmsg is None:
-                new_patch_followups.append([])
-                continue
-            new_patch_followups.append(_collect_followups(pmsg, linkmask))
+        # Collect fresh per-patch followups.  The branch may lack some of
+        # the patches of the series, so go by message-id, not by position.
+        fresh_followups = {
+            pmsg.msgid: _collect_followups(pmsg, linkmask)
+            for pmsg in lser.patches[1:]
+            if pmsg is not None
+        }
 
         # Count new trailers by diffing against existing data
         def _trailer_set(followups: List[Any]) -> Set[str]:
@@ -3314,21 +3314,16 @@ def update_series_tracking(
         new_cover = _trailer_set(new_cover_followups)
         new_count = len(new_cover - old_cover)
 
-        patches = tracking.get('patches', [])
-        for i, new_fu in enumerate(new_patch_followups):
-            if i < len(patches):
-                old_set = _trailer_set(patches[i].get('followups', []))
-            else:
-                old_set = set()
+        tracking['followups'] = new_cover_followups
+        for patch in tracking.get('patches', []):
+            new_fu = fresh_followups.get(patch.get('header-info', {}).get('msgid'))
+            if new_fu is None:
+                continue
+            old_set = _trailer_set(patch.get('followups', []))
             new_count += len(_trailer_set(new_fu) - old_set)
+            patch['followups'] = new_fu
 
         result['new_trailers'] = new_count
-
-        # Update tracking data
-        tracking['followups'] = new_cover_followups
-        for i, new_fu in enumerate(new_patch_followups):
-            if i < len(patches):
-                patches[i]['followups'] = new_fu
 
         # Refresh the portable revisions catalog so any newly discovered
         # version (and rethread patch lists) travels with the branch on push.
