@@ -1659,26 +1659,27 @@ def adopt_agent_reviews(tracking: Dict[str, Any], stored: Dict[str, Any]) -> int
 
 
 def adopt_appended_patches(tracking: Dict[str, Any], stored: Dict[str, Any]) -> int:
-    """Add the patches that *stored* has after the ones in *tracking*.
+    """Add the patches that *stored* has and *tracking* lacks.
 
     For a writer that holds *tracking* while late patches are added to
     the branch and saved as *stored*: writing *tracking* back as it is
     would leave the branch with patches that the tracking data does not
-    list.  The list is extended in place, as the writer may hold a
+    list.  The list is changed in place, as the writer may hold a
     reference to it.
 
     Returns the number of patches added.
     """
     ours: List[Dict[str, Any]] = tracking.setdefault('patches', [])
     theirs: List[Dict[str, Any]] = stored.get('patches', [])
-    if len(theirs) <= len(ours):
+    held = {_patch_msgid(pmeta): pmeta for pmeta in ours}
+    order = [_patch_msgid(pmeta) for pmeta in theirs]
+    if len(theirs) <= len(ours) or [m for m in order if m in held] != list(held):
         return 0
-    if [p.get('link') for p in ours] != [p.get('link') for p in theirs[: len(ours)]]:
-        return 0
-    added = copy.deepcopy(theirs[len(ours) :])
-    ours.extend(added)
-    tracking['series']['complete'] = stored['series'].get('complete')
-    return len(added)
+    added = len(theirs) - len(ours)
+    ours[:] = [held.get(_patch_msgid(p)) or copy.deepcopy(p) for p in theirs]
+    for key in ('complete', 'first-patch-commit'):
+        tracking['series'][key] = stored['series'].get(key)
+    return added
 
 
 def _integrate_agent_reviews(
@@ -2916,37 +2917,51 @@ def _prev_thread_msgids(topdir: str, change_id: str) -> Optional[Set[str]]:
     return msgids
 
 
+def _patch_msgid(pmeta: Dict[str, Any]) -> str:
+    """Return the message-id of a patch in the tracking data."""
+    return str(pmeta.get('header-info', {}).get('msgid', ''))
+
+
+class LatePatches(NamedTuple):
+    """Late patches made ready to be added to a review branch."""
+
+    # The tracking commit that the branch pointed to
+    tip: str
+    # The commit to apply the mailbox on
+    base: str
+    ambytes: bytes
+    # Whether the mailbox has all patches of the branch, not only late ones
+    rebuild: bool
+    # Titles of the patches that a rebuild is known to change on the branch
+    changed: List[str]
+
+
 def find_late_patches(
     topdir: str,
     tip: str,
     lser: b4.LoreSeries,
     tracking: Dict[str, Any],
-    linkmask: str,
-) -> List[b4.LoreMessage]:
-    """Return the patches that reached lore after the review branch was created.
+) -> Tuple[List[b4.LoreMessage], bool]:
+    """Find the patches that reached lore after the review branch was created.
 
     A series tracked while its patches were still arriving gets a branch
     with only the ones that were there by then.  *tip* is the tracking
     commit that *tracking* was read from.
 
-    Only the patches that follow the ones on the branch count: a gap in the
-    middle can't be filled without rebuilding the branch.
+    Returns the late patches, and whether one of them goes before a patch
+    that is on the branch.  Those can't be appended: the patch commits
+    have to be rebuilt.
     """
     series = tracking.get('series', {})
     if series.get('complete', True):
-        return []
-    patches = tracking.get('patches', [])
-    have = len(patches)
-    links = [linkmask % p.msgid if p else None for p in lser.patches[1 : have + 1]]
-    if links != [m.get('link') for m in patches]:
-        return []
-    late = []
-    for pmsg in lser.patches[have + 1 :]:
-        if pmsg is None:
-            break
-        late.append(pmsg)
+        return [], False
+    tracked = [_patch_msgid(pmeta) for pmeta in tracking.get('patches', [])]
+    present = [pmsg for pmsg in lser.patches[1:] if pmsg is not None]
+    if [pmsg.msgid for pmsg in present if pmsg.msgid in tracked] != tracked:
+        return [], False
+    late = [pmsg for pmsg in present if pmsg.msgid not in tracked]
     if not late:
-        return []
+        return [], False
     # A writer that read the tracking data before the patches were added
     # may have saved it back since, and then they are already there.
     first_patch = series.get('first-patch-commit')
@@ -2954,25 +2969,32 @@ def find_late_patches(
     ecode, out = b4.git_run_command(
         topdir, ['rev-list', '--count', f'{start}..{tip}~1']
     )
-    if ecode > 0 or out.strip() != str(have):
-        logger.debug('Patches on the branch are not the %d tracked ones', have)
-        return []
-    return late
+    if ecode > 0 or out.strip() != str(len(tracked)):
+        logger.debug('Patches on the branch are not the %d tracked ones', len(tracked))
+        return [], False
+    rebuild = [pmsg.msgid for pmsg in present[: len(tracked)]] != tracked
+    return late, rebuild
 
 
 def prepare_late_patches(
     topdir: str,
     branch: str,
     lser: b4.LoreSeries,
-    linkmask: str,
     allowbadchars: bool = False,
-) -> Tuple[str, bytes]:
+) -> LatePatches:
     """Get the late patches of *lser* ready to be added to *branch*.
 
-    Returns the tip of the branch and a mailbox for git am.  The caller
-    applies it on top of the last patch (``tip~1``) with
+    The caller applies the mailbox on the base with
     git_fetch_am_into_repo, where the maintainer can resolve a conflict,
     and then calls append_late_patches.
+
+    Late patches that follow the ones on the branch go on top of the last
+    patch.  With a late patch in the middle, the mailbox has every patch
+    and goes on the commit that the first patch was applied on, which
+    takes the patches on the branch from lore again.  The result lists
+    those that are not on the branch as they were sent: edited or reworded
+    by hand, or adapted by a merge when they were applied.  A change to
+    the rest of the commit message is not looked for.
 
     Raises LookupError when there is nothing to add, and BadCharsError
     when a patch has suspicious characters and *allowbadchars* is not set.
@@ -2991,59 +3013,98 @@ def prepare_late_patches(
         _cover, tracking = load_tracking(topdir, branch, rev=tip)
     except SystemExit as ex:
         raise LookupError(f'Could not load tracking data from {branch}') from ex
-    late = find_late_patches(topdir, tip, lser, tracking, linkmask)
+    late, rebuild = find_late_patches(topdir, tip, lser, tracking)
     if not late:
         raise LookupError('No late patches to add')
-    have = len(tracking.get('patches', []))
+
+    series = tracking['series']
+    changed: List[str] = []
+    start = f'{tip}~1'
+    if rebuild:
+        first_patch = series.get('first-patch-commit')
+        start = f'{first_patch}~1' if first_patch else series['base-commit']
+        # A reworded subject keeps the patch-id, so look at both
+        sent = {
+            pmsg.msgid: (pmsg.git_patch_id, pmsg.subject)
+            for pmsg in lser.patches[1:]
+            if pmsg
+        }
+        patches = tracking.get('patches', [])
+        for idx, sha, patch_id in get_review_branch_patch_ids(topdir, branch):
+            if idx >= len(patches):
+                break
+            ecode, out = b4.git_run_command(topdir, ['log', '-1', '--format=%s', sha])
+            on_branch = (patch_id, out.strip() if ecode == 0 else None)
+            if on_branch != sent.get(_patch_msgid(patches[idx])):
+                changed.append(str(patches[idx].get('title', '')))
+    ecode, out = b4.git_run_command(topdir, ['rev-parse', '--verify', start])
+    if ecode > 0:
+        raise LookupError(f'Could not find where the patches of {branch} start')
+
     am_msgs = lser.get_am_ready(
         noaddtrailers=True,
-        cherrypick=list(range(have + 1, have + len(late) + 1)),
+        cherrypick=[
+            at
+            for at, pmsg in enumerate(lser.patches)
+            if at > 0 and pmsg is not None and (rebuild or pmsg in late)
+        ],
         allowbadchars=allowbadchars,
     )
     ifh = io.BytesIO()
     b4.save_git_am_mbox(am_msgs, ifh)
-    return tip, ifh.getvalue()
+    return LatePatches(tip, out.strip(), ifh.getvalue(), rebuild, changed)
 
 
 def append_late_patches(
     topdir: str,
     branch: str,
-    tip: str,
+    prepared: LatePatches,
     lser: b4.LoreSeries,
     linkmask: str,
 ) -> int:
     """Add the late patches that were just applied to *branch*.
 
-    FETCH_HEAD holds the patches from prepare_late_patches, applied on top
-    of the last patch of the branch as it was at *tip*.  Put the tracking
-    commit on top of them and add them to the tracking data.
+    FETCH_HEAD holds the mailbox from prepare_late_patches, applied on its
+    base.  Put the tracking commit on top and add the patches to the
+    tracking data.  After a rebuild, the patches that were on the branch
+    keep their tracking data.
 
     Returns the number of patches added.  Raises RuntimeError when the
     applied commits are not these patches, or the branch has changed.
     """
+    tip = prepared.tip
     try:
         cover_text, tracking = load_tracking(topdir, branch, rev=tip)
     except SystemExit as ex:
         raise RuntimeError(f'Could not load tracking data from {branch}') from ex
-    late = find_late_patches(topdir, tip, lser, tracking, linkmask)
+    late, rebuild = find_late_patches(topdir, tip, lser, tracking)
+    patches: List[Dict[str, Any]] = tracking.get('patches', [])
+    applied = len(late) + (len(patches) if rebuild else 0)
     # Guard rather than trust: after a conflict resolved by hand, a patch
     # may have been skipped, or FETCH_HEAD may be something else entirely.
     ecode, out = b4.git_run_command(
         topdir,
-        ['rev-list', '--count', '--ancestry-path', f'{tip}~1..FETCH_HEAD'],
+        ['rev-list', '--reverse', '--ancestry-path', f'{prepared.base}..FETCH_HEAD'],
     )
-    if ecode > 0 or not late or out.strip() != str(len(late)):
+    shas = out.strip().splitlines()
+    if ecode > 0 or not late or rebuild != prepared.rebuild or len(shas) != applied:
         raise RuntimeError(f'The applied commits are not the late patches of {branch}')
-    ecode, out = b4.git_run_command(topdir, ['rev-parse', 'FETCH_HEAD^{}'])
-    if ecode > 0:
-        raise RuntimeError('Unable to resolve FETCH_HEAD')
-    new_tip = out.strip()
 
-    patches = tracking.setdefault('patches', [])
-    patches.extend(_patch_meta(pmsg, linkmask) for pmsg in late)
+    if rebuild:
+        tracked = {_patch_msgid(pmeta): pmeta for pmeta in patches}
+        patches = [
+            tracked.get(pmsg.msgid) or _patch_meta(pmsg, linkmask)
+            for pmsg in lser.patches[1:]
+            if pmsg is not None
+        ]
+        tracking['series']['first-patch-commit'] = shas[0]
+        reanchor_patch_comments(topdir, shas, patches)
+    else:
+        patches.extend(_patch_meta(pmsg, linkmask) for pmsg in late)
+    tracking['patches'] = patches
     tracking['series']['complete'] = len(patches) == lser.expected
     if b4.git_branch_checked_out(topdir, branch) or not save_tracking_ref(
-        topdir, branch, cover_text, tracking, expected_tip=tip, parent=new_tip
+        topdir, branch, cover_text, tracking, expected_tip=tip, parent=shas[-1]
     ):
         raise RuntimeError(f'{branch} has changed or is checked out, not adding')
     return len(late)
@@ -3283,7 +3344,7 @@ def update_series_tracking(
 
         # Only say that they are there.  Adding them takes the maintainer:
         # for suspicious characters, a conflict, or a signing key.
-        late = len(find_late_patches(topdir, tip, lser, tracking, linkmask))
+        late = len(find_late_patches(topdir, tip, lser, tracking)[0])
         b4.review.tracking.set_late_patches(identifier, change_id, current_rev, late)
         if late and late != series.get('late_patches'):
             result['late_patches'] = late

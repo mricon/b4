@@ -90,6 +90,7 @@ from b4.review_tui._modals import (
     BaseSelectionScreen,
     CheckLoadingScreen,
     CherryPickScreen,
+    ConfirmScreen,
     HelpScreen,
     KeyDecisionScreen,
     LimitScreen,
@@ -4079,28 +4080,25 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             return
         branch = f'b4/review/{series.get("change_id", "")}'
         message_id = series.get('message_id', '')
-        config = b4.get_main_config()
-        linkmask = str(config.get('linkmask', 'https://lore.kernel.org/r/%s'))
 
         def _fetch_and_prepare() -> Union[
-            Tuple[b4.LoreSeries, str, bytes, str], b4.BadCharsError
+            Tuple[b4.LoreSeries, b4.review.LatePatches], b4.BadCharsError
         ]:
             with _quiet_worker():
                 msgs = b4.review.retrieve_series_messages(series, self._identifier)
                 lser = b4.review._get_lore_series(msgs, wantver=series.get('revision'))
                 try:
-                    tip, ambytes = b4.review.prepare_late_patches(
+                    prepared = b4.review.prepare_late_patches(
                         topdir,
                         branch,
                         lser,
-                        linkmask,
                         allowbadchars=message_id in self._badchars_ok,
                     )
                 except b4.BadCharsError as ex:
                     # Returned rather than raised: the caller offers the
                     # reviewer a chance to look at it and continue.
                     return ex
-                return lser, tip, ambytes, linkmask
+                return lser, prepared
 
         self.push_screen(
             WorkerScreen('Retrieving late patches\u2026', _fetch_and_prepare),
@@ -4114,24 +4112,54 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         if isinstance(result, b4.BadCharsError):
             self._confirm_badchars(result, series, self.action_add_late_patches)
             return
-        lser, tip, ambytes, linkmask = result
-        # Suspended, so the maintainer sees the patches go on, and can
-        # resolve a conflict or unlock a signing key
-        with suspended(self):
-            added = self._add_late_patches(series, lser, tip, ambytes, linkmask)
-        if added:
-            self.notify(f'Added {added} late patch(es)')
-        self._focus_change_id = series.get('change_id')
-        self._invalidate_caches()
-        self._load_series()
+        lser, prepared = result
+
+        def _apply(confirmed: Optional[bool] = True) -> None:
+            if not confirmed:
+                return
+            # Suspended, so the maintainer sees the patches go on, and can
+            # resolve a conflict or unlock a signing key
+            with suspended(self):
+                added = self._add_late_patches(series, lser, prepared)
+            if added:
+                self.notify(f'Added {added} late patch(es)')
+            self._focus_change_id = series.get('change_id')
+            self._invalidate_caches()
+            self._load_series()
+
+        if not prepared.rebuild:
+            _apply()
+            return
+        # A late patch in the middle: all patches are applied again as
+        # they were sent, which loses what was done to them on the branch.
+        # Always ask: only some of such changes can be told.
+        body = [
+            'A late patch goes before patches that are on the branch, so',
+            'all of them have to be applied again as they were sent.',
+            'Anything changed in them on the branch will be lost.',
+        ]
+        if prepared.changed:
+            body += [
+                '',
+                'These are not on the branch as they were sent (edited,',
+                'reworded, or merged on apply):',
+                '',
+                *(f'  {title}' for title in prepared.changed),
+            ]
+        self.push_screen(
+            ConfirmScreen(
+                title='Apply all patches again as they were sent?',
+                body=body,
+                border='$warning',
+            ),
+            callback=_apply,
+        )
 
     def _add_late_patches(
         self,
         series: Dict[str, Any],
         lser: b4.LoreSeries,
-        tip: str,
-        ambytes: bytes,
-        linkmask: str,
+        prepared: 'b4.review.LatePatches',
     ) -> int:
         """Apply the late patches and add them to the review branch."""
         topdir = b4.git_get_toplevel()
@@ -4139,13 +4167,15 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
             return 0
         change_id = series.get('change_id', '')
         branch = f'b4/review/{change_id}'
+        config = b4.get_main_config()
+        linkmask = str(config.get('linkmask', 'https://lore.kernel.org/r/%s'))
         origin = linkmask % series.get('message_id', '')
         try:
             try:
                 b4.git_fetch_am_into_repo(
                     topdir,
-                    ambytes=ambytes,
-                    at_base=f'{tip}~1',
+                    ambytes=prepared.ambytes,
+                    at_base=prepared.base,
                     origin=origin,
                     am_flags=['-3'],
                     resolve=True,
@@ -4154,7 +4184,9 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
                 if not b4.resolve_am_conflict_in_shell(topdir, cex, origin=origin):
                     _wait_for_enter()
                     return 0
-            added = b4.review.append_late_patches(topdir, branch, tip, lser, linkmask)
+            added = b4.review.append_late_patches(
+                topdir, branch, prepared, lser, linkmask
+            )
         except RuntimeError as ex:
             logger.critical('Could not add late patches: %s', ex)
             _wait_for_enter()

@@ -5869,33 +5869,50 @@ class TestAppendLatePatches(SampleSeriesBranch):
     can add the ones that arrived since, so the branch does not stay
     partial until the series is forgotten and tracked again."""
 
-    def _prepare(self, gitdir: str, msgs: List[Any]) -> Tuple[str, bytes]:
-        return review.prepare_late_patches(
-            gitdir, self.BRANCH, self._series(msgs), self.LINKMASK
+    def _prepare(self, gitdir: str, msgs: List[Any]) -> review.LatePatches:
+        return review.prepare_late_patches(gitdir, self.BRANCH, self._series(msgs))
+
+    def _apply(self, gitdir: str, prepared: review.LatePatches) -> None:
+        b4.git_fetch_am_into_repo(
+            gitdir, ambytes=prepared.ambytes, at_base=prepared.base, am_flags=['-3']
         )
 
     def _add(self, gitdir: str, msgs: List[Any]) -> int:
         """What the maintainer's action does when nothing conflicts."""
-        tip, ambytes = self._prepare(gitdir, msgs)
-        b4.git_fetch_am_into_repo(
-            gitdir, ambytes=ambytes, at_base=f'{tip}~1', am_flags=['-3']
-        )
+        prepared = self._prepare(gitdir, msgs)
+        self._apply(gitdir, prepared)
         return review.append_late_patches(
-            gitdir, self.BRANCH, tip, self._series(msgs), self.LINKMASK
+            gitdir, self.BRANCH, prepared, self._series(msgs), self.LINKMASK
         )
 
     @pytest.mark.parametrize(
-        'arrived, complete',
+        'tracked, arrived, rebuild',
         [
-            pytest.param([3, 4], True, id='all-arrived'),
-            pytest.param([3], False, id='next-one-arrived'),
+            pytest.param([1, 2], [3, 4], False, id='all-arrived'),
+            pytest.param([1, 2], [3], False, id='next-one-arrived'),
+            pytest.param([1], [3], False, id='one-after-a-gap-arrived'),
+            pytest.param([1, 3], [2, 4], True, id='gap-filled'),
+            pytest.param([1, 3, 4], [2], True, id='only-the-gap-filled'),
+            pytest.param([2, 3], [1], True, id='first-patch-arrived'),
         ],
     )
     def test_late_patches_are_added(
-        self, gitdir: str, msgs: List[Any], arrived: List[int], complete: bool
+        self,
+        gitdir: str,
+        msgs: List[Any],
+        tracked: List[int],
+        arrived: List[int],
+        rebuild: bool,
     ) -> None:
-        self._track(gitdir, msgs[:3])
-        now = msgs[:3] + [msgs[n] for n in arrived]
+        """Late patches go where they belong in the series.  The ones
+        after the last patch of the branch are appended, and a patch in
+        the middle has all patch commits applied again on the same base."""
+        self._track(gitdir, [msgs[0], *(msgs[n] for n in tracked)])
+        base = self._rev(gitdir, 'HEAD')
+        now = [msgs[n] for n in sorted([0, *tracked, *arrived])]
+        prepared = self._prepare(gitdir, now)
+        assert prepared.rebuild is rebuild
+        assert prepared.changed == []
 
         assert self._add(gitdir, now) == len(arrived)
 
@@ -5903,16 +5920,52 @@ class TestAppendLatePatches(SampleSeriesBranch):
         want = [m['Subject'] for m in now[1:]]
         assert [p['title'] for p in trk['patches']] == want
         assert [s.split('] ', 1)[1] for s in want] == self._patch_subjects(gitdir)
-        assert trk['series']['complete'] is complete
+        assert trk['series']['complete'] is (len(want) == 4)
+        first_patch = trk['series']['first-patch-commit']
+        assert self._rev(gitdir, f'{first_patch}~1') == base
+        assert self._rev(gitdir, f'{self.BRANCH}~{len(want) + 1}') == base
 
-    def test_patch_after_a_gap_is_not_offered(
+    def test_rebuild_keeps_the_reviews_with_their_patches(
         self, gitdir: str, msgs: List[Any]
     ) -> None:
-        """Patch 3 is still missing, and patch 4 cannot go on without it."""
-        self._track(gitdir, msgs[:3])
+        """Patch 3 moves from second to third place when patch 2 arrives,
+        and its review, follow-ups and taken state must move with it."""
+        self._track(gitdir, [msgs[0], msgs[1], msgs[3]])
+        cover, trk = review.load_tracking(gitdir, self.BRANCH)
+        mine = {'me@example.com': {'note': 'About patch 3'}}
+        trk['patches'][1]['reviews'] = mine
+        trk['series']['reviews'] = {'me@example.com': {'note': 'About the series'}}
+        assert review.save_tracking_ref(gitdir, self.BRANCH, cover, trk)
 
-        with pytest.raises(LookupError):
-            self._prepare(gitdir, [*msgs[:3], msgs[4]])
+        self._add(gitdir, msgs)
+
+        _cover, trk = review.load_tracking(gitdir, self.BRANCH)
+        assert [p.get('reviews') for p in trk['patches']] == [None, None, mine, None]
+        assert trk['series']['reviews'] == {
+            'me@example.com': {'note': 'About the series'}
+        }
+
+    @pytest.mark.parametrize('what', ['diff', 'subject'])
+    def test_rebuild_names_the_patches_it_would_change(
+        self, gitdir: str, msgs: List[Any], what: str
+    ) -> None:
+        """A rebuild takes every patch from lore again.  The maintainer
+        is told which patches are not on the branch as they were sent,
+        to decide if what was done to them there may be lost.  A reworded
+        subject counts as much as an edited diff."""
+        edited = copy.deepcopy(msgs[3])
+        if what == 'diff':
+            edited.set_payload(
+                edited.get_payload().replace('+Integer bibendum', '+Integer edited')
+            )
+        else:
+            edited.replace_header('Subject', '[PATCH 3/4] Reworded on the branch')
+        self._track(gitdir, [msgs[0], msgs[1], edited])
+
+        prepared = self._prepare(gitdir, msgs)
+
+        assert prepared.rebuild
+        assert prepared.changed == [edited['Subject']]
 
     def test_patches_already_on_the_branch_are_not_offered(
         self, gitdir: str, msgs: List[Any]
@@ -5947,10 +6000,8 @@ class TestAppendLatePatches(SampleSeriesBranch):
         """Applying takes a while, more so with a conflict to resolve, and
         another session may save a review in that time."""
         self._track(gitdir, msgs[:3])
-        tip, ambytes = self._prepare(gitdir, msgs)
-        b4.git_fetch_am_into_repo(
-            gitdir, ambytes=ambytes, at_base=f'{tip}~1', am_flags=['-3']
-        )
+        prepared = self._prepare(gitdir, msgs)
+        self._apply(gitdir, prepared)
         cover, trk = review.load_tracking(gitdir, self.BRANCH)
         trk['patches'][0]['reviews'] = {'me@example.com': {'note': 'Keep me'}}
         assert review.save_tracking_ref(gitdir, self.BRANCH, cover, trk)
@@ -5958,29 +6009,37 @@ class TestAppendLatePatches(SampleSeriesBranch):
 
         with pytest.raises(RuntimeError, match='has changed'):
             review.append_late_patches(
-                gitdir, self.BRANCH, tip, self._series(msgs), self.LINKMASK
+                gitdir, self.BRANCH, prepared, self._series(msgs), self.LINKMASK
             )
 
         assert self._rev(gitdir, self.BRANCH) == saved
 
+    @pytest.mark.parametrize(
+        'tracked, applied',
+        [pytest.param([1, 2], 3, id='append'), pytest.param([1, 3], 2, id='rebuild')],
+    )
     def test_other_commits_are_not_taken_for_the_patches(
-        self, gitdir: str, msgs: List[Any]
+        self, gitdir: str, msgs: List[Any], tracked: List[int], applied: int
     ) -> None:
         """After a conflict resolved by hand, a patch may have been
-        skipped: FETCH_HEAD then holds one commit where two are due."""
-        self._track(gitdir, msgs[:3])
-        tip, _ambytes = self._prepare(gitdir, msgs)
-        _tip, one_patch = self._prepare(gitdir, msgs[:4])
+        skipped: FETCH_HEAD then holds fewer commits than are due."""
+        self._track(gitdir, [msgs[0], *(msgs[n] for n in tracked)])
+        prepared = self._prepare(gitdir, msgs)
+        one_patch = io.BytesIO()
+        b4.save_git_am_mbox(
+            self._series(msgs).get_am_ready(noaddtrailers=True, cherrypick=[applied]),
+            one_patch,
+        )
         b4.git_fetch_am_into_repo(
-            gitdir, ambytes=one_patch, at_base=f'{tip}~1', am_flags=['-3']
+            gitdir, ambytes=one_patch.getvalue(), at_base=prepared.base
         )
 
         with pytest.raises(RuntimeError, match='not the late patches'):
             review.append_late_patches(
-                gitdir, self.BRANCH, tip, self._series(msgs), self.LINKMASK
+                gitdir, self.BRANCH, prepared, self._series(msgs), self.LINKMASK
             )
 
-        assert self._rev(gitdir, self.BRANCH) == tip
+        assert self._rev(gitdir, self.BRANCH) == prepared.tip
 
     def test_suspicious_characters_are_the_maintainers_call(
         self, gitdir: str, msgs: List[Any]
@@ -5996,10 +6055,10 @@ class TestAppendLatePatches(SampleSeriesBranch):
         with pytest.raises(b4.BadCharsError):
             self._prepare(gitdir, msgs)
 
-        tip, _ambytes = review.prepare_late_patches(
-            gitdir, self.BRANCH, self._series(msgs), self.LINKMASK, allowbadchars=True
+        prepared = review.prepare_late_patches(
+            gitdir, self.BRANCH, self._series(msgs), allowbadchars=True
         )
-        assert tip == self._rev(gitdir, self.BRANCH)
+        assert prepared.tip == self._rev(gitdir, self.BRANCH)
 
     def _late_in_db(self) -> int:
         rows = b4.review.tracking.get_all_tracked_series('sample-test')
@@ -6037,26 +6096,36 @@ class TestAppendLatePatches(SampleSeriesBranch):
     def test_adopt_appended_patches(self) -> None:
         """A writer that holds tracking data from before the patches were
         added takes them over, so that saving does not drop them."""
+
+        def patch(n: int, **extra: Any) -> Dict[str, Any]:
+            return {'header-info': {'msgid': f'p{n}@x'}, **extra}
+
+        mine = patch(3, reviews={'me@x': {'note': 'mine'}})
         ours: Dict[str, Any] = {
-            'series': {'complete': False},
-            'patches': [{'link': 'l/1', 'reviews': {'me@x': {'note': 'mine'}}}],
+            'series': {'complete': False, 'first-patch-commit': 'old'},
+            'patches': [mine],
         }
         theirs = {
-            'series': {'complete': True},
-            'patches': [{'link': 'l/1'}, {'link': 'l/2'}, {'link': 'l/3'}],
+            'series': {'complete': True, 'first-patch-commit': 'new'},
+            'patches': [patch(1), patch(2), patch(3), patch(4)],
         }
         held = ours['patches']
 
-        assert review.adopt_appended_patches(ours, theirs) == 2
+        assert review.adopt_appended_patches(ours, theirs) == 3
 
         # In place: sessions keep a reference to the list itself
         assert ours['patches'] is held
-        assert [p['link'] for p in held] == ['l/1', 'l/2', 'l/3']
-        assert held[0]['reviews'] == {'me@x': {'note': 'mine'}}
-        assert ours['series']['complete'] is True
+        assert [p['header-info']['msgid'] for p in held] == [
+            'p1@x',
+            'p2@x',
+            'p3@x',
+            'p4@x',
+        ]
+        assert held[2] is mine
+        assert ours['series'] == theirs['series']
         assert review.adopt_appended_patches(ours, theirs) == 0
-        # Not the same series of patches, so not an append
-        other = {'series': {}, 'patches': [{'link': 'l/9'}, {'link': 'l/2'}]}
-        mine = {'series': {}, 'patches': [{'link': 'l/1'}]}
-        assert review.adopt_appended_patches(mine, other) == 0
-        assert len(mine['patches']) == 1
+        # Not the same patches with more added, so nothing to take over
+        other = {'series': {}, 'patches': [patch(9), patch(2)]}
+        unrelated = {'series': {}, 'patches': [patch(1)]}
+        assert review.adopt_appended_patches(unrelated, other) == 0
+        assert len(unrelated['patches']) == 1

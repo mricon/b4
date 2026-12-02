@@ -2413,13 +2413,29 @@ class ReviewApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[None]):
             _cover, stored = b4.review.load_tracking(self._topdir, self._branch, tip)
         except (Exception, SystemExit):
             return
+        before = list(self._patches)
         added = b4.review.adopt_appended_patches(self._tracking, stored)
         if added:
             self._patches = self._tracking['patches']
+            self._follow_moved_patches(before)
             self._reload_commits()
             self.notify(f'{added} late patch(es) were added to this series')
         if b4.review.adopt_agent_reviews(self._tracking, stored):
             self.notify('Agent review data added while this series was open')
+
+    def _follow_moved_patches(self, before: List[Dict[str, Any]]) -> None:
+        """Keep what is held by list position with its patch.
+
+        A late patch added in the middle moves the patches after it down
+        the list.  *before* is the patch list as it was.
+        """
+        now = {id(pmeta): at for at, pmeta in enumerate(self._patches, 1)}
+        moved = {was: now.get(id(pmeta), was) for was, pmeta in enumerate(before, 1)}
+        self._selected_idx = moved.get(self._selected_idx, self._selected_idx)
+        self._followup_comments = {
+            moved.get(at, at): comments
+            for at, comments in self._followup_comments.items()
+        }
 
     def _reload_commits(self) -> None:
         """Read the patch commits of the review branch again."""

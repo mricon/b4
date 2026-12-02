@@ -2097,7 +2097,9 @@ class TestSaveAfterLatePatchAppend:
             ['commit-tree', f'{branch}^{{tree}}', '-p', f'{branch}~1', '-m', 'patch 3'],
         )
         assert ecode == 0
-        tracking['patches'].append({'title': 'patch 3'})
+        tracking['patches'].append(
+            {'title': 'patch 3', 'header-info': {'msgid': 'late-patch3@example.com'}}
+        )
         assert b4.review.save_tracking_ref(
             gitdir, branch, cover, tracking, parent=out.strip()
         )
@@ -2117,3 +2119,52 @@ class TestSaveAfterLatePatchAppend:
         populate.assert_called_once()
         notify.assert_called_once()
         assert 'patch' in notify.call_args.args[0]
+
+    def test_selection_stays_on_its_patch_after_a_gap_is_filled(
+        self, gitdir: str
+    ) -> None:
+        """A late patch in the middle moves the patches after it down the
+        list.  The session keeps the selection and the follow-up comments
+        by position, and both must follow their patch, or the maintainer
+        goes on reviewing another patch than the one they were on."""
+        branch, shas = _create_review_branch_with_patches(
+            gitdir, 'late-gap', ['patch 1', 'patch 3']
+        )
+        b4.git_run_command(gitdir, ['checkout', '-q', '--detach', f'{branch}~3'])
+        app = ReviewApp(_build_session(gitdir, branch))
+        app._selected_idx = 2
+        on_cover, on_patch3 = [{'msgid': 'fu-cover@x'}], [{'msgid': 'fu-patch3@x'}]
+        app._followup_comments = {0: on_cover, 2: on_patch3}
+        # What adding does: all patches applied again, with patch 2 between
+        cover, tracking = b4.review.load_tracking(gitdir, branch)
+        parent = f'{shas[0]}~1'
+        new_shas = []
+        for subject, tree in (
+            ('patch 1', shas[0]),
+            ('patch 2', shas[0]),
+            ('patch 3', shas[1]),
+        ):
+            ecode, out = b4.git_run_command(
+                gitdir, ['commit-tree', f'{tree}^{{tree}}', '-p', parent, '-m', subject]
+            )
+            assert ecode == 0
+            parent = out.strip()
+            new_shas.append(parent)
+        tracking['patches'].insert(
+            1, {'title': 'patch 2', 'header-info': {'msgid': 'late-patch2@example.com'}}
+        )
+        tracking['series']['first-patch-commit'] = new_shas[0]
+        assert b4.review.save_tracking_ref(
+            gitdir, branch, cover, tracking, parent=new_shas[-1]
+        )
+
+        with (
+            mock.patch.object(app, 'notify'),
+            mock.patch.object(app, '_populate_patch_list'),
+        ):
+            assert app._save_tracking()
+
+        assert app._commit_shas == new_shas
+        assert app._commit_subjects == ['patch 1', 'patch 2', 'patch 3']
+        assert app._selected_idx == 3
+        assert app._followup_comments == {0: on_cover, 3: on_patch3}

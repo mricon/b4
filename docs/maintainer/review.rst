@@ -335,10 +335,17 @@ on the review branch. As with a new review branch, b4 shows suspicious
 characters before applying, and opens a shell if a patch needs a
 conflict resolved.
 
-Only patches that follow the ones on the branch can be added. When a
-patch is missing in the middle, forget the series and track it again
-once it is complete. A review branch that is checked out must be
-switched away from first.
+Patches that follow the ones on the branch are added on top of them.
+When a late patch belongs in the middle (for example, patch 2 of a
+branch that has patches 1 and 3), b4 applies all patches again on the
+same base, in the right order. Your reviews, notes and follow-up
+trailers stay with their patches. Patches taken from the archive again
+lose what was done to them on the review branch, such as a reworded
+commit message or a conflict resolved when they were first applied. b4
+always asks before it goes on, and lists the patches whose changes or
+subject differ from what was sent.
+
+A review branch that is checked out must be switched away from first.
 
 **Attestation display**
 

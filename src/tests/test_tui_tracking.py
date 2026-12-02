@@ -6769,6 +6769,14 @@ class TestLatePatches:
             assert ('late' in _get_action_keys(app)) is action
             await pilot.press('escape')
 
+    @staticmethod
+    def _prepared(
+        rebuild: bool = False, changed: Optional[List[str]] = None
+    ) -> b4.review.LatePatches:
+        return b4.review.LatePatches(
+            'abc123', 'def456', b'mbox', rebuild, changed or []
+        )
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize('resolved', [True, False], ids=['resolved', 'given-up'])
     async def test_conflict_is_the_maintainers_to_resolve(
@@ -6778,6 +6786,7 @@ class TestLatePatches:
         other apply.  The patches are added only when that worked out."""
         app = self._app(gitdir)
         lser = Mock()
+        prepared = self._prepared()
         conflict = b4.AmConflictError('/wt', 'conflict', 'f' * 40)
         async with app.run_test(size=(140, 40)) as pilot:
             await settle_tracking_app(app, pilot)
@@ -6791,14 +6800,17 @@ class TestLatePatches:
                 ) as append,
                 patch.object(_tracking_app, '_wait_for_enter'),
             ):
-                added = app._add_late_patches(series, lser, 'abc123', b'mbox', 'l/%s')
+                added = app._add_late_patches(series, lser, prepared)
 
-            assert am.call_args.kwargs['at_base'] == 'abc123~1'
+            assert am.call_args.kwargs['at_base'] == 'def456'
             assert am.call_args.kwargs['resolve'] is True
             if resolved:
                 assert added == 2
-                append.assert_called_once_with(
-                    '/repo', 'b4/review/late-1', 'abc123', lser, 'l/%s'
+                assert append.call_args.args[:4] == (
+                    '/repo',
+                    'b4/review/late-1',
+                    prepared,
+                    lser,
                 )
             else:
                 assert added == 0
@@ -6806,6 +6818,50 @@ class TestLatePatches:
         rows = tracking.get_all_tracked_series(self.IDENT)
         late = {r['change_id']: r['late_patches'] for r in rows}
         assert late['late-1'] == (0 if resolved else 2)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'rebuild, changed, key, added',
+        [
+            pytest.param(True, ['[PATCH 3/4] Edited'], 'y', True, id='accepted'),
+            pytest.param(True, ['[PATCH 3/4] Edited'], 'escape', False, id='declined'),
+            pytest.param(True, [], 'y', True, id='nothing-seen-to-change'),
+            pytest.param(False, [], None, True, id='append'),
+        ],
+    )
+    async def test_rebuild_asks_before_changing_patches_on_the_branch(
+        self,
+        gitdir: str,
+        rebuild: bool,
+        changed: List[str],
+        key: Optional[str],
+        added: bool,
+    ) -> None:
+        """A late patch in the middle has every patch applied again as
+        it was sent.  That loses what was done by hand to the patches on
+        the branch, so the maintainer is always asked, and shown the
+        patches that are known to differ.  Not every change can be told
+        (a reworded commit message body), so finding none is no reason to
+        skip the question.  Patches added on top change nothing."""
+        app = self._app(gitdir)
+        prepared = self._prepared(rebuild, changed)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await settle_tracking_app(app, pilot)
+            series = self._series(app, 'late-1')
+            with (
+                patch.object(app, '_add_late_patches', return_value=0) as add,
+                patch.object(_tracking_app, 'suspended'),
+            ):
+                app._on_late_patches_prepared((Mock(), prepared), series)
+                await pilot.pause()
+                if key:
+                    assert isinstance(app.screen, ConfirmScreen)
+                    labels = [str(static_text(w)) for w in app.screen.query(Static)]
+                    for title in changed:
+                        assert any(title in text for text in labels)
+                    await pilot.press(key)
+                    await pilot.pause()
+            assert add.called is added
 
     @pytest.mark.asyncio
     async def test_suspicious_characters_are_shown_before_adding(
