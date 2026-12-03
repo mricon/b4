@@ -765,8 +765,8 @@ def load_cover(
             tracking = json.loads('{' + mdata)
 
     elif strategy == 'branch-description':
-        mybranch = b4.git_get_current_branch()
-        bcfg = b4.get_config_from_git(rf'branch\.{mybranch}\..*')
+        mybranch = _branch_or_current()
+        bcfg = b4.get_config_from_git(rf'^branch\.{re.escape(mybranch)}\..*')
         cover = bcfg.get('description', '')
         tracking = json.loads(bcfg.get('b4-tracking', '{}'))
 
@@ -828,19 +828,22 @@ def store_cover(content: str, tracking: Dict[str, Any], new: bool = False) -> No
 #              (once/if git upstream properly supports it)
 
 
-def get_cover_strategy(usebranch: Optional[str] = None) -> str:
+def _branch_or_current(usebranch: Optional[str] = None) -> str:
     if usebranch:
-        branch = usebranch
-    else:
-        _cb = b4.git_get_current_branch()
-        if _cb is None:
-            logger.critical(
-                'CRITICAL: not currently on a branch, unable to determine cover strategy'
-            )
-            sys.exit(1)
-        branch = _cb
+        return usebranch
+    _cb = b4.git_get_current_branch()
+    if _cb is None:
+        logger.critical(
+            'CRITICAL: not currently on a branch, unable to determine cover strategy'
+        )
+        sys.exit(1)
+    return _cb
+
+
+def get_cover_strategy(usebranch: Optional[str] = None) -> str:
+    branch = _branch_or_current(usebranch)
     # Check local branch config for the strategy
-    bconfig = b4.get_config_from_git(rf'branch\.{branch}\..*')
+    bconfig = b4.get_config_from_git(rf'^branch\.{re.escape(branch)}\..*')
     if 'b4-prep-cover-strategy' in bconfig:
         strategy = str(bconfig.get('b4-prep-cover-strategy'))
         logger.debug('Got strategy=%s from branch-config', strategy)
@@ -881,7 +884,7 @@ def is_prep_branch(mustbe: bool = False, usebranch: Optional[str] = None) -> boo
         return True
     if strategy == 'branch-description':
         # See if we have b4-tracking set for this branch
-        bcfg = b4.get_config_from_git(rf'branch\.{mybranch}\..*')
+        bcfg = b4.get_config_from_git(rf'^branch\.{re.escape(mybranch)}\..*')
         if bcfg.get('b4-tracking'):
             return True
         if mustbe:
@@ -1863,18 +1866,14 @@ def _print_check_results(res: Dict[str, Tuple[bool, str]]) -> None:
 
 
 def get_series_start(usebranch: Optional[str] = None) -> Optional[str]:
-    mybranch: Optional[str] = None
-    if usebranch:
-        mybranch = usebranch
-    else:
-        mybranch = b4.git_get_current_branch()
+    mybranch = _branch_or_current(usebranch)
     strategy = get_cover_strategy(usebranch=mybranch)
     forkpoint = None
     if strategy == 'commit':
         # Start at the cover letter commit
         return find_cover_commit(usebranch=mybranch)
     if strategy == 'branch-description':
-        bcfg = b4.get_config_from_git(rf'branch\.{mybranch}\..*')
+        bcfg = b4.get_config_from_git(rf'^branch\.{re.escape(mybranch)}\..*')
         tracking = bcfg.get('b4-tracking')
         if not tracking:
             logger.critical('CRITICAL: Could not find tracking info for %s', mybranch)

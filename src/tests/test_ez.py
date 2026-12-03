@@ -1456,6 +1456,54 @@ def test_claim_branch_description_restamps_series(prepdir: str) -> None:
     assert all(c == 'changed@example.com' for _a, c in post)
 
 
+# -- branch names in branch-description config lookups ------------------------
+
+
+def _rename_prep_branch(newname: str) -> None:
+    """Rename the current prep branch. git moves its branch.<name>.* config
+    along with it, so the series stays prep-managed under the new name."""
+    ecode, out = b4.git_run_command(None, ['branch', '-m', newname], logstderr=True)
+    assert ecode == 0, f'git branch -m failed: {out}'
+
+
+def _assert_branch_description_series(branch: str, cover: str) -> None:
+    """Every branch-description config lookup must find this branch's data."""
+    # The global default says 'commit', so only the branch config can make
+    # get_cover_strategy() answer 'branch-description'.
+    b4.MAIN_CONFIG.update({'prep-cover-strategy': 'commit'})
+    assert b4.ez.get_cover_strategy(branch) == 'branch-description'
+    assert b4.ez.is_prep_branch(usebranch=branch) is True
+    assert b4.ez.get_series_start(usebranch=branch) is not None
+    loaded_cover, tracking = b4.ez.load_cover()
+    assert loaded_cover == cover
+    assert tracking['series']['change-id']
+
+
+def test_branch_description_lookups_escape_branch_name(prepdir: str) -> None:
+    """Branch names may contain regex metacharacters such as '+' and '.'
+    (for example after `prep -e` on an existing branch). The config lookups
+    must treat the name literally, or the branch loses its cover letter and
+    stops being recognized as prep-managed."""
+    cover, _tracking = b4.ez.load_cover()
+    _rename_prep_branch('b4/fix+v2.1')
+    _assert_branch_description_series('b4/fix+v2.1', cover)
+
+
+def test_branch_description_lookups_ignore_suffix_matches(prepdir: str) -> None:
+    """A config lookup for branch "b4/foo" must not also read the config of a
+    branch whose name ends in "branch.b4/foo", or that branch's description
+    and tracking data replace our own."""
+    cover, _tracking = b4.ez.load_cover()
+    _rename_prep_branch('b4/foo')
+    decoy = 'decoy/branch.b4/foo'
+    ecode, out = b4.git_run_command(None, ['branch', decoy], logstderr=True)
+    assert ecode == 0, f'git branch failed: {out}'
+    b4.git_set_config(None, f'branch.{decoy}.description', 'decoy cover')
+    b4.git_set_config(None, f'branch.{decoy}.b4-prep-cover-strategy', 'commit')
+    b4.git_set_config(None, f'branch.{decoy}.b4-tracking', '{}')
+    _assert_branch_description_series('b4/foo', cover)
+
+
 def test_reroll_ignores_submodule_recurse(
     gitdir: str, add_unpopulated_submodule: Callable[..., str]
 ) -> None:
