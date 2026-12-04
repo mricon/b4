@@ -357,6 +357,11 @@ class CheckRunnerMixin:
             self._dismiss_loading('No check commands configured', 'warning')
             return
 
+        # KernelCI results change as jobs finish and depend on the recorded
+        # target commit and selected instance, not just the message-id.
+        kernelci_enabled = '_builtin_kernelci' in series_cmds
+        series_cmds = [cmd for cmd in series_cmds if cmd != '_builtin_kernelci']
+
         topdir = b4.git_get_toplevel()
         if not topdir:
             self._dismiss_loading('Not in a git repository', 'error')
@@ -375,6 +380,7 @@ class CheckRunnerMixin:
         # corrupt-branch case so a stray log line can never reach the screen.
         extra_env: Dict[str, str] = {}
         tracking_file: Optional[str] = None
+        tracking: Optional[Dict[str, Any]] = None
         blob_sha = ''
         review_branch = f'b4/review/{change_id}' if change_id else ''
         if review_branch and b4.git_branch_exists(topdir, review_branch):
@@ -460,6 +466,11 @@ class CheckRunnerMixin:
             checks.delete_results(conn, all_msgids)
         else:
             cached = checks.get_cached_results(conn, all_msgids)
+        cached = {
+            mid: filtered
+            for mid, results in cached.items()
+            if (filtered := [r for r in results if r['tool'] != 'kernelci'])
+        }
 
         all_tools: set[str] = set()
         matrix: Dict[Tuple[int, str], Dict[str, str]] = {}
@@ -502,11 +513,9 @@ class CheckRunnerMixin:
                     matrix[(pidx, tool)] = result
                     new_results.setdefault(mid, []).append(result)
 
+        target = cover_msg if cover_msg else (ordered_msgs[0] if ordered_msgs else None)
         # Run per-series checks (only if not cached and not cancelled)
         if series_cmds and not worker_cancelled():
-            target = (
-                cover_msg if cover_msg else (ordered_msgs[0] if ordered_msgs else None)
-            )
             if target and target[0] not in cached:
                 self._update_loading('Running series checks\u2026')
                 series_results = checks.run_series_checks(
@@ -518,6 +527,15 @@ class CheckRunnerMixin:
                     all_tools.add(tool)
                     matrix[(cover_idx, tool)] = result
                     new_results.setdefault(target[0], []).append(result)
+
+        if kernelci_enabled and target and not worker_cancelled():
+            self._update_loading('Fetching KernelCI results\u2026')
+            for result in checks.run_series_checks(
+                target, ['_builtin_kernelci'], topdir, tracking=tracking
+            ):
+                tool = result['tool']
+                all_tools.add(tool)
+                matrix[(0, tool)] = result
 
         # Batch-store all new results
         for mid, results in new_results.items():

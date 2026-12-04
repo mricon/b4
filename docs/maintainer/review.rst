@@ -1849,11 +1849,12 @@ results, or ``R`` to force a re-run that bypasses the cache.
 Check results are cached in a SQLite database
 (``$XDG_DATA_HOME/b4/review/ci.sqlite3``) keyed by message-id and
 tool name, so re-running checks shows cached results instantly.
+KernelCI checks always fetch a fresh snapshot instead of using this cache.
 
 Built-in handlers
 ~~~~~~~~~~~~~~~~~
 
-B4 includes two built-in check handlers that require no external
+B4 includes built-in check handlers that require no external
 scripts:
 
 ``_builtin_checkpatch``
@@ -1871,6 +1872,61 @@ scripts:
   ``build_32bit``) are aggregated into a single ``patchwork`` column
   showing the worst-case status; the detail view lists each check
   individually with coloured status indicators.
+
+``_builtin_kernelci``
+  Uses the kci-dev Python API to query builds, boots and tests for the
+  latest recorded target commit of the series. Auto-enabled when
+  :term:`b4.kernelci-git-url` is configured. See :ref:`review_kernelci`.
+
+.. _review_kernelci:
+
+KernelCI results
+~~~~~~~~~~~~~~~~
+
+Install the optional dependency alongside the review TUI::
+
+    python3 -m pip install 'b4[tui,kernelci]'
+
+For a source checkout, use ``python3 -m pip install '.[tui,kernelci]'``.
+Set the repository URL to exactly the URL indexed by KernelCI, for example::
+
+    git config b4.kernelci-git-url https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+
+Press ``c`` in the tracking list or review interface. The ``kernelci``
+column shows the reported build, boot and test counts. Its detail view
+includes the full commit ID, repository, branch and origin, with a link
+to the source summary on the selected Dashboard API.
+
+b4 uses the latest target-branch tip recorded when taking the series.
+Every patch must have been taken, and each resulting commit must be an
+ancestor of that tip. A series that has not been taken, an incomplete
+series, or patches taken onto separate branches without a common recorded
+tip produce a warning. b4 does not substitute the current ``HEAD`` or an
+older tested take. The recorded commit must already have KernelCI results;
+this check does not publish commits or submit test jobs.
+
+If the remote branch name differs from the recorded local branch, set
+:term:`b4.kernelci-git-branch`. To select another Dashboard instance::
+
+    git config b4.kernelci-settings ~/.config/kci-dev/kci-dev.toml
+    git config b4.kernelci-instance staging
+
+The named instance must exist in that TOML file and configure its
+``dashboard_api`` endpoint. These options belong in your own Git
+configuration; they are not read from an in-tree ``.b4-config``.
+
+Reported failures produce ``fail``. Missing categories, unknown or
+unfinished statuses, unavailable services and missing dependencies produce
+``warn``. ``pass`` means that all reported results passed and each of the
+build, boot and test categories has results. This is a snapshot, not a
+guarantee that every scheduled job has finished. Results describe the
+whole target commit, which can contain other changes; a failure does not
+establish that this series introduced a regression.
+
+The check refreshes on every invocation, including after a change of
+instance or a new take. Other checks retain their usual caching behavior.
+
+.. versionadded:: v0.17
 
 Writing an external check script
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

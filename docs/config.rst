@@ -852,6 +852,48 @@ These settings control ``b4 review`` TUI behaviour.
 
      .. versionadded:: v0.15
 
+   :term:`b4.kernelci-git-url`
+     Repository URL as recorded by the KernelCI Dashboard. Setting this
+     enables the built-in KernelCI series check in ``b4 review``. Requires
+     the ``kernelci`` extra. See :ref:`review_kernelci` for setup and
+     result matching.
+
+     Default: ``None``
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-git-branch`
+     Branch name used by KernelCI, when it differs from the local target
+     branch recorded by b4. The commit remains the recorded target commit.
+
+     Default: the branch of the latest recorded take
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-origin`
+     Result origin to query in the KernelCI Dashboard.
+
+     Default: ``maestro``
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-settings`
+     Path to a kci-dev TOML settings file. Relative paths follow
+     :ref:`config_file_paths`. Only an explicitly configured file is read.
+     Without this setting, kci-dev uses the production Dashboard API.
+
+     Default: ``None``
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-instance`
+     Instance name in the kci-dev settings file. An unknown instance
+     produces a warning instead of falling back to production.
+
+     Default: ``default_instance`` from the settings file, if present
+
+     .. versionadded:: v0.17
+
    :term:`b4.review-target-branch`
      The default *destination* branch for taking patches — the branch a
      take lands on once you accept a series. This is also used in the
