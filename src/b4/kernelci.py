@@ -49,7 +49,8 @@ def _target(
 ) -> Tuple[str, str]:
     if not tracking:
         raise ValueError(
-            'No review tracking data; check out the series for review first'
+            'No tested revision linked; use b4 review kernelci-link for existing '
+            'results, or Ctrl-k to request tests'
         )
     series = tracking.get('series', {})
     patches = tracking.get('patches', [])
@@ -187,6 +188,14 @@ def run_check(
             return _result('warn', str(ex))
         if result is not None:
             return result
+    from b4.kernelci_links import check_link
+
+    try:
+        result = check_link(msg.get('message-id', '').strip('<> '), topdir)
+    except (OSError, ValueError) as ex:
+        return _result('warn', str(ex))
+    if result is not None:
+        return result
     giturl = config.get('kernelci-git-url')
     if not isinstance(giturl, str) or not giturl:
         return _result(
@@ -244,12 +253,26 @@ def run_pr_check(lmsg: b4.LoreMessage, topdir: str) -> List[Dict[str, str]]:
     return _query(topdir, giturl, branch, sha)
 
 
-def _query(topdir: str, giturl: str, branch: str, sha: str) -> List[Dict[str, str]]:
+def _query(
+    topdir: str,
+    giturl: str,
+    branch: str,
+    sha: str,
+    *,
+    dashboard_api: Optional[str] = None,
+    origin: Optional[str] = None,
+    require_results: bool = False,
+) -> List[Dict[str, str]]:
     """Use the same client configuration and result semantics in both workflows."""
     config = b4.get_main_config()
     try:
-        cfg, instance = _settings(config, topdir)
+        if dashboard_api:
+            cfg, instance = {'dashboard_api': dashboard_api}, None
+        else:
+            cfg, instance = _settings(config, topdir)
     except (OSError, ValueError) as ex:
+        if require_results:
+            raise ValueError(str(ex)) from ex
         return _result('warn', str(ex))
     # kci-dev uses the root logging helpers, which otherwise install a
     # default stderr handler and duplicate b4 output after the lookup.
@@ -263,12 +286,14 @@ def _query(topdir: str, giturl: str, branch: str, sha: str) -> List[Dict[str, st
         try:
             api = import_module('kcidev.api')
         except ImportError as ex:
+            if require_results:
+                raise ValueError('Install b4[kernelci] to look up results') from ex
             return _result(
                 'warn',
                 'KernelCI support is unavailable',
                 f'Install b4[kernelci].\n{ex}',
             )
-        origin = str(config.get('kernelci-origin') or 'maestro')
+        origin = origin or str(config.get('kernelci-origin') or 'maestro')
         coordinates = (
             f'Repository: {giturl}\nBranch: {branch}\nCommit: {sha}\nOrigin: {origin}'
         )
@@ -282,10 +307,32 @@ def _query(topdir: str, giturl: str, branch: str, sha: str) -> List[Dict[str, st
             )
             payload = client.get_summary(origin, giturl, branch, sha)
             status, summary, details = _summarize(payload)
+            if require_results:
+                _require_reported_results(payload)
         except (api.KciDevError, requests.RequestException, ValueError) as ex:
+            if require_results:
+                raise ValueError(f'Cannot link KernelCI results: {ex}') from ex
             return _result(
                 'warn', 'KernelCI results unavailable', f'{coordinates}\n\n{ex}', url
             )
         return _result(status, summary, f'{coordinates}\n\n{details}', url)
     finally:
         root_logger.removeHandler(quiet_handler)
+
+
+def _require_reported_results(payload: Dict[str, Any]) -> None:
+    """Only link a revision after finding well-formed, nonempty results."""
+    total = 0
+    for kind in ('builds', 'boots', 'tests'):
+        section = payload['summary'].get(kind)
+        if section is None:
+            continue
+        counts = section.get('status') if isinstance(section, dict) else None
+        if not isinstance(counts, dict):
+            raise ValueError('KernelCI returned invalid result counts')
+        for label, count in counts.items():
+            if not isinstance(label, str) or type(count) is not int or count < 0:
+                raise ValueError('KernelCI returned invalid result counts')
+            total += count
+    if not total:
+        raise ValueError('KernelCI has no reported results for this commit')

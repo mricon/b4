@@ -593,6 +593,24 @@ def setup_parser() -> argparse.ArgumentParser:
         '(pass - to read message IDs from stdin, one per line)',
     )
 
+    # b4 review kernelci-link
+    sp_rev_kci = rev_subparsers.add_parser(
+        'kernelci-link', help='Link an email revision to existing KernelCI results'
+    )
+    sp_rev_kci.add_argument('series_id', help='Tracked revision message-id or URL')
+    sp_rev_kci.add_argument('--git-url', help='Repository URL indexed by KernelCI')
+    sp_rev_kci.add_argument('--branch', help='Branch indexed by KernelCI')
+    sp_rev_kci.add_argument('--commit', help='Full tested commit ID')
+    sp_rev_kci.add_argument(
+        '--origin', help='KernelCI origin (default: configured origin)'
+    )
+    sp_rev_kci.add_argument(
+        '--dashboard-api', help='Dashboard API endpoint for this link'
+    )
+    sp_rev_kci.add_argument(
+        '--remove', action='store_true', help='Remove this revision link'
+    )
+
     # b4 review forget
     sp_rev_forget = rev_subparsers.add_parser(
         'forget', help='Erase all records of a tracked series (with confirmation)'

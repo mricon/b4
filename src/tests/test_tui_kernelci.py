@@ -13,6 +13,7 @@ from b4.review_tui._kernelci import KernelCISubmitScreen
 from b4.review_tui._modals import ConfirmScreen, TrackingCheckResultsScreen
 from b4.review_tui._tracking_app import TrackingApp
 
+from . import test_kernelci_links as linked
 from . import test_kernelci_submit as shared
 from .helpers.mail import MINIMAL_DIFF, make_msg
 from .helpers.tracking import seed_db
@@ -22,6 +23,8 @@ from .test_kernelci_submit import CHECKOUT, PATCHSET, checkout_node, job
 configured = shared.configured
 msgs = shared.msgs
 client = shared.client
+enrolled = linked.enrolled
+dashboard_client = linked.client
 
 
 async def wait_screen(app, pilot, screen_type):
@@ -30,6 +33,46 @@ async def wait_screen(app, pilot, screen_type):
             return
         await pilot.pause(0.02)
     assert isinstance(app.screen, screen_type)
+
+
+async def test_existing_stable_results_without_review_tracking(
+    enrolled, dashboard_client, monkeypatch
+):
+    import b4.review_tui._common as common
+
+    dashboard_client.get_summary.return_value = linked.shared._summary(
+        builds={'PASS': 30, 'FAIL': 11},
+        boots={'PASS': 27},
+        tests={'PASS': 1785, 'FAIL': 185, 'SKIP': 165, 'NULL': 1},
+    )
+    linked.link(enrolled)
+    msgs = [make_msg(linked.MSGID, '[PATCH 5.15 000/319] 5.15.227-rc1 review')]
+    msgs.extend(
+        make_msg(
+            f'stable-review-p{i}@example.com',
+            f'[PATCH 5.15 {i:03}/319] Fix {i}',
+            in_reply_to=linked.MSGID,
+            body=MINIMAL_DIFF,
+        )
+        for i in range(1, 320)
+    )
+    monkeypatch.setattr(common, 'get_thread_msgs', lambda *_a, **_kw: msgs)
+    dashboard_client.get_summary.reset_mock()
+    app = TrackingApp('kci-links')
+    async with app.run_test(size=(120, 45)) as pilot:
+        await settle_tracking_app(app, pilot)
+        await pilot.press('c')
+        await wait_screen(app, pilot, TrackingCheckResultsScreen)
+        assert len(app.screen._patch_labels) == 320
+        result = app.screen._matrix[(0, 'kernelci')]
+        assert result['status'] == 'fail'
+        assert '1842 passed, 196 failed, 166 other' in result['summary']
+        assert linked.SHA in result['details']
+        assert 'explicitly linked' in result['details']
+    dashboard_client.get_summary.assert_called_once_with(
+        'maestro', linked.GIT_URL, 'linux-5.15.y', linked.SHA
+    )
+    assert not b4.git_branch_exists(enrolled, 'b4/review/stable-review')
 
 
 def tracking_app():

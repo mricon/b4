@@ -369,6 +369,12 @@ Enrol the current repository for review tracking.
 .B \fBb4 review track <msgid>\fP
 Track a series by its message\-id, URL, or change\-id.
 .TP
+.B \fBb4 review kernelci\-link <msgid> \-\-git\-url <url> \-\-branch <branch> \-\-commit <sha>\fP
+Link an exact tracked email revision to existing KernelCI results. Use
+\fB\-\-dashboard\-api\fP and \fB\-\-origin\fP to select the result source, or
+\fB\-\-remove\fP without checkout coordinates to remove the local link.
+Press \fBc\fP in the TUI to refresh these results without taking the series.
+.TP
 .B \fBb4 review track \-\-rethread <msgid1> <msgid2> [...]\fP
 Track a series that was sent without proper threading by stitching
 the given messages into a single series.

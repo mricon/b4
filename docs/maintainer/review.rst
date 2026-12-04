@@ -1876,7 +1876,8 @@ scripts:
 ``_builtin_kernelci``
   Uses the kci-dev Python API to query builds, boots and tests for the
   latest recorded target commit of the series. Auto-enabled when
-  :term:`b4.kernelci-git-url` is configured. See :ref:`review_kernelci`.
+  :term:`b4.kernelci-git-url` or :term:`b4.kernelci-settings` is configured,
+  or the repository has a saved result link. See :ref:`review_kernelci`.
 
 .. _review_kernelci:
 
@@ -1897,8 +1898,41 @@ column shows the reported build, boot and test counts. Its detail view
 includes the full commit ID, repository, branch and origin, with a link
 to the source summary on the selected Dashboard API.
 
-For series without a locally recorded KernelCI submission, b4 uses the
-latest target-branch tip recorded when taking the series.
+Linking existing results
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+Tracking a lore thread records its emails, not the Git commit tested by
+KernelCI. For a series already tested elsewhere, explicitly associate its
+exact email revision with the tested repository, branch and full commit ID::
+
+    b4 review kernelci-link https://lore.kernel.org/all/MESSAGE_ID/ \
+        --git-url https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable-rc.git \
+        --branch linux-5.15.y --commit FULL_COMMIT_ID \
+        --dashboard-api https://dashboard.kernelci.org/api
+    b4 review tui
+
+Run this in the enrolled repository after ``b4 review track``. Press ``c``
+on that revision in the TUI. No review branch or local take is required.
+This enables the KernelCI column automatically. The command verifies that
+results exist before saving the link locally; reported failures are valid
+results. It does not authenticate or submit jobs.
+
+The link pins the selected Dashboard API and origin, repository, branch and
+commit to that email revision. It does not follow newer email revisions or
+a moving branch tip. If ``--dashboard-api`` or ``--origin`` is omitted, the
+configured value is used. A later change of instance does not retarget an
+existing link. To replace a link, run the command again with new coordinates.
+To remove it::
+
+    b4 review kernelci-link https://lore.kernel.org/all/MESSAGE_ID/ --remove
+
+The details identify this as an association supplied by the user; b4 does
+not verify that the commit contains exactly the emailed patches. A recorded
+submission for this revision on the selected instance takes precedence
+over an existing-results link.
+
+For series without a locally recorded KernelCI submission or result link,
+b4 uses the latest target-branch tip recorded when taking the series.
 Every patch must have been taken, and each resulting commit must be an
 ancestor of that tip. A series that has not been taken, an incomplete
 series, or patches taken onto separate branches without a common recorded
