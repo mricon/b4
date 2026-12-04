@@ -1897,7 +1897,8 @@ column shows the reported build, boot and test counts. Its detail view
 includes the full commit ID, repository, branch and origin, with a link
 to the source summary on the selected Dashboard API.
 
-b4 uses the latest target-branch tip recorded when taking the series.
+For series without a locally recorded KernelCI submission, b4 uses the
+latest target-branch tip recorded when taking the series.
 Every patch must have been taken, and each resulting commit must be an
 ancestor of that tip. A series that has not been taken, an incomplete
 series, or patches taken onto separate branches without a common recorded
@@ -1928,6 +1929,56 @@ instance or a new take. Other checks retain their usual caching behavior.
 
 For pull-request emails, :ref:`b4 pr --check-kernelci <pr_kernelci>` queries
 the advertised tip directly, without review tracking or taking a series.
+
+Requesting KernelCI tests
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Press ``Ctrl-k`` in the tracking list or review interface to request tests
+for the selected email revision. This works before taking the series or
+creating a review branch. It uploads the original patches in order, without
+the cover letter or locally added review trailers. Local rebases and edits
+to the review branch are not included.
+
+Configure your authenticated kci-dev instance::
+
+    git config b4.kernelci-settings ~/.config/kci-dev/kci-dev.toml
+    git config b4.kernelci-instance staging
+
+The selected TOML section must contain ``api``, ``pipeline`` and ``token``.
+These are the same settings used by ``kci-dev --instance staging patchset``.
+The token must have permission to submit patchsets to that instance.
+``dashboard_api`` is only required for Dashboard commit lookups.
+
+Supply a successful checkout node with a source tarball from the same instance, created using
+``kci-dev checkout`` for the base on which the patches should be applied.
+Optional defaults for the dialog::
+
+    git config b4.kernelci-checkout-node CHECKOUT_NODE_ID
+    git config b4.kernelci-job-filter kbuild-gcc-14-x86-tinyconfig
+    git config b4.kernelci-platform-filter qemu-x86_64
+
+Select **Review request** to inspect the checkout. The confirmation shows
+the destination instance, repository, branch, base commit and filters.
+Press ``y`` to upload the patches through
+``KernelCIClient.trigger_patchset()``. Cancelling before confirmation sends
+no submission. Empty filters leave job or platform selection unrestricted.
+KernelCI accepts at most 32 text patches, each no larger than 10 MiB;
+incomplete revisions and binary patches are rejected locally.
+
+The returned patchset and tree IDs are stored in b4's local data directory,
+associated with the repository, service endpoints and revision's message
+IDs. Tokens and patch contents are not stored in these receipts. Press
+``c`` to refresh the submitted tree's job results, including before any
+review branch exists. The detail view includes the patchset node ID.
+Pending, missing or incomplete result lists produce a warning. These
+results describe the patched tree; the unpatched base's Dashboard results
+are not substituted.
+
+An identical request is not submitted twice unless **Submit another run**
+is selected in the dialog. If the connection fails after
+submission starts, the outcome is marked unknown. Inspect the pipeline
+before retrying, since the server may already have accepted the request.
+Offline mode disables both submission and result refreshes.
 
 .. versionadded:: v0.17
 

@@ -106,7 +106,7 @@ def _target(
 
 
 def _settings(
-    config: b4.ConfigDictT, topdir: str
+    config: b4.ConfigDictT, topdir: str, *, dashboard: bool = True
 ) -> Tuple[Dict[str, Any], Optional[str]]:
     cfg: Dict[str, Any] = {}
     path = config.get('kernelci-settings')
@@ -119,7 +119,9 @@ def _settings(
             raise ValueError(
                 'The selected KernelCI instance is not defined in kernelci-settings'
             )
-        if not (cfg[instance].get('dashboard_api') or cfg.get('dashboard_api')):
+        if dashboard and not (
+            cfg[instance].get('dashboard_api') or cfg.get('dashboard_api')
+        ):
             raise ValueError(
                 'Configure dashboard_api for the selected KernelCI instance'
             )
@@ -176,6 +178,15 @@ def run_check(
     if not b4.can_network:
         return _result('warn', 'KernelCI lookup disabled in offline mode')
     config = b4.get_main_config()
+    if config.get('kernelci-settings'):
+        from b4.kernelci_submit import check_submission
+
+        try:
+            result = check_submission(msg.get('message-id', '').strip('<> '), topdir)
+        except (OSError, ValueError) as ex:
+            return _result('warn', str(ex))
+        if result is not None:
+            return result
     giturl = config.get('kernelci-git-url')
     if not isinstance(giturl, str) or not giturl:
         return _result(

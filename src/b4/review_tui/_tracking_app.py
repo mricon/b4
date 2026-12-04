@@ -80,6 +80,7 @@ from b4.review_tui._common import (
     suspend_and_edit,
     suspended,
 )
+from b4.review_tui._kernelci import KernelCISubmissionMixin
 from b4.review_tui._modals import (
     QUEUE_BUSY,
     TRACKING_HELP_LINES,
@@ -1157,7 +1158,9 @@ class TrackedSeriesItem(ListItem):
         return label
 
 
-class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
+class TrackingApp(
+    LoreNodeShutdownMixin, KernelCISubmissionMixin, CheckRunnerMixin, App[Optional[str]]
+):
     """Textual app for browsing tracked series.
 
     Returns the branch name to review, or None to exit.
@@ -1253,6 +1256,7 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
     BINDING_GROUPS = {
         'review': 'Series',
         'check': 'Series',
+        'kernelci_submit': 'Series',
         'thread': 'Series',
         'range_diff': 'Series',
         'action': 'Series',
@@ -1277,6 +1281,7 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         Binding('r', 'review', 'review'),
         Binding('t', 'target_branch', 'target'),
         Binding('c', 'check', 'ci'),
+        Binding('ctrl+k', 'kernelci_submit', 'KernelCI test', key_display='Ctrl-k'),
         Binding('e', 'thread', 'thread'),
         Binding('a', 'action', 'action'),
         Binding('u', 'update_one', 'update'),

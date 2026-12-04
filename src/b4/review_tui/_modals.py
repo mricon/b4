@@ -320,6 +320,7 @@ def _review_help_lines(has_agent: bool = False) -> List[str]:
         lines.append('  [bold]a[/bold]         Run review agent\n')
     lines += [
         '  [bold]C[/bold]         Run CI checks\n',
+        '  [bold]Ctrl-k[/bold]    Request KernelCI tests for this revision\n',
         '  [bold]Ctrl-y[/bold]    Mark drafts done and send review emails\n',
         '  [bold]e[/bold]         Toggle email mode\n',
         '\n',
@@ -377,6 +378,7 @@ TRACKING_HELP_LINES = [
     '  [bold]r[/bold]         Review selected series\n',
     '  [bold]t[/bold]         Set target branch for selected series\n',
     '  [bold]c[/bold]         Show CI check results\n',
+    '  [bold]Ctrl-k[/bold]    Request KernelCI tests for selected revision\n',
     '  [bold]e[/bold]         View email thread\n',
     '  [bold]d[/bold]         Range-diff between revisions\n',
     '  [bold]a[/bold]         Open action menu (take, rebase, etc.)\n',

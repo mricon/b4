@@ -413,6 +413,21 @@ class CheckRunnerMixin:
             self._dismiss_loading('Could not fetch thread from lore', 'error')
             return
 
+        # A requested patchset belongs to the selected revision. Do not
+        # display its results alongside a newer cover returned in the thread.
+        if kernelci_enabled:
+            selected = next(
+                (m for m in msgs if m.get('message-id', '').strip('<> ') == message_id),
+                None,
+            )
+            if selected is not None:
+                revision = b4.LoreSubject(selected.get('subject', '')).revision
+                msgs = [
+                    m
+                    for m in msgs
+                    if b4.LoreSubject(m.get('subject', '')).revision == revision
+                ]
+
         # Separate patches from non-patches using LoreSubject
         cover_msg: Optional[Tuple[str, email.message.EmailMessage]] = None
         patches: List[Tuple[str, email.message.EmailMessage]] = []
@@ -424,7 +439,7 @@ class CheckRunnerMixin:
             msgid = msg.get('message-id', '').strip('<> ')
             if not msgid:
                 continue
-            if lsubj.counter == 0 and lsubj.expected > 0:
+            if lsubj.counter == 0 and lsubj.expected > 0 and not lsubj.reply:
                 cover_msg = (msgid, msg)
             elif lsubj.patch and not lsubj.reply:
                 patches.append((msgid, msg))
@@ -530,8 +545,18 @@ class CheckRunnerMixin:
 
         if kernelci_enabled and target and not worker_cancelled():
             self._update_loading('Fetching KernelCI results\u2026')
+            # The selected message identifies the revision whose submission
+            # receipt to read, even if lore returned newer revisions too.
+            kernelci_target = next(
+                (
+                    (message_id, msg)
+                    for msg in msgs
+                    if msg.get('message-id', '').strip('<> ') == message_id
+                ),
+                target,
+            )
             for result in checks.run_series_checks(
-                target, ['_builtin_kernelci'], topdir, tracking=tracking
+                kernelci_target, ['_builtin_kernelci'], topdir, tracking=tracking
             ):
                 tool = result['tool']
                 all_tools.add(tool)

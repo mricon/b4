@@ -210,7 +210,9 @@ def load_check_cmds() -> Tuple[List[str], List[str]]:
     ):
         perpatch.append('_builtin_patchwork')
     series = list(_as_list(config.get('review-series-check-cmd')))
-    if config.get('kernelci-git-url') and '_builtin_kernelci' not in series:
+    if (
+        config.get('kernelci-git-url') or config.get('kernelci-settings')
+    ) and '_builtin_kernelci' not in series:
         series.append('_builtin_kernelci')
     # Auto-wire sashiko AI review when URL is configured
     if config.get('sashiko-url'):

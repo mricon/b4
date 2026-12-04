@@ -891,6 +891,9 @@ These settings control ``b4 review`` TUI behaviour.
      Path to a kci-dev TOML settings file. Relative paths follow
      :ref:`config_file_paths`. Only an explicitly configured file is read.
      Without this setting, kci-dev uses the production Dashboard API.
+     Also enables KernelCI checks for patchsets requested from the TUI.
+     Authenticated requests use ``api``, ``pipeline`` and ``token`` from
+     the selected instance. Keep tokens in that file, not Git configuration.
 
      Default: ``None``
 
@@ -901,6 +904,31 @@ These settings control ``b4 review`` TUI behaviour.
      produces a warning instead of falling back to production.
 
      Default: ``default_instance`` from the settings file, if present
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-checkout-node`
+     Default checkout node ID in the KernelCI test request dialog. The
+     checkout must have completed successfully on the selected instance.
+     Its repository, branch and commit are displayed before submission.
+
+     Default: ``None``
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-job-filter`
+     Comma-separated job filters prefilled in the KernelCI request dialog.
+     An empty value requests all matching jobs available to the instance.
+
+     Default: ``None``
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-platform-filter`
+     Comma-separated platform filters prefilled in the KernelCI request
+     dialog. An empty value does not restrict platforms.
+
+     Default: ``None``
 
      .. versionadded:: v0.17
 
