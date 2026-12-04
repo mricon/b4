@@ -60,6 +60,9 @@ misc = [
 ]
 
 [project.optional-dependencies]
+kernelci = [
+    "kci-dev>=0.1.13",
+]
 completion = [
     "shtab>=1.8",
     "argcomplete>=3.0",

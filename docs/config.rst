@@ -852,6 +852,86 @@ These settings control ``b4 review`` TUI behaviour.
 
      .. versionadded:: v0.15
 
+   :term:`b4.kernelci-git-url`
+     Repository URL as recorded by the KernelCI Dashboard. Setting this
+     enables the built-in KernelCI series check in ``b4 review``. Requires
+     the ``kernelci`` extra. See :ref:`review_kernelci` for setup and
+     result matching.
+
+     For ``b4 pr --check-kernelci``, this overrides the advertised repository
+     URL, for example when KernelCI indexes an HTTPS alias of a Git URL.
+     Without an override, the pull request's repository URL is used.
+
+     Default: ``None``
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-git-branch`
+     Branch name used by KernelCI, when it differs from the local target
+     branch recorded by b4. The commit remains the recorded target commit.
+
+     For ``b4 pr --check-kernelci``, this overrides the pull request's
+     branch. Tagged pull requests require this setting because a tag does
+     not identify the branch indexed by KernelCI. The queried commit is
+     always the pull-request tip. See :ref:`pr_kernelci`.
+
+     Default: the branch of the latest recorded take, or the advertised
+     branch for pull requests
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-origin`
+     Result origin to query in the KernelCI Dashboard.
+
+     Default: ``maestro``
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-settings`
+     Path to a kci-dev TOML settings file. Relative paths follow
+     :ref:`config_file_paths`. Only an explicitly configured file is read.
+     Without this setting, kci-dev uses the production Dashboard API.
+     Also enables KernelCI checks for patchsets requested from the TUI.
+     Authenticated requests use ``api``, ``pipeline`` and ``token`` from
+     the selected instance. Keep tokens in that file, not Git configuration.
+
+     Default: ``None``
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-instance`
+     Instance name in the kci-dev settings file. An unknown instance
+     produces a warning instead of falling back to production.
+
+     Default: ``default_instance`` from the settings file, if present
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-checkout-node`
+     Default checkout node ID in the KernelCI test request dialog. The
+     checkout must have completed successfully on the selected instance.
+     Its repository, branch and commit are displayed before submission.
+
+     Default: ``None``
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-job-filter`
+     Comma-separated job filters prefilled in the KernelCI request dialog.
+     An empty value requests all matching jobs available to the instance.
+
+     Default: ``None``
+
+     .. versionadded:: v0.17
+
+   :term:`b4.kernelci-platform-filter`
+     Comma-separated platform filters prefilled in the KernelCI request
+     dialog. An empty value does not restrict platforms.
+
+     Default: ``None``
+
+     .. versionadded:: v0.17
+
    :term:`b4.review-target-branch`
      The default *destination* branch for taking patches — the branch a
      take lands on once you accept a series. This is also used in the

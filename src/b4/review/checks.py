@@ -209,7 +209,15 @@ def load_check_cmds() -> Tuple[List[str], List[str]]:
         and config.get('pw-url')
     ):
         perpatch.append('_builtin_patchwork')
-    series = _as_list(config.get('review-series-check-cmd'))
+    series = list(_as_list(config.get('review-series-check-cmd')))
+    from b4.kernelci_links import has_links
+
+    if (
+        config.get('kernelci-git-url')
+        or config.get('kernelci-settings')
+        or has_links(b4.git_get_toplevel())
+    ) and '_builtin_kernelci' not in series:
+        series.append('_builtin_kernelci')
     # Auto-wire sashiko AI review when URL is configured
     if config.get('sashiko-url'):
         if '_builtin_sashiko' not in perpatch:
@@ -743,10 +751,15 @@ def _dispatch_cmd(
     pwkey: str = '',
     pwurl: str = '',
     extra_env: Optional[Dict[str, str]] = None,
+    tracking: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, str]]:
     """Run a single check command (built-in or external) against a message."""
     if cmdstr == '_builtin_checkpatch':
         return _run_builtin_checkpatch(msg, topdir)
+    if cmdstr == '_builtin_kernelci':
+        from b4.kernelci import run_check
+
+        return run_check(msg, topdir, tracking)
     if cmdstr == '_builtin_patchwork':
         if pwkey and pwurl:
             return _run_builtin_patchwork(msg, pwkey, pwurl)
@@ -808,6 +821,7 @@ def run_series_checks(
     pwkey: str = '',
     pwurl: str = '',
     extra_env: Optional[Dict[str, str]] = None,
+    tracking: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, str]]:
     """Run per-series check commands on the cover letter.
 
@@ -820,7 +834,15 @@ def run_series_checks(
     for cmdstr in cmds:
         try:
             results.extend(
-                _dispatch_cmd(cmdstr, msg, topdir, pwkey, pwurl, extra_env=extra_env)
+                _dispatch_cmd(
+                    cmdstr,
+                    msg,
+                    topdir,
+                    pwkey,
+                    pwurl,
+                    extra_env=extra_env,
+                    tracking=tracking,
+                )
             )
         except Exception as ex:
             logger.debug('Series check command %s failed: %s', cmdstr, ex)
