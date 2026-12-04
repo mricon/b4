@@ -638,10 +638,10 @@ class TestCmdAgent:
             fh.write('Stale finding\n')
         rmtree = shutil.rmtree
 
-        def _rmtree(path: str, *args: Any, **kwargs: Any) -> None:
+        def _rmtree(path: str, ignore_errors: bool = False) -> None:
             if path == review_dir:
                 raise PermissionError('Cannot remove old review')
-            rmtree(path, *args, **kwargs)
+            rmtree(path, ignore_errors=ignore_errors)
 
         with mock.patch('b4.review.batch.shutil.rmtree', side_effect=_rmtree):
             with pytest.raises(SystemExit) as exc:
