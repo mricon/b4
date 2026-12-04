@@ -792,6 +792,11 @@ def setup_parser() -> argparse.ArgumentParser:
         help='Check if pull request has already been applied',
     )
     sp_pr.add_argument(
+        '--check-kernelci',
+        action='store_true',
+        help='Show KernelCI results for the pull-request tip without fetching',
+    )
+    sp_pr.add_argument(
         '-e',
         '--explode',
         action='store_true',

@@ -3,6 +3,10 @@
 
 import copy
 import importlib
+import json
+import subprocess
+import sys
+import textwrap
 from email.message import EmailMessage
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +17,8 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 import b4
-from b4.review import checks, kernelci
+from b4 import kernelci
+from b4.review import checks
 
 
 class ClientError(RuntimeError):
@@ -346,3 +351,48 @@ def test_real_client_honors_instance(
     assert parsed.netloc == 'staging.example'
     assert parse_qs(parsed.query)['git_url'] == ['https://example.org/linux.git']
     assert parse_qs(parsed.query)['git_branch'] == ['for-next']
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_real_client_does_not_reconfigure_logging(missing: bool) -> None:
+    pytest.importorskip('kcidev.api')
+    payload = {'error': 'missing'} if missing else _summary()
+    script = textwrap.dedent("""\
+        import json
+        import logging
+        import sys
+        from unittest import mock
+
+        import b4
+        from b4 import kernelci
+
+        root = logging.getLogger()
+        assert root.handlers == []
+        handler = logging.StreamHandler()
+        b4.logger.addHandler(handler)
+        b4.logger.setLevel(logging.INFO)
+        response = mock.Mock(status_code=200)
+        response.json.return_value = json.loads(sys.argv[1])
+        with mock.patch('b4.get_main_config', return_value={}), \\
+                mock.patch('requests.Session.get', return_value=response):
+            result = kernelci._query('.', 'https://example.org/linux.git',
+                                     'for-next', 'a' * 40)[0]
+        assert result['status'] == sys.argv[2], result
+        b4.logger.info('Lookup finished')
+        assert root.handlers == []
+        assert b4.logger.handlers == [handler]
+    """)
+    result = subprocess.run(
+        [
+            sys.executable,
+            '-c',
+            script,
+            json.dumps(payload),
+            'warn' if missing else 'pass',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert result.stderr == 'Lookup finished\n'

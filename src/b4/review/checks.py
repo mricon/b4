@@ -751,7 +751,7 @@ def _dispatch_cmd(
     if cmdstr == '_builtin_checkpatch':
         return _run_builtin_checkpatch(msg, topdir)
     if cmdstr == '_builtin_kernelci':
-        from b4.review.kernelci import run_check
+        from b4.kernelci import run_check
 
         return run_check(msg, topdir, tracking)
     if cmdstr == '_builtin_patchwork':

@@ -1926,6 +1926,9 @@ establish that this series introduced a regression.
 The check refreshes on every invocation, including after a change of
 instance or a new take. Other checks retain their usual caching behavior.
 
+For pull-request emails, :ref:`b4 pr --check-kernelci <pr_kernelci>` queries
+the advertised tip directly, without review tracking or taking a series.
+
 .. versionadded:: v0.17
 
 Writing an external check script

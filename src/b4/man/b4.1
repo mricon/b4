@@ -239,6 +239,14 @@ For options and their descriptions, see \fBb4 pr \-\-help\fP\&.
 .B \fBb4 pr [msgid]\fP
 Download the message with the pull\-request and apply it to the current
 git tree.
+.TP
+.B \fBb4 pr \-\-check\-kernelci [msgid]\fP
+Query existing KernelCI results for the advertised pull\-request tip,
+without fetching or modifying review state. Requires the optional
+\fBkernelci\fP dependency. Tagged requests require
+\fBb4.kernelci\-git\-branch\fP to identify the tested branch. Exit status is
+0 for passing reported results, 1 for reported failures, and 2 for an
+inconclusive lookup. No test jobs are submitted.
 .UNINDENT
 .SS b4 ty
 .sp

@@ -196,6 +196,14 @@ For options and their descriptions, see ``b4 pr --help``.
   Download the message with the pull-request and apply it to the current
   git tree.
 
+``b4 pr --check-kernelci [msgid]``
+  Query existing KernelCI results for the advertised pull-request tip,
+  without fetching or modifying review state. Requires the optional
+  ``kernelci`` dependency. Tagged requests require
+  ``b4.kernelci-git-branch`` to identify the tested branch. Exit status is
+  0 for passing reported results, 1 for reported failures, and 2 for an
+  inconclusive lookup. No test jobs are submitted.
+
 b4 ty
 ~~~~~
 If you've retrieved and applied some patches to your tree, you should be

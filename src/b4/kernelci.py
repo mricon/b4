@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Read KernelCI results for the recorded target commit of a reviewed series."""
+"""Read KernelCI results for review series and pull-request commits."""
 
+import logging
 import re
 import tomllib
 from email.message import EmailMessage
@@ -40,7 +41,7 @@ def _commit(value: Any) -> str:
         r'[0-9a-fA-F]{40}|[0-9a-fA-F]{64}', value
     ):
         raise ValueError('KernelCI lookup requires a recorded full commit ID')
-    return value
+    return value.lower()
 
 
 def _target(
@@ -182,34 +183,98 @@ def run_check(
         )
     try:
         branch, sha = _target(msg, topdir, tracking)
+    except (OSError, ValueError) as ex:
+        return _result('warn', str(ex))
+    branch = str(config.get('kernelci-git-branch') or branch)
+    return _query(topdir, giturl, branch, sha)
+
+
+def _pr_target(lmsg: b4.LoreMessage, config: b4.ConfigDictT) -> Tuple[str, str, str]:
+    """Resolve a PR's advertised commit and the branch used to test it."""
+    sha = _commit(lmsg.pr_tip_commit or lmsg.pr_remote_tip_commit)
+    if sha != _commit(lmsg.pr_remote_tip_commit):
+        raise ValueError('Pull request commit does not match the remote tip')
+    if not lmsg.pr_repo or not lmsg.pr_ref:
+        raise ValueError('Pull request has no repository or ref')
+    giturl = str(config.get('kernelci-git-url') or lmsg.pr_repo)
+    branch = config.get('kernelci-git-branch')
+    if branch:
+        return giturl, str(branch), sha
+    ref = lmsg.pr_ref
+    if ref.startswith(('refs/heads/', 'heads/')):
+        return giturl, ref.removeprefix('refs/').removeprefix('heads/'), sha
+    if not ref.startswith(('refs/', 'tags/')):
+        # A short ref can name either a branch or a tag. Confirm that it is
+        # a branch instead of querying a tag name as a KernelCI branch.
+        fullref = f'refs/heads/{ref}'
+        lines = b4.git_get_command_lines(
+            None, ['ls-remote', '--heads', lmsg.pr_repo, fullref]
+        )
+        for line in lines:
+            fields = line.split()
+            if len(fields) == 2 and fields[1] == fullref:
+                if _commit(fields[0]) != sha:
+                    raise ValueError('Pull request branch moved while checking its tip')
+                return giturl, ref, sha
+    raise ValueError(
+        'Cannot determine the tested branch from the pull request ref; '
+        'set b4.kernelci-git-branch to the branch indexed by KernelCI'
+    )
+
+
+def run_pr_check(lmsg: b4.LoreMessage, topdir: str) -> List[Dict[str, str]]:
+    """Query the advertised PR tip without fetching or changing review state."""
+    if not b4.can_network:
+        return _result('warn', 'KernelCI lookup disabled in offline mode')
+    try:
+        giturl, branch, sha = _pr_target(lmsg, b4.get_main_config())
+    except ValueError as ex:
+        return _result('warn', str(ex))
+    return _query(topdir, giturl, branch, sha)
+
+
+def _query(topdir: str, giturl: str, branch: str, sha: str) -> List[Dict[str, str]]:
+    """Use the same client configuration and result semantics in both workflows."""
+    config = b4.get_main_config()
+    try:
         cfg, instance = _settings(config, topdir)
     except (OSError, ValueError) as ex:
         return _result('warn', str(ex))
-    # Keep the optional library, including its CLI/plotting imports, out of
-    # normal b4 startup. Importing the public API needs no subprocess or MCP.
+    # kci-dev uses the root logging helpers, which otherwise install a
+    # default stderr handler and duplicate b4 output after the lookup.
+    # Preserve existing handlers and avoid configuring application logging.
+    root_logger = logging.getLogger()
+    quiet_handler = logging.NullHandler()
+    root_logger.addHandler(quiet_handler)
     try:
-        api = import_module('kcidev.api')
-    except ImportError as ex:
-        return _result(
-            'warn', 'KernelCI support is unavailable', f'Install b4[kernelci].\n{ex}'
+        # Keep the optional library, including its CLI/plotting imports, out of
+        # normal b4 startup. Importing the public API needs no subprocess or MCP.
+        try:
+            api = import_module('kcidev.api')
+        except ImportError as ex:
+            return _result(
+                'warn',
+                'KernelCI support is unavailable',
+                f'Install b4[kernelci].\n{ex}',
+            )
+        origin = str(config.get('kernelci-origin') or 'maestro')
+        coordinates = (
+            f'Repository: {giturl}\nBranch: {branch}\nCommit: {sha}\nOrigin: {origin}'
         )
-    branch = str(config.get('kernelci-git-branch') or branch)
-    origin = str(config.get('kernelci-origin') or 'maestro')
-    coordinates = (
-        f'Repository: {giturl}\nBranch: {branch}\nCommit: {sha}\nOrigin: {origin}'
-    )
-    url = ''
-    try:
-        client = cast(_Client, api.KernelCIClient(cfg=cfg, instance=instance))
-        # Link to the queried summary on the selected instance, including
-        # all checkout coordinates rather than assuming the production UI.
-        url = f'{client.dashboard_api.rstrip("/")}/tree/{sha}/summary?' + urlencode(
-            {'origin': origin, 'git_url': giturl, 'git_branch': branch}
-        )
-        payload = client.get_summary(origin, giturl, branch, sha)
-        status, summary, details = _summarize(payload)
-    except (api.KciDevError, requests.RequestException, ValueError) as ex:
-        return _result(
-            'warn', 'KernelCI results unavailable', f'{coordinates}\n\n{ex}', url
-        )
-    return _result(status, summary, f'{coordinates}\n\n{details}', url)
+        url = ''
+        try:
+            client = cast(_Client, api.KernelCIClient(cfg=cfg, instance=instance))
+            # Link to the queried summary on the selected instance, including
+            # all checkout coordinates rather than assuming the production UI.
+            url = f'{client.dashboard_api.rstrip("/")}/tree/{sha}/summary?' + urlencode(
+                {'origin': origin, 'git_url': giturl, 'git_branch': branch}
+            )
+            payload = client.get_summary(origin, giturl, branch, sha)
+            status, summary, details = _summarize(payload)
+        except (api.KciDevError, requests.RequestException, ValueError) as ex:
+            return _result(
+                'warn', 'KernelCI results unavailable', f'{coordinates}\n\n{ex}', url
+            )
+        return _result(status, summary, f'{coordinates}\n\n{details}', url)
+    finally:
+        root_logger.removeHandler(quiet_handler)

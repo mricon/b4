@@ -858,6 +858,10 @@ These settings control ``b4 review`` TUI behaviour.
      the ``kernelci`` extra. See :ref:`review_kernelci` for setup and
      result matching.
 
+     For ``b4 pr --check-kernelci``, this overrides the advertised repository
+     URL, for example when KernelCI indexes an HTTPS alias of a Git URL.
+     Without an override, the pull request's repository URL is used.
+
      Default: ``None``
 
      .. versionadded:: v0.17
@@ -866,7 +870,13 @@ These settings control ``b4 review`` TUI behaviour.
      Branch name used by KernelCI, when it differs from the local target
      branch recorded by b4. The commit remains the recorded target commit.
 
-     Default: the branch of the latest recorded take
+     For ``b4 pr --check-kernelci``, this overrides the pull request's
+     branch. Tagged pull requests require this setting because a tag does
+     not identify the branch indexed by KernelCI. The queried commit is
+     always the pull-request tip. See :ref:`pr_kernelci`.
+
+     Default: the branch of the latest recorded take, or the advertised
+     branch for pull requests
 
      .. versionadded:: v0.17
 
