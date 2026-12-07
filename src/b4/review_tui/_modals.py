@@ -3570,7 +3570,14 @@ class UpdateRevisionScreen(JKListNavMixin, ModalScreen[Optional[int]]):
     def __init__(self, current_revision: int, revisions: List[Dict[str, Any]]) -> None:
         super().__init__()
         self._current_revision = current_revision
-        self._revisions = [r for r in revisions if r['revision'] > current_revision]
+        # Newest first, so the highlighted default is the latest revision.
+        # An intermediate one may carry patches that were applied since, and
+        # upgrading to it means fighting git-am over each of them.
+        self._revisions = sorted(
+            (r for r in revisions if r['revision'] > current_revision),
+            key=lambda r: r['revision'],
+            reverse=True,
+        )
 
     def compose(self) -> ComposeResult:
         with Vertical(id='update-rev-dialog'):

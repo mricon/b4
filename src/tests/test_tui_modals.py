@@ -811,10 +811,12 @@ class TestUpdateRevisionScreen:
 
     @staticmethod
     def _revisions() -> List[Dict[str, Any]]:
+        # Deliberately neither ascending nor descending: the screen must
+        # order the list itself and not rely on what the caller passes.
         return [
-            {'revision': 2, 'subject': '[PATCH v2] fix the thing'},
             {'revision': 3, 'subject': '[PATCH v3] fix the thing properly'},
             {'revision': 4, 'subject': '[PATCH v4] fix the thing for real'},
+            {'revision': 2, 'subject': '[PATCH v2] fix the thing'},
         ]
 
     @pytest.mark.asyncio
@@ -838,16 +840,21 @@ class TestUpdateRevisionScreen:
     @pytest.mark.parametrize(
         'current,shown,keys,expected',
         [
-            pytest.param(1, 3, ['enter'], 2, id='enter-takes-first'),
-            pytest.param(1, 3, ['j', 'j', 'enter'], 4, id='j-moves-highlight'),
+            pytest.param(1, 3, ['enter'], 4, id='enter-takes-newest'),
+            pytest.param(1, 3, ['j', 'j', 'enter'], 2, id='j-moves-highlight'),
             pytest.param(3, 1, ['enter'], 4, id='older-revisions-filtered'),
         ],
     )
     async def test_select(
         self, current: int, shown: int, keys: List[str], expected: int
     ) -> None:
-        """Only revisions newer than *current* are listed; enter picks the
-        highlighted one."""
+        """Only revisions newer than *current* are listed, newest first, and
+        enter picks the highlighted one.
+
+        The newest revision has to be the default: an intermediate revision
+        may contain patches that were already applied, and upgrading to it by
+        accident sends the user into a git-am conflict on them.
+        """
         app = ModalTestApp()
         results: List[Optional[int]] = []
 
