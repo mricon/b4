@@ -858,10 +858,12 @@ class TestUpdateRevisionScreen:
 
     @staticmethod
     def _revisions() -> List[Dict[str, Any]]:
+        # Deliberately neither ascending nor descending: the screen must
+        # order the list itself and not rely on what the caller passes.
         return [
-            {'revision': 2, 'subject': '[PATCH v2] fix the thing'},
             {'revision': 3, 'subject': '[PATCH v3] fix the thing properly'},
             {'revision': 4, 'subject': '[PATCH v4] fix the thing for real'},
+            {'revision': 2, 'subject': '[PATCH v2] fix the thing'},
         ]
 
     @pytest.mark.asyncio
@@ -882,7 +884,13 @@ class TestUpdateRevisionScreen:
             assert results == [None]
 
     @pytest.mark.asyncio
-    async def test_select_first_revision(self) -> None:
+    async def test_select_newest_revision(self) -> None:
+        """Enter on the default highlight picks the newest revision.
+
+        An intermediate revision may contain patches that were already
+        applied, and upgrading to it by accident sends the user into a
+        git-am conflict on them.
+        """
         app = ModalTestApp()
         results: List[Optional[int]] = []
 
@@ -895,7 +903,7 @@ class TestUpdateRevisionScreen:
 
             await pilot.press('enter')
             await pilot.pause()
-            assert results == [2]
+            assert results == [4]
 
     @pytest.mark.asyncio
     async def test_navigate_and_select(self) -> None:
@@ -910,10 +918,10 @@ class TestUpdateRevisionScreen:
             await pilot.pause()
 
             await pilot.press('j')  # v3
-            await pilot.press('j')  # v4
+            await pilot.press('j')  # v2
             await pilot.press('enter')
             await pilot.pause()
-            assert results == [4]
+            assert results == [2]
 
     @pytest.mark.asyncio
     async def test_filters_older_revisions(self) -> None:

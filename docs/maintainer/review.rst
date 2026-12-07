@@ -812,6 +812,10 @@ will:
 3. Fetch and check out the new revision.
 4. Restore your comments onto patches whose content did not change.
 
+When more than one newer revision is known, b4 first asks which one to
+upgrade to. The newest revision is selected by default, so pressing
+Enter takes you to the latest version of the series.
+
 The upgraded series lands back in ``reviewing``, so upgrading a
 ``waiting`` series returns it to active review in one step. A series
 that never had a review branch created (for example, one marked
