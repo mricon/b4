@@ -872,6 +872,22 @@ class TestUpdateRevisionScreen:
             await pilot.pause()
             assert results == [expected]
 
+    @pytest.mark.asyncio
+    async def test_title_names_highlighted_target(self) -> None:
+        """The title names the revision Enter would upgrade to, and follows
+        the highlight, so a wrong pick is visible before git-am runs."""
+        app = ModalTestApp()
+
+        async with app.run_test() as pilot:
+            app.push_screen(UpdateRevisionScreen(1, self._revisions()))
+            await pilot.pause()
+            title = app.screen.query_one('#update-rev-title', Static)
+            assert static_text(title) == 'Upgrade v1 \N{RIGHTWARDS ARROW} v4'
+
+            await pilot.press('j')
+            await pilot.pause()
+            assert static_text(title) == 'Upgrade v1 \N{RIGHTWARDS ARROW} v3'
+
 
 # ---------------------------------------------------------------------------
 # UpdateAllScreen — cancellation behaviour

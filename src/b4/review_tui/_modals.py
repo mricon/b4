@@ -3581,7 +3581,7 @@ class UpdateRevisionScreen(JKListNavMixin, ModalScreen[Optional[int]]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id='update-rev-dialog'):
-            yield Static('Upgrade review branch', id='update-rev-title')
+            yield Static(self._title_for(0), id='update-rev-title', markup=False)
             yield Static(
                 f'Current revision: v{self._current_revision}\n'
                 'The current review branch will be archived.\n'
@@ -3597,6 +3597,20 @@ class UpdateRevisionScreen(JKListNavMixin, ModalScreen[Optional[int]]):
 
     def on_mount(self) -> None:
         self.query_one('#update-rev-list', ListView).focus()
+
+    def _title_for(self, index: Optional[int]) -> str:
+        # Naming the target makes picking the wrong revision visible here,
+        # instead of only once git-am trips over it.
+        if index is None or not 0 <= index < len(self._revisions):
+            return 'Upgrade review branch'
+        target = self._revisions[index]['revision']
+        return f'Upgrade v{self._current_revision} \N{RIGHTWARDS ARROW} v{target}'
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        event.stop()
+        self.query_one('#update-rev-title', Static).update(
+            self._title_for(event.list_view.index)
+        )
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         event.stop()
