@@ -783,6 +783,18 @@ def save_as_quilt(am_msgs: List[EmailMessage], q_dirname: str) -> None:
             sfh.write('%s\n' % patch_filename)
 
 
+def _subject_has_phrase(subject: str, phrase: str) -> bool:
+    """Whether *phrase* appears in *subject* as consecutive words, the way
+    the s:"..." search matched it."""
+    words = re.findall(r'\w+', subject.lower())
+    want = re.findall(r'\w+', phrase.lower())
+    if not want:
+        return False
+    return any(
+        words[i : i + len(want)] == want for i in range(len(words) - len(want) + 1)
+    )
+
+
 def get_extra_series(
     msgs: List[EmailMessage],
     direction: int = 1,
@@ -856,11 +868,31 @@ def get_extra_series(
         logger.debug('Unable to parse the date, not checking for revisions')
         return msgs
 
+    fromeml = email.utils.getaddresses(base_msg.get_all('from', []))[0][1]
+    base_subject = lsub.subject
     if not by_changeid:
         logger.debug('Using subject+from combo for query')
-        fromeml = email.utils.getaddresses(base_msg.get_all('from', []))[0][1]
-        q = '(s:"%s" AND f:"%s")' % (lsub.subject.replace('"', ''), fromeml)
+        q = '(s:"%s" AND f:"%s")' % (base_subject.replace('"', ''), fromeml)
         queries.add(q)
+
+    # Search results come back as whole threads, so they also hold messages
+    # that did not match the query, among them other series posted in the
+    # same thread. A revision is kept only if one of its messages matches.
+    def _matches_query(q_msg: EmailMessage) -> bool:
+        if by_changeid:
+            payload, _ = b4.LoreMessage.get_payload(q_msg)
+            # Not prerequisite-change-id, which other series use to name ours.
+            return bool(payload) and any(
+                re.search(
+                    rf'^change-id:\s*{re.escape(cid)}\s*$', payload, flags=re.I | re.M
+                )
+                for cid in change_ids
+            )
+        q_from = email.utils.getaddresses(q_msg.get_all('from', []))
+        if not q_from or q_from[0][1].lower() != fromeml.lower():
+            return False
+        q_lsub = b4.LoreSubject(q_msg.get('Subject', ''))
+        return _subject_has_phrase(q_lsub.subject, base_subject)
 
     startdate = time.strftime('%Y%m%d', msgdate[:9])
     if direction > 0:
@@ -883,7 +915,6 @@ def get_extra_series(
     if not q_msgs:
         return msgs
 
-    seen_revisions: Dict[int, int] = dict()
     candidates: List[EmailMessage] = list()
     for q_msg in q_msgs:
         q_msgid = b4.LoreMessage.get_clean_msgid(q_msg)
@@ -935,47 +966,40 @@ def get_extra_series(
         else:
             logger.debug('No idea what this is: %s', lsub.subject)
             continue
-        if lsub.revision not in seen_revisions:
-            seen_revisions[lsub.revision] = 0
-        seen_revisions[lsub.revision] += 1
         logger.debug('Adding: %s', lsub.full_subject)
         candidates.append(q_msg)
         seen_msgids.add(q_msgid)
 
-    if by_changeid and change_ids:
-        # Verify that candidate revisions actually belong to the same
-        # series.  The nq: search can match messages that merely
-        # reference our change-id as a prerequisite-change-id, so we
-        # check that at least one message per revision contains a
-        # standalone "change-id: <id>" line (not prerequisite-change-id).
-        valid_revisions: Set[int] = set()
-        for q_msg in candidates:
-            payload, _ = b4.LoreMessage.get_payload(q_msg)
-            if not payload:
-                continue
-            for cid in change_ids:
-                if re.search(
-                    rf'^change-id:\s*{re.escape(cid)}\s*$', payload, flags=re.I | re.M
-                ):
-                    lsub = b4.LoreSubject(q_msg.get('Subject', ''))
-                    valid_revisions.add(lsub.revision)
-                    break
-        rejected: List[int] = list()
-        validated: List[EmailMessage] = list()
-        for q_msg in candidates:
-            lsub = b4.LoreSubject(q_msg.get('Subject', ''))
-            if lsub.reply or lsub.revision in valid_revisions:
-                validated.append(q_msg)
-            else:
-                if lsub.revision not in rejected:
-                    rejected.append(lsub.revision)
-                if lsub.revision in seen_revisions:
-                    seen_revisions[lsub.revision] -= 1
-        candidates = validated
-        for rev in rejected:
-            logger.debug('Rejected v%s: change-id mismatch', rev)
-        # Clean up empty revision counts
-        seen_revisions = {r: c for r, c in seen_revisions.items() if c > 0}
+    # Revision numbers do not tell series apart: the results may hold an
+    # unrelated series with the same number. Keep the threads of the
+    # messages that matched, as if each had been fetched by message-id.
+    valid_msgids: Set[str] = set()
+    # The thread of our own series counts too. A revision sent in reply to
+    # another one may have a reworded subject that the search cannot match.
+    base_msgid = b4.LoreMessage.get_clean_msgid(base_msg)
+    if base_msgid:
+        for t_msg in b4.get_strict_thread(q_msgs, base_msgid) or []:
+            valid_msgids.add(b4.LoreMessage.get_clean_msgid(t_msg) or '')
+    for q_msg in candidates:
+        q_msgid = b4.LoreMessage.get_clean_msgid(q_msg)
+        if q_msgid is None or q_msgid in valid_msgids:
+            continue
+        if b4.LoreSubject(q_msg.get('Subject', '')).reply:
+            continue
+        if _matches_query(q_msg):
+            for t_msg in b4.get_strict_thread(q_msgs, q_msgid) or []:
+                valid_msgids.add(b4.LoreMessage.get_clean_msgid(t_msg) or '')
+    seen_revisions: Dict[int, int] = dict()
+    validated: List[EmailMessage] = list()
+    for q_msg in candidates:
+        lsub = b4.LoreSubject(q_msg.get('Subject', ''))
+        if b4.LoreMessage.get_clean_msgid(q_msg) in valid_msgids:
+            validated.append(q_msg)
+            if not lsub.reply:
+                seen_revisions[lsub.revision] = seen_revisions.get(lsub.revision, 0) + 1
+        elif not lsub.reply:
+            logger.debug('Rejected, not in a matching thread: %s', lsub.full_subject)
+    candidates = validated
 
     msgs.extend(candidates)
 

@@ -218,6 +218,9 @@ def test_mbox_all_revisions_from_middle_version(
         'Wed, 23 Sep 2026 11:00:00 +0000',
         msgid='<v3-reply@example.com>',
     )
+    for reply, parent in ((v1_reply, v1), (v3_reply, v3)):
+        reply['In-Reply-To'] = parent['Message-Id']
+        reply['References'] = parent['Message-Id']
 
     parser = b4.command.setup_parser()
     cmdargs = parser.parse_args(
@@ -342,6 +345,9 @@ def test_get_extra_series_accepts_matching_change_id() -> None:
         )
         for i in range(1, 3)
     ]
+    for v2_patch in v2_patches:
+        v2_patch['In-Reply-To'] = '<v2-cover@example.com>'
+        v2_patch['References'] = '<v2-cover@example.com>'
 
     search_results = [v2_cover] + v2_patches
 
@@ -355,6 +361,204 @@ def test_get_extra_series_accepts_matching_change_id() -> None:
     assert 'v2-1@example.com' in result_msgids
     assert 'v2-2@example.com' in result_msgids
     assert len(result) == 4
+
+
+@pytest.mark.parametrize(
+    'v2_cover_subject,expect_v2',
+    [
+        # A real v2 repeats the subject of the original patch.
+        ('[PATCH v2 0/2] foo: stop dma before disabling clk', True),
+        # The original was sent in reply to this older, unrelated series, so
+        # lore's full-thread search results drag it in alongside the match.
+        ('[PATCH v2 0/2] foo: fix error handling', False),
+    ],
+)
+def test_get_extra_series_subject_match(v2_cover_subject: str, expect_v2: bool) -> None:
+    """Without a change-id, a revision found by subject+from search counts only
+    if one of its own messages has that subject.
+
+    Search results come back as whole threads, so they also carry every
+    other series posted in the thread of the message that matched."""
+    author = 'Author <author@example.com>'
+    v2_cover = _make_msg(
+        v2_cover_subject,
+        author,
+        'Tue, 08 Dec 2026 10:00:00 +0000',
+        msgid='<v2-cover@example.com>',
+    )
+    # Patch subjects differ from the cover's, so only the cover can match.
+    v2_patches = [
+        _make_msg(
+            f'[PATCH v2 {i}/2] foo: fix error path {i}',
+            author,
+            'Tue, 08 Dec 2026 10:00:00 +0000',
+            body=MINIMAL_DIFF,
+            msgid=f'<v2-{i}@example.com>',
+        )
+        for i in range(1, 3)
+    ]
+    for v2_patch in v2_patches:
+        v2_patch['In-Reply-To'] = '<v2-cover@example.com>'
+        v2_patch['References'] = '<v2-cover@example.com>'
+    original = _make_msg(
+        '[PATCH] foo: stop dma before disabling clk',
+        author,
+        'Tue, 08 Dec 2026 18:00:00 +0000',
+        body=MINIMAL_DIFF,
+        msgid='<original@example.com>',
+    )
+    if not expect_v2:
+        original['In-Reply-To'] = '<v2-cover@example.com>'
+        original['References'] = '<v2-cover@example.com>'
+    search_results = [v2_cover] + v2_patches + [original]
+
+    with mock_patch('b4.get_pi_search_results', return_value=search_results):
+        result = b4.mbox.get_extra_series([original], direction=1)
+
+    result_msgids = {b4.LoreMessage.get_clean_msgid(m) for m in result}
+    v2_msgids = {'v2-cover@example.com', 'v2-1@example.com', 'v2-2@example.com'}
+    if expect_v2:
+        assert result_msgids == v2_msgids | {'original@example.com'}
+    else:
+        assert result_msgids == {'original@example.com'}
+
+
+def test_get_extra_series_matches_series_not_revision_number() -> None:
+    """A real v2 of a patch must not bring in an unrelated series that also
+    happens to be a v2.
+
+    The patch was sent in reply to that series, so the search results for
+    the patch carry the series too. Both are "v2", but only one of them
+    matched the search."""
+    author = 'Author <author@example.com>'
+    old_cover = _make_msg(
+        '[PATCH v2 0/1] foo: fix error handling',
+        author,
+        'Mon, 07 Dec 2026 10:00:00 +0000',
+        msgid='<old-cover@example.com>',
+    )
+    old_patch = _make_msg(
+        '[PATCH v2 1/1] foo: fix error path',
+        author,
+        'Mon, 07 Dec 2026 10:00:00 +0000',
+        body=MINIMAL_DIFF,
+        msgid='<old-1@example.com>',
+    )
+    old_patch['In-Reply-To'] = '<old-cover@example.com>'
+    old_patch['References'] = '<old-cover@example.com>'
+    original = _make_msg(
+        '[PATCH] foo: stop dma before disabling clk',
+        author,
+        'Tue, 08 Dec 2026 18:00:00 +0000',
+        body=MINIMAL_DIFF,
+        msgid='<original@example.com>',
+    )
+    original['In-Reply-To'] = '<old-cover@example.com>'
+    original['References'] = '<old-cover@example.com>'
+    real_v2 = _make_msg(
+        '[PATCH v2] foo: stop dma before disabling clk',
+        author,
+        'Wed, 09 Dec 2026 10:00:00 +0000',
+        body=MINIMAL_DIFF,
+        msgid='<real-v2@example.com>',
+    )
+    search_results = [old_cover, old_patch, original, real_v2]
+
+    with mock_patch('b4.get_pi_search_results', return_value=search_results):
+        result = b4.mbox.get_extra_series([original], direction=1)
+
+    result_msgids = {b4.LoreMessage.get_clean_msgid(m) for m in result}
+    assert result_msgids == {'original@example.com', 'real-v2@example.com'}
+
+
+@pytest.mark.parametrize(
+    'search_from,direction',
+    [
+        # Newer revisions, from a copy of v1 that predates v2...
+        ('v1@example.com', 1),
+        # ...and older revisions, from v2 alone.
+        ('v2@example.com', -1),
+    ],
+)
+def test_get_extra_series_trusts_thread_of_own_series(
+    search_from: str, direction: int
+) -> None:
+    """A v2 sent in reply to its v1 is a revision of it even when the
+    subject was reworded, for example after a review comment.
+
+    Neither revision matches a search for the other's subject. They come
+    back because they share a thread with the series we search from, and a
+    fetch of that thread by message-id would return both as well."""
+    author = 'Author <author@example.com>'
+    v1 = _make_msg(
+        '[PATCH] foo: fix crash on resume',
+        author,
+        'Mon, 07 Dec 2026 10:00:00 +0000',
+        body=MINIMAL_DIFF,
+        msgid='<v1@example.com>',
+    )
+    v2 = _make_msg(
+        '[PATCH v2] foo: reset state before resume',
+        author,
+        'Tue, 08 Dec 2026 10:00:00 +0000',
+        body=MINIMAL_DIFF,
+        msgid='<v2@example.com>',
+    )
+    v2['In-Reply-To'] = '<v1@example.com>'
+    v2['References'] = '<v1@example.com>'
+    base = v1 if search_from == 'v1@example.com' else v2
+
+    with mock_patch('b4.get_pi_search_results', return_value=[v1, v2]):
+        result = b4.mbox.get_extra_series([base], direction=direction)
+
+    result_msgids = {b4.LoreMessage.get_clean_msgid(m) for m in result}
+    assert result_msgids == {'v1@example.com', 'v2@example.com'}
+
+
+@pytest.mark.parametrize(
+    'parent_subject',
+    [
+        # v1 answered a bug report...
+        'foo crashes on resume',
+        # ...or was sent into the thread of an unrelated series.
+        '[PATCH 0/2] foo: fix error handling',
+    ],
+)
+def test_get_extra_series_finds_v1_sent_as_a_reply(parent_subject: str) -> None:
+    """The v1 of a patch stays findable when it was sent as a reply in some
+    other thread, and the thread it was sent in does not come along.
+
+    The search results need not hold the v2 we search from, so nothing in
+    them shows that the v1 has a later revision."""
+    author = 'Author <author@example.com>'
+    parent = _make_msg(
+        parent_subject,
+        'Reporter <reporter@example.com>',
+        'Mon, 07 Dec 2026 10:00:00 +0000',
+        msgid='<parent@example.com>',
+    )
+    v1 = _make_msg(
+        '[PATCH] foo: stop dma before disabling clk',
+        author,
+        'Tue, 08 Dec 2026 10:00:00 +0000',
+        body=MINIMAL_DIFF,
+        msgid='<v1@example.com>',
+    )
+    v1['In-Reply-To'] = '<parent@example.com>'
+    v1['References'] = '<parent@example.com>'
+    v2 = _make_msg(
+        '[PATCH v2] foo: stop dma before disabling clk',
+        author,
+        'Wed, 09 Dec 2026 10:00:00 +0000',
+        body=MINIMAL_DIFF,
+        msgid='<v2@example.com>',
+    )
+
+    with mock_patch('b4.get_pi_search_results', return_value=[parent, v1]):
+        result = b4.mbox.get_extra_series([v2], direction=-1)
+
+    result_msgids = {b4.LoreMessage.get_clean_msgid(m) for m in result}
+    assert result_msgids == {'v2@example.com', 'v1@example.com'}
 
 
 @pytest.mark.parametrize(
