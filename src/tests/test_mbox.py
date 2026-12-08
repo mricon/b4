@@ -561,6 +561,54 @@ def test_get_extra_series_finds_v1_sent_as_a_reply(parent_subject: str) -> None:
     assert result_msgids == {'v2@example.com', 'v1@example.com'}
 
 
+def test_get_extra_series_leaves_out_standalone_patch_in_thread() -> None:
+    """A new patch posted in the thread of an older revision is not part of
+    that revision, though the full-thread search results carry it."""
+    author = 'Author <author@example.com>'
+    v1_cover = _make_msg(
+        '[PATCH 0/1] foo: fix error handling',
+        author,
+        'Mon, 07 Dec 2026 10:00:00 +0000',
+        msgid='<v1-cover@example.com>',
+    )
+    v1_patch = _make_msg(
+        '[PATCH 1/1] foo: fix error path',
+        author,
+        'Mon, 07 Dec 2026 10:00:00 +0000',
+        body=MINIMAL_DIFF,
+        msgid='<v1-1@example.com>',
+    )
+    v1_patch['In-Reply-To'] = '<v1-cover@example.com>'
+    v1_patch['References'] = '<v1-cover@example.com>'
+    stray = _make_msg(
+        '[PATCH] foo: stop dma before disabling clk',
+        author,
+        'Tue, 08 Dec 2026 18:00:00 +0000',
+        body=MINIMAL_DIFF,
+        msgid='<stray@example.com>',
+    )
+    stray['In-Reply-To'] = '<v1-cover@example.com>'
+    stray['References'] = '<v1-cover@example.com>'
+    v2_cover = _make_msg(
+        '[PATCH v2 0/1] foo: fix error handling',
+        author,
+        'Tue, 08 Dec 2026 10:00:00 +0000',
+        msgid='<v2-cover@example.com>',
+    )
+
+    with mock_patch(
+        'b4.get_pi_search_results', return_value=[v1_cover, v1_patch, stray]
+    ):
+        result = b4.mbox.get_extra_series([v2_cover], direction=-1)
+
+    result_msgids = {b4.LoreMessage.get_clean_msgid(m) for m in result}
+    assert result_msgids == {
+        'v2-cover@example.com',
+        'v1-cover@example.com',
+        'v1-1@example.com',
+    }
+
+
 @pytest.mark.parametrize(
     'tree,hint',
     [

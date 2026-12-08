@@ -13,6 +13,7 @@ import smtplib
 import socket
 import sys
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Union
+from unittest import mock
 
 import dkim  # type: ignore[import-untyped]
 import dkim.dnsplug  # type: ignore[import-untyped]
@@ -890,6 +891,276 @@ def test_naked_cover_letter_detection(
     else:
         assert lser.patches[0] is not None
         assert lser.patches[0].subject == expect_subject
+
+
+_ALL_THREAD_MSGIDS = {'cover@x', 'p1@x', 'p2@x', 'review@x', 'stray@x', 'on-stray@x'}
+
+
+@pytest.mark.parametrize(
+    'stray_subject,fetch,expected',
+    [
+        # A new patch sent in reply to an older series is its own series.
+        # Fetching the patch cuts it out of the old thread...
+        (
+            '[PATCH] foo: stop dma before disabling clk',
+            'stray@x',
+            {'stray@x', 'on-stray@x'},
+        ),
+        # ...and fetching the old series leaves it and its replies out.
+        (
+            '[PATCH] foo: stop dma before disabling clk',
+            'cover@x',
+            _ALL_THREAD_MSGIDS - {'stray@x', 'on-stray@x'},
+        ),
+        # A patch with the subject of one in the thread is a resend of it,
+        # or a new version sent without a version tag, so it stays.
+        ('[PATCH] foo: fix error path', 'cover@x', _ALL_THREAD_MSGIDS),
+    ],
+)
+def test_get_strict_thread_separates_standalone_patch(
+    stray_subject: str, fetch: str, expected: Set[str]
+) -> None:
+    """A standalone patch posted inside another series' thread belongs to
+    neither series, whichever of the two is being fetched."""
+    from .helpers.mail import MINIMAL_DIFF
+
+    cover_refs = '<cover@x>'
+    thread = [
+        make_msg('cover@x', '[PATCH v2 0/2] foo: fix error handling'),
+        make_msg(
+            'p1@x',
+            '[PATCH v2 1/2] foo: fix error path',
+            body=MINIMAL_DIFF,
+            in_reply_to='cover@x',
+            references=cover_refs,
+        ),
+        make_msg(
+            'p2@x',
+            '[PATCH v2 2/2] foo: balance refcount',
+            body=MINIMAL_DIFF,
+            in_reply_to='cover@x',
+            references=cover_refs,
+        ),
+        make_msg(
+            'review@x',
+            'Re: [PATCH v2 0/2] foo: fix error handling',
+            from_addr='Maintainer <maint@example.com>',
+            in_reply_to='cover@x',
+            references=cover_refs,
+        ),
+        make_msg(
+            'stray@x',
+            stray_subject,
+            body=MINIMAL_DIFF,
+            in_reply_to='review@x',
+            references='<cover@x> <review@x>',
+        ),
+        make_msg(
+            'on-stray@x',
+            'Re: ' + stray_subject,
+            from_addr='Maintainer <maint@example.com>',
+            in_reply_to='stray@x',
+            references='<cover@x> <review@x> <stray@x>',
+        ),
+    ]
+
+    msgs = b4.get_strict_thread(thread, fetch) or []
+
+    assert {b4.LoreMessage.get_clean_msgid(m) for m in msgs} == expected
+
+
+def _stray_under_series() -> List[email.message.EmailMessage]:
+    """An older series with a new patch sent in reply to its cover, and the
+    v2 of that new patch, grown into a series, sent in reply to its v1."""
+    from .helpers.mail import MINIMAL_DIFF
+
+    return [
+        make_msg('old@x', '[PATCH 0/2] foo: fix error handling'),
+        make_msg(
+            'old1@x',
+            '[PATCH 1/2] foo: fix error path',
+            body=MINIMAL_DIFF,
+            in_reply_to='old@x',
+            references='<old@x>',
+        ),
+        make_msg(
+            'old2@x',
+            '[PATCH 2/2] foo: balance refcount',
+            body=MINIMAL_DIFF,
+            in_reply_to='old@x',
+            references='<old@x>',
+        ),
+        make_msg(
+            'stray@x',
+            '[PATCH] foo: stop dma before disabling clk',
+            body=MINIMAL_DIFF,
+            in_reply_to='old@x',
+            references='<old@x>',
+        ),
+        make_msg(
+            'v2-cover@x',
+            '[PATCH v2 0/1] foo: dma shutdown fixes',
+            in_reply_to='stray@x',
+            references='<old@x> <stray@x>',
+        ),
+        make_msg(
+            'v2-1@x',
+            '[PATCH v2 1/1] foo: stop dma first',
+            body=MINIMAL_DIFF,
+            in_reply_to='v2-cover@x',
+            references='<old@x> <stray@x> <v2-cover@x>',
+        ),
+    ]
+
+
+@pytest.mark.parametrize('fetch', ['v2-cover@x', 'v2-1@x'])
+def test_get_strict_thread_keeps_what_the_fetched_message_replies_to(
+    fetch: str,
+) -> None:
+    """A standalone patch is not a stranger to the messages sent in reply to
+    it. Fetching one of them must return it and the patch it answers, or a
+    v2 sent under its own v1 could not be fetched at all."""
+    msgs = b4.get_strict_thread(_stray_under_series(), fetch) or []
+
+    msgids = {b4.LoreMessage.get_clean_msgid(m) for m in msgs}
+    assert {'stray@x', 'v2-cover@x', 'v2-1@x'} <= msgids
+
+
+def test_get_strict_thread_with_strays_keeps_whole_thread() -> None:
+    """Callers that want the conversation and not a series (bug imports)
+    must get the standalone patches and their replies too."""
+    thread = _stray_under_series()
+
+    msgs = b4.get_strict_thread(thread, 'old@x', with_strays=True) or []
+
+    assert len(msgs) == len(thread)
+
+
+@pytest.mark.parametrize(
+    'subcmd,via_lore,expect_strays',
+    [
+        ('mbox', True, True),
+        ('mbox', False, True),
+        ('am', True, False),
+        ('am', False, False),
+    ],
+)
+def test_retrieve_messages_keeps_strays_for_mbox(
+    tmp_path: pathlib.Path, subcmd: str, via_lore: bool, expect_strays: bool
+) -> None:
+    """ "b4 mbox" saves a conversation for reading, so nothing that was said
+    in the thread may be missing from it. The commands that look for a
+    series still leave the standalone patches out."""
+    thread = _stray_under_series()
+    cmdargs = argparse.Namespace(
+        subcmd=subcmd,
+        msgid='old@x',
+        no_stdin=True,
+        nocache=False,
+        localmbox=None,
+    )
+    if not via_lore:
+        mbox_file = tmp_path / 'thread.mbx'
+        with open(mbox_file, 'wb') as fh:
+            b4.save_mboxrd_mbox(thread, fh)
+        cmdargs.localmbox = str(mbox_file)
+
+    with (
+        mock.patch('b4.can_network', True),
+        mock.patch('b4.get_lore_node'),
+        mock.patch('b4._log_lore_source'),
+        mock.patch('b4.split_and_dedupe_pi_results', return_value=thread),
+    ):
+        _msgid, msgs = b4.retrieve_messages(cmdargs)
+
+    msgids = {b4.LoreMessage.get_clean_msgid(m) for m in msgs or []}
+    assert ('stray@x' in msgids) is expect_strays
+    assert {'old@x', 'old1@x', 'old2@x'} <= msgids
+
+
+@pytest.mark.parametrize('fetch', ['report@x', 'fix@x', 'tested@x', 'v2@x'])
+def test_get_strict_thread_keeps_patch_sent_to_a_discussion(fetch: str) -> None:
+    """A patch sent in reply to a bug report is not inside another series,
+    so there is nothing to separate it from. It must be found from any
+    message of the thread, not only from its own message-id."""
+    from .helpers.mail import MINIMAL_DIFF
+
+    thread = [
+        make_msg('report@x', 'foo crashes on resume'),
+        make_msg(
+            'fix@x',
+            '[PATCH] foo: fix crash on resume',
+            body=MINIMAL_DIFF,
+            in_reply_to='report@x',
+            references='<report@x>',
+        ),
+        make_msg(
+            'tested@x',
+            'Re: [PATCH] foo: fix crash on resume',
+            body='Tested-by: Reporter <reporter@example.com>\n',
+            in_reply_to='fix@x',
+            references='<report@x> <fix@x>',
+        ),
+        # Retitled, so the subject does not tie it to its v1.
+        make_msg(
+            'v2@x',
+            '[PATCH v2] foo: reset state before resume',
+            body=MINIMAL_DIFF,
+            in_reply_to='fix@x',
+            references='<report@x> <fix@x>',
+        ),
+    ]
+
+    msgs = b4.get_strict_thread(thread, fetch) or []
+
+    msgids = {b4.LoreMessage.get_clean_msgid(m) for m in msgs}
+    assert {'fix@x', 'tested@x', 'v2@x'} <= msgids
+
+
+@pytest.mark.parametrize(
+    'cover_parent,fetch',
+    [
+        (None, 'cover@x'),
+        (None, 'p1@x'),
+        # The cover was sent in reply to an older series. Its patch must
+        # bring the cover along, and nothing of the older series.
+        ('old@x', 'p1@x'),
+    ],
+)
+def test_get_strict_thread_keeps_patch_of_single_patch_cover(
+    cover_parent: Optional[str], fetch: str
+) -> None:
+    """The patch under a 0/1 cover letter looks like a standalone patch, but
+    it belongs to that cover, whichever of the two is fetched."""
+    from .helpers.mail import MINIMAL_DIFF
+
+    thread = [
+        make_msg('old@x', '[PATCH 0/2] bar: an older series'),
+        make_msg(
+            'old1@x',
+            '[PATCH 1/2] bar: first change',
+            body=MINIMAL_DIFF,
+            in_reply_to='old@x',
+            references='<old@x>',
+        ),
+        make_msg(
+            'cover@x',
+            '[PATCH 0/1] foo: rework error handling',
+            in_reply_to=cover_parent,
+            references=f'<{cover_parent}>' if cover_parent else None,
+        ),
+        make_msg(
+            'p1@x',
+            '[PATCH 1/1] foo: fix error path',
+            body=MINIMAL_DIFF,
+            in_reply_to='cover@x',
+            references='<cover@x>',
+        ),
+    ]
+
+    msgs = b4.get_strict_thread(thread, fetch) or []
+
+    assert {b4.LoreMessage.get_clean_msgid(m) for m in msgs} == {'cover@x', 'p1@x'}
 
 
 @pytest.mark.parametrize(

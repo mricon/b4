@@ -5580,30 +5580,139 @@ def get_msgid(cmdargs: argparse.Namespace) -> Optional[str]:
     return parse_msgid(msgid, switch_server=True)
 
 
+def _map_msgids(msgs: List[EmailMessage]) -> Dict[str, EmailMessage]:
+    msgid_map: Dict[str, EmailMessage] = dict()
+    for msg in msgs:
+        c_msgid = LoreMessage.get_clean_msgid(msg)
+        if c_msgid is not None:
+            msgid_map[c_msgid] = msg
+    return msgid_map
+
+
+def _is_standalone_patch(msg: EmailMessage, msgid_map: Dict[str, EmailMessage]) -> bool:
+    """Whether *msg* is a single new patch posted as a reply in a thread."""
+    subj = LoreSubject(msg.get('subject', ''))
+    if subj.reply or subj.revision != 1 or not msg.get('References'):
+        return False
+    if subj.counter != 1 or subj.expected != 1:
+        return False
+    # The patch of a 0/1 cover letter is part of that series. It is always
+    # numbered 1/1, which a bare [PATCH] posted under that cover is not.
+    irt_msgid = LoreMessage.get_clean_msgid(msg, 'In-Reply-To')
+    if not subj.counters_inferred and irt_msgid in msgid_map:
+        irt_subj = LoreSubject(msgid_map[irt_msgid].get('subject', ''))
+        if not irt_subj.reply and irt_subj.counter == 0 and irt_subj.expected == 1:
+            return False
+    lmsg = LoreMessage(msg)
+    return lmsg.has_diff or lmsg.has_diffstat
+
+
+def _get_ancestors(msg: EmailMessage, msgid_map: Dict[str, EmailMessage]) -> Set[str]:
+    """The message-ids *msg* was sent in reply to, directly or not."""
+    own_msgid = LoreMessage.get_clean_msgid(msg)
+    ancestors: Set[str] = set()
+    todo = [msg]
+    while todo:
+        cur = todo.pop()
+        refs = set(re.findall(r'<([^>]+)>', cur.get('References', '')))
+        irt_msgid = LoreMessage.get_clean_msgid(cur, 'In-Reply-To')
+        if irt_msgid:
+            refs.add(irt_msgid)
+        # Mail clients cut long References headers short, so the header of
+        # one message is not enough: follow the chain through the thread.
+        for ref in refs - ancestors - {own_msgid}:
+            ancestors.add(ref)
+            if ref in msgid_map:
+                todo.append(msgid_map[ref])
+    return ancestors
+
+
+def _is_series_message(msg: EmailMessage) -> bool:
+    """Whether *msg* is a cover letter or a patch, as opposed to a report or
+    a discussion that someone answered with a patch."""
+    subj = LoreSubject(msg.get('subject', ''))
+    if subj.reply:
+        return False
+    return not subj.counters_inferred or LoreMessage(msg).has_diff
+
+
+def drop_standalone_patches(msgs: List[EmailMessage], msgid: str) -> List[EmailMessage]:
+    """Leave out the standalone patches that were sent in reply to another
+    series in the thread of *msgid*, along with their replies, because they
+    are series of their own.
+
+    These always stay:
+
+    - *msgid* and everything it was sent in reply to, because the caller
+      asked for that conversation
+    - a patch sent in reply to something that is not a series (a bug
+      report, a discussion), because the thread holds no other series to
+      confuse it with
+    - a patch with the subject of another patch in the thread, because it
+      is a resend, or a new version that was sent without a version tag
+    """
+    msgid_map = _map_msgids(msgs)
+    keep = {msgid}
+    if msgid in msgid_map:
+        keep |= _get_ancestors(msgid_map[msgid], msgid_map)
+    subjects: Dict[str, Set[str]] = dict()
+    for msg in msgs:
+        subj = LoreSubject(msg.get('subject', ''))
+        if not subj.reply:
+            subjects.setdefault(subj.subject.lower(), set()).add(
+                LoreMessage.get_clean_msgid(msg) or ''
+            )
+    dropped: Set[str] = set()
+    for msg in msgs:
+        c_msgid = LoreMessage.get_clean_msgid(msg)
+        if c_msgid is None or c_msgid in keep:
+            continue
+        if not _is_standalone_patch(msg, msgid_map):
+            continue
+        if subjects[LoreSubject(msg.get('subject', '')).subject.lower()] != {c_msgid}:
+            continue
+        if not any(
+            ref in msgid_map and _is_series_message(msgid_map[ref])
+            for ref in _get_ancestors(msg, msgid_map)
+        ):
+            continue
+        logger.debug('Leaving out a separate patch: %s', msg.get('subject', ''))
+        dropped.add(c_msgid)
+    if not dropped:
+        return msgs
+    return [
+        msg
+        for msg in msgs
+        if LoreMessage.get_clean_msgid(msg) not in dropped
+        and not _get_ancestors(msg, msgid_map) & dropped
+    ]
+
+
 def get_strict_thread(
-    msgs: List[EmailMessage], msgid: str, noparent: bool = False
+    msgs: List[EmailMessage],
+    msgid: str,
+    noparent: bool = False,
+    with_strays: bool = False,
 ) -> Optional[List[EmailMessage]]:
+    """Reduce *msgs* to the thread of *msgid*.
+
+    The result is meant for finding a series, so the standalone patches
+    that others sent into the thread are left out. Pass *with_strays* to
+    get the whole conversation instead.
+    """
     # Attempt to automatically recognize the situation when someone posts
     # a standalone patch or series in the middle of a large discussion for another series.
     # We recommend dealing with this using --no-parent, but we can also catch this
     # automatically in certain situations.
     if not noparent:
-        msgid_map: Dict[str, EmailMessage] = dict()
-        for msg in msgs:
-            c_msgid = LoreMessage.get_clean_msgid(msg)
-            if c_msgid is not None:
-                msgid_map[c_msgid] = msg
-
+        msgid_map = _map_msgids(msgs)
         if msgid in msgid_map:
             my_msg = msgid_map[msgid]
             my_subj = LoreSubject(my_msg.get('subject', ''))
             if not my_subj.reply and my_subj.revision == 1 and my_msg.get('References'):
-                if my_subj.counter == 1 and my_subj.expected == 1:
-                    # Does it have a diff or a diffstat?
-                    my_lmsg = LoreMessage(my_msg)
-                    if my_lmsg.has_diff or my_lmsg.has_diffstat:
-                        logger.debug('Auto-noparenting the standadlone patch')
-                        noparent = True
+                if _is_standalone_patch(my_msg, msgid_map):
+                    logger.debug('Auto-noparenting the standalone patch')
+                    noparent = True
                 else:
                     # Look at the in-reply-to message and see if it's the cover letter
                     irt_msgid = LoreMessage.get_clean_msgid(my_msg, 'In-Reply-To')
@@ -5614,7 +5723,10 @@ def get_strict_thread(
                             msgid = irt_msgid
                             noparent = True
 
-    return liblore.utils.get_strict_thread(msgs, msgid, noparent=noparent)
+    strict = liblore.utils.get_strict_thread(msgs, msgid, noparent=noparent)
+    if strict is None or with_strays:
+        return strict
+    return drop_standalone_patches(strict, msgid)
 
 
 def mailsplit_bytes(bmbox: bytes, pipesep: Optional[str] = None) -> List[EmailMessage]:
@@ -5902,6 +6014,7 @@ def get_pi_thread_by_msgid(
     onlymsgids: Optional[Set[str]] = None,
     with_thread: bool = True,
     quiet: bool = False,
+    with_strays: bool = False,
 ) -> Optional[List[EmailMessage]]:
     if not quiet:
         logger.info('Looking up %s', msgid)
@@ -5934,7 +6047,7 @@ def get_pi_thread_by_msgid(
                     if msg.get('references', '').find(onlymsgid) >= 0:
                         strict.append(msg)
     else:
-        strict = get_strict_thread(msgs, msgid)
+        strict = get_strict_thread(msgs, msgid, with_strays=with_strays)
 
     return strict
 
@@ -7628,6 +7741,9 @@ def retrieve_messages(
     msgid = None
     with_thread = True
     pickings = set()
+    # "b4 mbox" saves the conversation for reading, so it gets all of it.
+    # The other commands look for a series.
+    with_strays = getattr(cmdargs, 'subcmd', None) == 'mbox'
     if 'singlemsg' in cmdargs and cmdargs.singlemsg:
         logger.info('Single-message mode, ignoring any follow-ups')
         with_thread = False
@@ -7648,6 +7764,7 @@ def retrieve_messages(
                 nocache=cmdargs.nocache,
                 onlymsgids=pickings,
                 with_thread=with_thread,
+                with_strays=with_strays,
             )
             or []
         )
@@ -7670,7 +7787,9 @@ def retrieve_messages(
 
             if msgid:
                 if with_thread:
-                    msgs = get_strict_thread(mb_msgs, msgid) or []
+                    msgs = (
+                        get_strict_thread(mb_msgs, msgid, with_strays=with_strays) or []
+                    )
                     if not msgs:
                         raise LookupError(
                             'Could not find %s in %s' % (msgid, cmdargs.localmbox)
@@ -7687,7 +7806,9 @@ def retrieve_messages(
             raise LookupError('Mailbox %s does not exist' % cmdargs.localmbox)
 
     if msgid and 'noparent' in cmdargs and cmdargs.noparent:
-        msgs = get_strict_thread(msgs, msgid, noparent=True) or []
+        msgs = (
+            get_strict_thread(msgs, msgid, noparent=True, with_strays=with_strays) or []
+        )
 
     if not msgid and msgs:
         for msg in msgs:

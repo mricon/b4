@@ -893,7 +893,7 @@ class BugDetailScreen(ModalScreen[None]):
         # Fetch thread from lore
         fetch_id = root_msgid.strip('<>')
         with _quiet_worker():
-            msgs = b4.get_pi_thread_by_msgid(fetch_id)
+            msgs = b4.get_pi_thread_by_msgid(fetch_id, with_strays=True)
         if not msgs:
             self.app.call_from_thread(
                 self.notify,
@@ -908,6 +908,7 @@ class BugDetailScreen(ModalScreen[None]):
                 msgs,
                 fetch_id,
                 noparent=True,
+                with_strays=True,
             )
             if filtered:
                 msgs = filtered

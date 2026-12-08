@@ -129,13 +129,13 @@ def import_thread(
     its descendants are imported (parent messages are ignored).
     """
     msgid = b4.parse_msgid(msgid)
-    msgs = b4.get_pi_thread_by_msgid(msgid)
+    msgs = b4.get_pi_thread_by_msgid(msgid, with_strays=True)
     if not msgs:
         raise RuntimeError(f'Could not retrieve thread for {msgid}')
 
     # Filter to sub-thread if --no-parent
     if noparent:
-        filtered = b4.get_strict_thread(msgs, msgid, noparent=True)
+        filtered = b4.get_strict_thread(msgs, msgid, noparent=True, with_strays=True)
         if not filtered:
             raise RuntimeError(f'No messages in sub-thread for {msgid}')
         msgs = filtered
@@ -229,14 +229,16 @@ def refresh_bug(repo: GitBugRepo, bid: str) -> int:
     scope = parse_comment_header(bug.comments[0].text, 'X-B4-Bug-Scope')
     is_noparent = scope == 'no-parent'
 
-    msgs = b4.get_pi_thread_by_msgid(root_msgid)
+    msgs = b4.get_pi_thread_by_msgid(root_msgid, with_strays=True)
     if not msgs:
         logger.debug('No messages retrieved for %s', root_msgid)
         return 0
 
     # Filter to sub-thread if this was a no-parent import
     if is_noparent:
-        filtered = b4.get_strict_thread(msgs, root_msgid, noparent=True)
+        filtered = b4.get_strict_thread(
+            msgs, root_msgid, noparent=True, with_strays=True
+        )
         if not filtered:
             return 0
         msgs = filtered
