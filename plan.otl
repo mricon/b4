@@ -161,6 +161,33 @@ v0.17
 	: Chuck Lever, https://msgid.link/20260324152805.88424-1-cel@kernel.org
 	: Cover/changelog/recipients as plain files under .git/b4-prep/<change-id>/
 	: Patch exists but needs review and a rebase against current master
+[_] Find earlier postings of the same fix ("dupe check")
+	: Chris Down, https://msgid.link/cover.1796704776.git.chris@chrisdown.name
+	: A sched_ext fix was applied, then backed out: the same fix had been on
+	: the list since May. Patches that are posted but not merged are not in git
+	: One shared engine in b4/, two entry points: b4 prep and b4 dig
+	[_] Engine: commits in, ranked lore candidates out
+		: Uses get_pi_search_results() on the configured server
+		: Query per patch, most precise first:
+		: <fixes-hash>* dfn:<file> (the * matters: Xapian matches whole tokens,
+		: so a 12-char hash misses 13+-char Fixes: tags)
+		: dfhh:<func> dfn:<file> d:<cutoff> (func from hunk headers; cutoff =
+		: date of the Fixes: target, else a configurable lookback)
+		: Rank by overlap: same Fixes target + file + function
+		: Drop: own series (change-id, earlier revisions), stable-review
+		: mega-threads, candidates whose patch-id is already in the tree
+		: No search on the server (partial mirror, offline) = "could not
+		: search", never a clean pass
+	[_] `b4 prep --check-dupes` + check-dupes preflight
+		: Stored against the preflight hash like check-deps, so b4 send nags
+		: when the series changed since the last run
+	[_] `b4 dig` mode on any commit or range
+		: Agents following coding-assistants.rst commit a fix and never use
+		: b4 prep, so they need an entry point that works on plain commits
+		: Compact text by default, -j JSON for agents
+	[_] Later: warn on possible duplicates in `b4 review` / `b4 shazam`
+		: The sched_ext duplicate was applied by the maintainer, so the
+		: receiving side is where it would have been caught
 [_] URL config overhaul — piurl in, midmask out, failover in .b4-config
 	: b4.piurl becomes the host knob; projects ship their own mirror list
 	: b4.searchmask deprecated in favour of liblore failover (wontfix, 5d74b87)
