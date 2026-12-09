@@ -455,6 +455,23 @@ def get_pr_from_github(ghurl: str) -> Optional[b4.LoreMessage]:
 
 
 def main(cmdargs: argparse.Namespace) -> None:
+    if cmdargs.check_kernelci:
+        if (
+            cmdargs.check
+            or cmdargs.explode
+            or cmdargs.branch
+            or cmdargs.outmbox
+            or cmdargs.sendidentity
+            or cmdargs.mailfrom
+            or cmdargs.dryrun
+        ):
+            logger.critical(
+                '--check-kernelci cannot be combined with fetch, check or explode options'
+            )
+            sys.exit(2)
+        if not b4.can_network:
+            logger.warning('KernelCI lookup disabled in offline mode')
+            sys.exit(2)
     thanks_record = b4.get_thanks_record(cmdargs)
     gitdir = cmdargs.gitdir
     lmsg = None
@@ -480,9 +497,11 @@ def main(cmdargs: argparse.Namespace) -> None:
             msgid = b4.get_msgid(cmdargs)
             if not msgid:
                 logger.critical('No message-id specified, and no stdin available')
-                sys.exit(1)
+                sys.exit(2 if cmdargs.check_kernelci else 1)
             msgs = b4.get_pi_thread_by_msgid(msgid)
             if not msgs:
+                if cmdargs.check_kernelci:
+                    sys.exit(2)
                 return
             for msg in msgs:
                 mmsgid = b4.LoreMessage.get_clean_msgid(msg)
@@ -492,10 +511,22 @@ def main(cmdargs: argparse.Namespace) -> None:
 
     if lmsg is None or lmsg.pr_remote_tip_commit is None:
         logger.critical('ERROR: Could not find pull request info in %s', cmdargs.msgid)
-        sys.exit(1)
+        sys.exit(2 if cmdargs.check_kernelci else 1)
 
     if not lmsg.pr_tip_commit:
         lmsg.pr_tip_commit = lmsg.pr_remote_tip_commit
+
+    if cmdargs.check_kernelci:
+        from b4.kernelci import run_pr_check
+
+        topdir = b4.git_get_toplevel(gitdir) or gitdir or os.getcwd()
+        result = run_pr_check(lmsg, topdir)[0]
+        logger.info('KernelCI %s: %s', result['status'].upper(), result['summary'])
+        if result['details']:
+            logger.info('%s', result['details'])
+        if result['url']:
+            logger.info('Results: %s', result['url'])
+        sys.exit({'pass': 0, 'fail': 1, 'warn': 2}[result['status']])
 
     if cmdargs.explode:
         # Set up a temporary clone

@@ -239,6 +239,14 @@ For options and their descriptions, see \fBb4 pr \-\-help\fP\&.
 .B \fBb4 pr [msgid]\fP
 Download the message with the pull\-request and apply it to the current
 git tree.
+.TP
+.B \fBb4 pr \-\-check\-kernelci [msgid]\fP
+Query existing KernelCI results for the advertised pull\-request tip,
+without fetching or modifying review state. Requires the optional
+\fBkernelci\fP dependency. Tagged requests require
+\fBb4.kernelci\-git\-branch\fP to identify the tested branch. Exit status is
+0 for passing reported results, 1 for reported failures, and 2 for an
+inconclusive lookup. No test jobs are submitted.
 .UNINDENT
 .SS b4 ty
 .sp
@@ -360,6 +368,12 @@ Enrol the current repository for review tracking.
 .TP
 .B \fBb4 review track <msgid>\fP
 Track a series by its message\-id, URL, or change\-id.
+.TP
+.B \fBb4 review kernelci\-link <msgid> \-\-git\-url <url> \-\-branch <branch> \-\-commit <sha>\fP
+Link an exact tracked email revision to existing KernelCI results. Use
+\fB\-\-dashboard\-api\fP and \fB\-\-origin\fP to select the result source, or
+\fB\-\-remove\fP without checkout coordinates to remove the local link.
+Press \fBc\fP in the TUI to refresh these results without taking the series.
 .TP
 .B \fBb4 review track \-\-rethread <msgid1> <msgid2> [...]\fP
 Track a series that was sent without proper threading by stitching

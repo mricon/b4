@@ -1853,11 +1853,12 @@ results, or ``R`` to force a re-run that bypasses the cache.
 Check results are cached in a SQLite database
 (``$XDG_DATA_HOME/b4/review/ci.sqlite3``) keyed by message-id and
 tool name, so re-running checks shows cached results instantly.
+KernelCI checks always fetch a fresh snapshot instead of using this cache.
 
 Built-in handlers
 ~~~~~~~~~~~~~~~~~
 
-B4 includes two built-in check handlers that require no external
+B4 includes built-in check handlers that require no external
 scripts:
 
 ``_builtin_checkpatch``
@@ -1875,6 +1876,149 @@ scripts:
   ``build_32bit``) are aggregated into a single ``patchwork`` column
   showing the worst-case status; the detail view lists each check
   individually with coloured status indicators.
+
+``_builtin_kernelci``
+  Uses the kci-dev Python API to query builds, boots and tests for the
+  latest recorded target commit of the series. Auto-enabled when
+  :term:`b4.kernelci-git-url` or :term:`b4.kernelci-settings` is configured,
+  or the repository has a saved result link. See :ref:`review_kernelci`.
+
+.. _review_kernelci:
+
+KernelCI results
+~~~~~~~~~~~~~~~~
+
+Install the optional dependency alongside the review TUI::
+
+    python3 -m pip install 'b4[tui,kernelci]'
+
+For a source checkout, use ``python3 -m pip install '.[tui,kernelci]'``.
+Set the repository URL to exactly the URL indexed by KernelCI, for example::
+
+    git config b4.kernelci-git-url https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+
+Press ``c`` in the tracking list or review interface. The ``kernelci``
+column shows the reported build, boot and test counts. Its detail view
+includes the full commit ID, repository, branch and origin, with a link
+to the source summary on the selected Dashboard API.
+
+Linking existing results
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+Tracking a lore thread records its emails, not the Git commit tested by
+KernelCI. For a series already tested elsewhere, explicitly associate its
+exact email revision with the tested repository, branch and full commit ID::
+
+    b4 review kernelci-link https://lore.kernel.org/all/MESSAGE_ID/ \
+        --git-url https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable-rc.git \
+        --branch linux-5.15.y --commit FULL_COMMIT_ID \
+        --dashboard-api https://dashboard.kernelci.org/api
+    b4 review tui
+
+Run this in the enrolled repository after ``b4 review track``. Press ``c``
+on that revision in the TUI. No review branch or local take is required.
+This enables the KernelCI column automatically. The command verifies that
+results exist before saving the link locally; reported failures are valid
+results. It does not authenticate or submit jobs.
+
+The link pins the selected Dashboard API and origin, repository, branch and
+commit to that email revision. It does not follow newer email revisions or
+a moving branch tip. If ``--dashboard-api`` or ``--origin`` is omitted, the
+configured value is used. A later change of instance does not retarget an
+existing link. To replace a link, run the command again with new coordinates.
+To remove it::
+
+    b4 review kernelci-link https://lore.kernel.org/all/MESSAGE_ID/ --remove
+
+The details identify this as an association supplied by the user; b4 does
+not verify that the commit contains exactly the emailed patches. A recorded
+submission for this revision on the selected instance takes precedence
+over an existing-results link.
+
+For series without a locally recorded KernelCI submission or result link,
+b4 uses the latest target-branch tip recorded when taking the series.
+Every patch must have been taken, and each resulting commit must be an
+ancestor of that tip. A series that has not been taken, an incomplete
+series, or patches taken onto separate branches without a common recorded
+tip produce a warning. b4 does not substitute the current ``HEAD`` or an
+older tested take. The recorded commit must already have KernelCI results;
+this check does not publish commits or submit test jobs.
+
+If the remote branch name differs from the recorded local branch, set
+:term:`b4.kernelci-git-branch`. To select another Dashboard instance::
+
+    git config b4.kernelci-settings ~/.config/kci-dev/kci-dev.toml
+    git config b4.kernelci-instance staging
+
+The named instance must exist in that TOML file and configure its
+``dashboard_api`` endpoint. These options belong in your own Git
+configuration; they are not read from an in-tree ``.b4-config``.
+
+Reported failures produce ``fail``. Missing categories, unknown or
+unfinished statuses, unavailable services and missing dependencies produce
+``warn``. ``pass`` means that all reported results passed and each of the
+build, boot and test categories has results. This is a snapshot, not a
+guarantee that every scheduled job has finished. Results describe the
+whole target commit, which can contain other changes; a failure does not
+establish that this series introduced a regression.
+
+The check refreshes on every invocation, including after a change of
+instance or a new take. Other checks retain their usual caching behavior.
+
+For pull-request emails, :ref:`b4 pr --check-kernelci <pr_kernelci>` queries
+the advertised tip directly, without review tracking or taking a series.
+
+Requesting KernelCI tests
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Press ``Ctrl-k`` in the tracking list or review interface to request tests
+for the selected email revision. This works before taking the series or
+creating a review branch. It uploads the original patches in order, without
+the cover letter or locally added review trailers. Local rebases and edits
+to the review branch are not included.
+
+Configure your authenticated kci-dev instance::
+
+    git config b4.kernelci-settings ~/.config/kci-dev/kci-dev.toml
+    git config b4.kernelci-instance staging
+
+The selected TOML section must contain ``api``, ``pipeline`` and ``token``.
+These are the same settings used by ``kci-dev --instance staging patchset``.
+The token must have permission to submit patchsets to that instance.
+``dashboard_api`` is only required for Dashboard commit lookups.
+
+Supply a successful checkout node with a source tarball from the same instance, created using
+``kci-dev checkout`` for the base on which the patches should be applied.
+Optional defaults for the dialog::
+
+    git config b4.kernelci-checkout-node CHECKOUT_NODE_ID
+    git config b4.kernelci-job-filter kbuild-gcc-14-x86-tinyconfig
+    git config b4.kernelci-platform-filter qemu-x86_64
+
+Select **Review request** to inspect the checkout. The confirmation shows
+the destination instance, repository, branch, base commit and filters.
+Press ``y`` to upload the patches through
+``KernelCIClient.trigger_patchset()``. Cancelling before confirmation sends
+no submission. Empty filters leave job or platform selection unrestricted.
+KernelCI accepts at most 32 text patches, each no larger than 10 MiB;
+incomplete revisions and binary patches are rejected locally.
+
+The returned patchset and tree IDs are stored in b4's local data directory,
+associated with the repository, service endpoints and revision's message
+IDs. Tokens and patch contents are not stored in these receipts. Press
+``c`` to refresh the submitted tree's job results, including before any
+review branch exists. The detail view includes the patchset node ID.
+Pending, missing or incomplete result lists produce a warning. These
+results describe the patched tree; the unpatched base's Dashboard results
+are not substituted.
+
+An identical request is not submitted twice unless **Submit another run**
+is selected in the dialog. If the connection fails after
+submission starts, the outcome is marked unknown. Inspect the pipeline
+before retrying, since the server may already have accepted the request.
+Offline mode disables both submission and result refreshes.
+
+.. versionadded:: v0.17
 
 Writing an external check script
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

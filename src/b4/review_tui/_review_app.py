@@ -56,6 +56,7 @@ from b4.review_tui._common import (
     suspended,
     worker_cancelled,
 )
+from b4.review_tui._kernelci import KernelCISubmissionMixin
 from b4.review_tui._modals import (
     CheckLoadingScreen,
     ConfirmScreen,
@@ -122,7 +123,9 @@ class FollowupItem(ListItem):
         yield st
 
 
-class ReviewApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[None]):
+class ReviewApp(
+    LoreNodeShutdownMixin, KernelCISubmissionMixin, CheckRunnerMixin, App[None]
+):
     """Textual app for b4 review TUI."""
 
     TITLE = 'b4 review'
@@ -221,6 +224,7 @@ class ReviewApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[None]):
         'patch_done': 'Review',
         'patch_skip': 'Review',
         'check': 'Review',
+        'kernelci_submit': 'Review',
         'edit_tocc': 'Review',
         'discard_review': 'Review',
         'send': 'Review',
@@ -248,6 +252,7 @@ class ReviewApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[None]):
         Binding('P', 'prior_review', 'prior', key_display='P'),
         Binding('D', 'range_diff', 'range-diff', key_display='D'),
         Binding('c', 'check', 'checks'),
+        Binding('ctrl+k', 'kernelci_submit', 'KernelCI test', key_display='Ctrl-k'),
         Binding('full_stop', 'next_comment', 'Next comment', show=False),
         Binding('comma', 'prev_comment', 'Prev comment', show=False),
         # Email mode bindings

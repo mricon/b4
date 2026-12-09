@@ -196,6 +196,14 @@ For options and their descriptions, see ``b4 pr --help``.
   Download the message with the pull-request and apply it to the current
   git tree.
 
+``b4 pr --check-kernelci [msgid]``
+  Query existing KernelCI results for the advertised pull-request tip,
+  without fetching or modifying review state. Requires the optional
+  ``kernelci`` dependency. Tagged requests require
+  ``b4.kernelci-git-branch`` to identify the tested branch. Exit status is
+  0 for passing reported results, 1 for reported failures, and 2 for an
+  inconclusive lookup. No test jobs are submitted.
+
 b4 ty
 ~~~~~
 If you've retrieved and applied some patches to your tree, you should be
@@ -308,6 +316,12 @@ For options and their descriptions, see ``b4 review --help`` and
 
 ``b4 review track <msgid>``
   Track a series by its message-id, URL, or change-id.
+
+``b4 review kernelci-link <msgid> --git-url <url> --branch <branch> --commit <sha>``
+  Link an exact tracked email revision to existing KernelCI results. Use
+  ``--dashboard-api`` and ``--origin`` to select the result source, or
+  ``--remove`` without checkout coordinates to remove the local link.
+  Press ``c`` in the TUI to refresh these results without taking the series.
 
 ``b4 review track --rethread <msgid1> <msgid2> [...]``
   Track a series that was sent without proper threading by stitching

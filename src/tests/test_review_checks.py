@@ -1454,6 +1454,65 @@ class TestCheckWorkerCancellation:
 
 
 @requires_textual
+class TestKernelCICheckRunner:
+    @pytest.mark.parametrize('has_cover', [False, True])
+    @pytest.mark.parametrize('enabled', [False, True])
+    def test_kernelci_refreshes_with_cached_checks(
+        self, has_cover: bool, enabled: bool
+    ) -> None:
+        from b4.review_tui._common import CheckRunnerMixin
+
+        host = _FakeCheckHost()
+        patch = _patch_msg(1, 1)
+        cover = _make_msg('[PATCH 0/1] A series', 'cover@example.com')
+        msgs = [cover, patch] if has_cover else [patch]
+        target = msgs[0]
+        target_id = target['Message-Id'].strip('<>')
+        tracking = {'series': {'revision': 2}}
+        cached = {
+            msg['Message-Id'].strip('<>'): [{'tool': 'lint', 'status': 'pass'}]
+            for msg in msgs
+        }
+        cached[target_id].append({'tool': 'kernelci', 'status': 'pass'})
+        native = mock.Mock(return_value=[{'tool': 'kernelci', 'status': 'warn'}])
+        store = mock.Mock()
+        with (
+            mock.patch('b4.review_tui._common.worker_cancelled', return_value=False),
+            mock.patch('b4.review_tui._common.get_thread_msgs', return_value=msgs),
+            mock.patch('b4.git_get_toplevel', return_value='/fake'),
+            mock.patch('b4.git_branch_exists', return_value=True),
+            mock.patch('b4.review.load_tracking', return_value=('cover', tracking)),
+            mock.patch('b4.get_main_config', return_value={}),
+            mock.patch(
+                'b4.review.checks.load_check_cmds',
+                return_value=(['lint'], ['_builtin_kernelci'] if enabled else []),
+            ),
+            mock.patch('b4.review.checks.get_db', return_value=mock.Mock()),
+            mock.patch('b4.review.checks.cleanup_old', return_value=0),
+            mock.patch('b4.review.checks.get_cached_results', return_value=cached),
+            mock.patch('b4.review.checks.run_perpatch_checks') as perpatch,
+            mock.patch('b4.review.checks.run_series_checks', native),
+            mock.patch('b4.review.checks.store_results', store),
+            mock.patch('b4.review_tui._modals.TrackingCheckResultsScreen') as screen,
+        ):
+            cast(Any, CheckRunnerMixin)._fetch_and_check(
+                host, target_id, 'A series', change_id='series', force=False
+            )
+        perpatch.assert_not_called()
+        store.assert_not_called()
+        matrix = screen.call_args.args[-1]
+        assert matrix[(0, 'lint')]['status'] == 'pass'
+        if enabled:
+            native.assert_called_once_with(
+                (target_id, target), ['_builtin_kernelci'], '/fake', tracking=tracking
+            )
+            assert matrix[(0, 'kernelci')]['status'] == 'warn'
+        else:
+            native.assert_not_called()
+            assert (0, 'kernelci') not in matrix
+
+
+@requires_textual
 class TestCheckLoadingScreenCancel:
     """The loading overlay's Esc/q action cancels the worker, not just hides."""
 

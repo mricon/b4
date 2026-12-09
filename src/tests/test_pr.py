@@ -2,10 +2,14 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2020 by the Linux Foundation
+import io
 import json
 import os
+import sys
 from email.message import EmailMessage
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
 
 import pytest
 import requests
@@ -13,6 +17,7 @@ import requests
 import b4
 import b4.command
 import b4.pr
+from b4 import kernelci
 
 from .helpers.mail import make_msg
 
@@ -482,3 +487,258 @@ def test_main_explode_does_not_update_pw_or_thanks(
     assert os.path.exists(outmbox)
     assert pw_calls == []
     assert [f for f in os.listdir(b4.get_data_dir()) if f.endswith('.pr')] == []
+
+
+@pytest.fixture
+def kernelci_client(monkeypatch: pytest.MonkeyPatch) -> mock.Mock:
+    monkeypatch.setattr(b4, 'can_network', True)
+    client = mock.Mock()
+    client.dashboard_api = 'https://ci.example.org/api'
+    client.get_summary.return_value = {
+        'summary': {
+            kind: {'status': {'PASS': 1}} for kind in ('builds', 'boots', 'tests')
+        }
+    }
+    client.factory = mock.Mock(return_value=client)
+    api = SimpleNamespace(KernelCIClient=client.factory, KciDevError=RuntimeError)
+    monkeypatch.setattr(kernelci, 'import_module', mock.Mock(return_value=api))
+    return client
+
+
+@pytest.mark.parametrize('ref', ['for-pull', 'refs/heads/for-pull', 'heads/for-pull'])
+def test_kernelci_queries_pr_tip_without_fetching(
+    prremote: Dict[str, str],
+    kernelci_client: mock.Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    pw_calls: List[Tuple[List[str], str]],
+    caplog: pytest.LogCaptureFixture,
+    ref: str,
+) -> None:
+    msg, lmsg = _make_lmsg(prremote)
+    lmsg.pr_ref = ref
+    _patch_main_lookups(monkeypatch, msg, lmsg)
+    original_head = b4.git_get_command_lines(None, ['rev-parse', 'HEAD'])[0]
+    assert original_head != prremote['tip']
+    fetch = mock.Mock(side_effect=AssertionError('must not fetch'))
+    monkeypatch.setattr(b4.pr, 'fetch_remote', fetch)
+    with pytest.raises(SystemExit) as e:
+        b4.pr.main(_parse_main_args(['--check-kernelci', '--thanks-record']))
+    assert e.value.code == 0
+    kernelci_client.get_summary.assert_called_once_with(
+        'maestro', prremote['path'], 'for-pull', prremote['tip']
+    )
+    assert 'KernelCI PASS: Reported results: 3 passed' in caplog.text
+    assert f'Commit: {prremote["tip"]}' in caplog.text
+    assert f'https://ci.example.org/api/tree/{prremote["tip"]}/summary?' in caplog.text
+    assert b4.git_get_command_lines(None, ['rev-parse', 'HEAD']) == [original_head]
+    assert not b4.git_commit_exists(None, prremote['tip'])
+    assert not os.path.exists('.git/FETCH_HEAD')
+    assert not os.path.exists(os.path.join(b4.get_data_dir(), f'{prremote["tip"]}.pr'))
+    assert pw_calls == []
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'payload,exitcode,label',
+    [
+        ({'summary': {'builds': {'status': {'FAIL': 1}}}}, 1, 'FAIL'),
+        ({'summary': {'builds': {'status': {'PASS': 1}}}}, 2, 'WARN'),
+        ({'error': 'No results'}, 2, 'WARN'),
+        (None, 2, 'WARN'),
+    ],
+)
+def test_kernelci_exit_status(
+    prremote: Dict[str, str],
+    kernelci_client: mock.Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    payload: Any,
+    exitcode: int,
+    label: str,
+) -> None:
+    msg, lmsg = _make_lmsg(prremote)
+    _patch_main_lookups(monkeypatch, msg, lmsg)
+    kernelci_client.get_summary.return_value = payload
+    with pytest.raises(SystemExit) as e:
+        b4.pr.main(_parse_main_args(['--check-kernelci']))
+    assert e.value.code == exitcode
+    assert f'KernelCI {label}:' in caplog.text
+
+
+@pytest.mark.parametrize('ref', ['pull-tag', 'tags/pull-tag', 'refs/tags/pull-tag'])
+def test_kernelci_tags_require_tested_branch(
+    prremote: Dict[str, str], kernelci_client: mock.Mock, ref: str
+) -> None:
+    _msg, lmsg = _make_lmsg(prremote)
+    lmsg.pr_ref = ref
+    result = kernelci.run_pr_check(lmsg, os.getcwd())[0]
+    assert result['status'] == 'warn'
+    assert 'b4.kernelci-git-branch' in result['summary']
+    kernelci_client.get_summary.assert_not_called()
+
+
+def test_kernelci_tag_uses_commit_and_explicit_coordinates(
+    prremote: Dict[str, str], kernelci_client: mock.Mock, tmp_path: Any
+) -> None:
+    ecode, _ = b4.git_run_command(
+        None, ['-C', prremote['path'], 'tag', '-a', 'signed-style-tag', '-m', 'Pull']
+    )
+    assert ecode == 0
+    tag_object = b4.git_get_command_lines(
+        None, ['-C', prremote['path'], 'rev-parse', 'signed-style-tag']
+    )[0]
+    assert tag_object != prremote['tip']
+    _msg, lmsg = _make_lmsg(prremote)
+    lmsg.pr_ref = 'refs/tags/signed-style-tag'
+    path = tmp_path / 'kernelci.toml'
+    path.write_text('[staging]\ndashboard_api = "https://staging.example/api"\n')
+    b4.MAIN_CONFIG.update(
+        {
+            'kernelci-settings': str(path),
+            'kernelci-instance': 'staging',
+            'kernelci-git-url': 'https://example.org/linux.git',
+            'kernelci-git-branch': 'for-next',
+            'kernelci-origin': 'test-lab',
+        }
+    )
+    assert kernelci.run_pr_check(lmsg, os.getcwd())[0]['status'] == 'pass'
+    kernelci_client.factory.assert_called_once_with(
+        cfg={'staging': {'dashboard_api': 'https://staging.example/api'}},
+        instance='staging',
+    )
+    kernelci_client.get_summary.assert_called_once_with(
+        'test-lab', 'https://example.org/linux.git', 'for-next', prremote['tip']
+    )
+
+
+@pytest.mark.parametrize(
+    'field,value',
+    [
+        ('pr_tip_commit', 'f' * 40),
+        ('pr_tip_commit', 'HEAD'),
+        ('pr_remote_tip_commit', None),
+        ('pr_repo', None),
+        ('pr_ref', None),
+        ('pr_ref', 'refs/pull/42/head'),
+    ],
+)
+def test_kernelci_invalid_pr_never_queries(
+    prremote: Dict[str, str], kernelci_client: mock.Mock, field: str, value: Any
+) -> None:
+    _msg, lmsg = _make_lmsg(prremote)
+    setattr(lmsg, field, value)
+    assert kernelci.run_pr_check(lmsg, os.getcwd())[0]['status'] == 'warn'
+    kernelci_client.get_summary.assert_not_called()
+
+
+def test_kernelci_short_branch_move_is_warning(
+    prremote: Dict[str, str], kernelci_client: mock.Mock
+) -> None:
+    _msg, lmsg = _make_lmsg(prremote)
+    ecode, _ = b4.git_run_command(
+        None, ['-C', prremote['path'], 'commit', '--allow-empty', '-m', 'Advance']
+    )
+    assert ecode == 0
+    result = kernelci.run_pr_check(lmsg, os.getcwd())[0]
+    assert result['status'] == 'warn'
+    assert 'moved' in result['summary']
+    kernelci_client.get_summary.assert_not_called()
+
+
+def test_kernelci_accepts_pr_email_on_stdin(
+    prremote: Dict[str, str],
+    kernelci_client: mock.Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    pw_calls: List[Tuple[List[str], str]],
+) -> None:
+    msg = _make_msg(
+        body=(
+            f'The following changes since commit {prremote["base"]}:\n\n'
+            '  https://example.org/linux.git refs/heads/for-pull\n\n'
+            f'for you to fetch changes up to {prremote["tip"]}:\n'
+        )
+    )
+    monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(msg.as_bytes())))
+    monkeypatch.setattr(
+        b4.pr, 'git_get_commit_id_from_repo_ref', lambda repo, ref: prremote['tip']
+    )
+    cmdargs = b4.command.setup_parser().parse_args(['pr', '--check-kernelci'])
+    with pytest.raises(SystemExit) as e:
+        b4.pr.main(cmdargs)
+    assert e.value.code == 0
+    kernelci_client.get_summary.assert_called_once_with(
+        'maestro', 'https://example.org/linux.git', 'for-pull', prremote['tip']
+    )
+    assert pw_calls == []
+    assert not b4.git_commit_exists(None, prremote['tip'])
+
+
+@pytest.mark.parametrize('problem', ['offline', 'missing-thread', 'missing-pr'])
+def test_kernelci_unavailable_input_is_inconclusive(
+    prremote: Dict[str, str],
+    kernelci_client: mock.Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str,
+) -> None:
+    msg, lmsg = _make_lmsg(prremote)
+    _patch_main_lookups(monkeypatch, msg, lmsg)
+    if problem == 'offline':
+        monkeypatch.setattr(b4, 'can_network', False)
+        lookup = mock.Mock(side_effect=AssertionError('offline lookup'))
+        monkeypatch.setattr(b4, 'get_pi_thread_by_msgid', lookup)
+    elif problem == 'missing-thread':
+        monkeypatch.setattr(b4, 'get_pi_thread_by_msgid', lambda m, **k: None)
+    else:
+        monkeypatch.setattr(b4.pr, 'parse_pr_data', lambda msg: None)
+    with pytest.raises(SystemExit) as e:
+        b4.pr.main(_parse_main_args(['--check-kernelci']))
+    assert e.value.code == 2
+    kernelci_client.get_summary.assert_not_called()
+
+
+@pytest.mark.parametrize('problem', ['missing-library', 'api-error', 'bad-instance'])
+def test_kernelci_service_problems_are_inconclusive(
+    prremote: Dict[str, str],
+    kernelci_client: mock.Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str,
+) -> None:
+    msg, lmsg = _make_lmsg(prremote)
+    _patch_main_lookups(monkeypatch, msg, lmsg)
+    if problem == 'missing-library':
+        monkeypatch.setattr(
+            kernelci, 'import_module', mock.Mock(side_effect=ImportError('kcidev'))
+        )
+    elif problem == 'bad-instance':
+        b4.MAIN_CONFIG['kernelci-instance'] = 'unknown'
+    else:
+        kernelci_client.get_summary.side_effect = requests.ConnectionError('offline')
+    with pytest.raises(SystemExit) as e:
+        b4.pr.main(_parse_main_args(['--check-kernelci']))
+    assert e.value.code == 2
+
+
+@pytest.mark.parametrize(
+    'options', [['--check'], ['--explode'], ['--branch', 'unwanted'], ['-s', 'test']]
+)
+def test_kernelci_rejects_conflicting_actions(
+    monkeypatch: pytest.MonkeyPatch, options: List[str]
+) -> None:
+    lookup = mock.Mock(side_effect=AssertionError('must reject before lookup'))
+    monkeypatch.setattr(b4, 'get_pi_thread_by_msgid', lookup)
+    with pytest.raises(SystemExit) as e:
+        b4.pr.main(_parse_main_args(['--check-kernelci', *options]))
+    assert e.value.code == 2
+    lookup.assert_not_called()
+
+
+def test_normal_pr_does_not_query_kernelci(
+    prremote: Dict[str, str],
+    kernelci_client: mock.Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    msg, lmsg = _make_lmsg(prremote)
+    _patch_main_lookups(monkeypatch, msg, lmsg)
+    b4.MAIN_CONFIG['kernelci-git-url'] = 'https://example.org/linux.git'
+    b4.pr.main(_parse_main_args([]))
+    kernelci_client.factory.assert_not_called()
