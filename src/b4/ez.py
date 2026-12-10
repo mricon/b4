@@ -3121,7 +3121,7 @@ def format_patch(output_dir: str) -> None:
         msg.policy = email.policy.EmailPolicy(utf8=True, cte_type='8bit')
         subject = msg.get('Subject', '')
         ls = b4.LoreSubject(subject)
-        filen = '%s.patch' % ls.get_slug(sep='-')
+        filen = '%s.patch' % ls.get_slug(sep='-', with_revision=True)
         with open(os.path.join(output_dir, filen), 'wb') as fh:
             fh.write(msg.as_bytes(unixfrom=True, policy=b4.emlpolicy))
             logger.info('  %s', filen)
@@ -3500,7 +3500,9 @@ def _resume_send(cmdargs: argparse.Namespace, session: SendSession) -> None:
             if cmdargs.output_dir:
                 dest = pathlib.Path(cmdargs.output_dir)
                 dest.mkdir(parents=True, exist_ok=True)
-                slug = b4.LoreSubject(state.messages[index].subject).get_slug(sep='-')
+                slug = b4.LoreSubject(state.messages[index].subject).get_slug(
+                    sep='-', with_revision=True
+                )
                 (dest / f'{slug}.eml').write_bytes(data)
             else:
                 logger.info(

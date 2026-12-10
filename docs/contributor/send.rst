@@ -403,7 +403,10 @@ Command line flags
   Prepares everything for sending, but writes out the messages into the
   folder specified instead. This is usually a good last step before
   actually sending things out and lets you verify that all patches are
-  looking good and all recipients are correctly set.
+  looking good and all recipients are correctly set. From the second
+  revision on, the file names start with the revision
+  (``v2-0001-...``), so you can keep several revisions in the same
+  directory.
 
 ``--preview-to``
   Sometimes it's useful to send your series for a pre-review to a

@@ -4065,10 +4065,14 @@ class LoreSubject:
 
         return subject
 
-    def get_slug(self, sep: str = '_', with_counter: bool = True) -> str:
+    def get_slug(
+        self, sep: str = '_', with_counter: bool = True, with_revision: bool = False
+    ) -> str:
         unsafe = self.subject
         if with_counter:
             unsafe = '%04d%s%s' % (self.counter, sep, unsafe)
+        if with_revision and self.revision > 1:
+            unsafe = f'v{self.revision}{sep}{unsafe}'
         return re.sub(r'\W+', sep, unsafe).strip(sep).lower()
 
     def __repr__(self) -> str:
@@ -7077,7 +7081,7 @@ def prepare_mail(
                 ) from ex
         if dryrun:
             if output_dir:
-                filen = '%s.eml' % ls.get_slug(sep='-')
+                filen = '%s.eml' % ls.get_slug(sep='-', with_revision=True)
                 logger.info('  %s', filen)
                 write_to = os.path.join(output_dir, filen)
                 with open(write_to, 'wb') as fh:

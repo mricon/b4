@@ -485,7 +485,9 @@ modifying defaults for some of these flags.
 
 ``-p OUTPUT_DIR, --format-patch OUTPUT_DIR``
   This outputs your tracked series as patches similar to what
-  ``git-format-patch`` would do.
+  ``git-format-patch`` would do. From the second revision on, the file
+  names start with the revision (``v2-0001-...``), so you can keep
+  several revisions in the same directory.
 
 ``--edit-cover``
   Lets you edit the cover letter in the configured editor. The editor is
