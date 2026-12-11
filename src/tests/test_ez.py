@@ -483,6 +483,80 @@ def test_get_cover_dests_without_diffstat() -> None:
     )
 
 
+@pytest.mark.parametrize('separator', ['\n\n---\n', '\n---\n'])
+@pytest.mark.parametrize(
+    'cc_line',
+    [
+        'Cc: Maintainer <maintainer@example.com>',
+        # find_trailers() joins a name and address split over two lines,
+        # so the series goes to this address and both lines must go
+        'Cc: Maintainer\n<maintainer@example.com>',
+    ],
+)
+def test_get_cover_dests_strips_recipients_below_changelog(
+    separator: str, cc_line: str
+) -> None:
+    # Covers written by older b4 versions keep their recipients below the
+    # changelog, followed by what the cover template appends
+    cbody = (
+        'Describe the series.\n\n'
+        'Signed-off-by: Test Override <test-override@example.com>\n'
+        '---\nChanges in v2:\n- Update the implementation.\n'
+        '- Cc: no longer needed, kept as notes.\n\n'
+        'To: Project List <list@example.com>\n'
+        f'{cc_line}{separator}'
+        'Test Override (1):\n      Add a file\n\n'
+        ' feature.txt | 1 +\n 1 file changed, 1 insertion(+)\n'
+        '---\nbase-commit: 1234abcd5678\n'
+    )
+
+    tos, ccs, body = b4.ez.get_cover_dests(cbody)
+
+    assert tos == [('Project List', 'list@example.com')]
+    assert ccs == [('Maintainer', 'maintainer@example.com')]
+    assert body == (
+        'Describe the series.\n\n'
+        'Signed-off-by: Test Override <test-override@example.com>\n'
+        '---\nChanges in v2:\n- Update the implementation.\n'
+        '- Cc: no longer needed, kept as notes.\n\n---\n'
+        'Test Override (1):\n      Add a file\n\n'
+        ' feature.txt | 1 +\n 1 file changed, 1 insertion(+)\n'
+        '---\nbase-commit: 1234abcd5678\n'
+    )
+
+
+@pytest.mark.parametrize(
+    'above',
+    [
+        '- Update the implementation.',
+        '[a bracketed note]',
+        # Whitespace-only, as in the context lines of a range-diff
+        '     ',
+    ],
+)
+def test_get_cover_dests_keeps_line_above_recipients(above: str) -> None:
+    # A recipient may follow the notes with no blank line in between. Only
+    # a name whose address wrapped onto the next line is part of the
+    # recipient; any other line above it is the author's text and stays.
+    cbody = (
+        'Describe the series.\n\n'
+        'Signed-off-by: Test Override <test-override@example.com>\n'
+        f'---\nChanges in v2:\n{above}\n'
+        'To: Project List <list@example.com>\n'
+        'Cc: Maintainer <maintainer@example.com>\n'
+    )
+
+    tos, ccs, body = b4.ez.get_cover_dests(cbody)
+
+    assert tos == [('Project List', 'list@example.com')]
+    assert ccs == [('Maintainer', 'maintainer@example.com')]
+    assert body == (
+        'Describe the series.\n\n'
+        'Signed-off-by: Test Override <test-override@example.com>\n'
+        f'---\nChanges in v2:\n{above}\n'
+    )
+
+
 @pytest.mark.parametrize('with_diffstat', [False, True])
 def test_mixin_cover_relocates_basement_without_change_id(with_diffstat: bool) -> None:
     """A cover whose basement omits `change-id:` must still relocate the

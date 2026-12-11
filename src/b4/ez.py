@@ -2630,6 +2630,17 @@ def make_msgid_tpt(change_id: str, revision: int, domain: Optional[str] = None) 
     return msgid_tpt
 
 
+def _is_recipient_text(text: str) -> bool:
+    # Parse with find_trailers(), as get_cover_dests() does for the whole
+    # cover, so text is dropped only if its address is also sent to. Any
+    # line left over is not part of the recipient and must not go with it.
+    ltrs, others = b4.LoreMessage.find_trailers(text)
+    # find_trailers() always reports the empty end of the text as a line
+    if any(others) or len(ltrs) != 1:
+        return False
+    return ltrs[0].lname in ('to', 'cc') and ltrs[0].addr is not None
+
+
 def get_cover_dests(
     cbody: str,
 ) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]], str]:
@@ -2637,8 +2648,7 @@ def get_cover_dests(
         cbody, force_patch_separator=True
     )
     # Earlier b4 versions could put recipients below the changelog. Find
-    # those addresses too, but remove To/Cc only from the main trailer
-    # block so the changelog stays intact.
+    # those addresses too.
     all_trailers, _others = b4.LoreMessage.find_trailers(cbody)
     tos = list()
     ccs = list()
@@ -2661,6 +2671,35 @@ def get_cover_dests(
         for trailer in main_trailers
         if trailer.lname not in ('to', 'cc') or trailer.addr is None
     ]
+    # Drop the To/Cc lines below the changelog as well, or they are sent
+    # as text in the cover letter. Leave the rest of the notes intact.
+    paras = list()
+    for para in basement.split('\n\n'):
+        plines = para.split('\n')
+        lines = list()
+        at = 0
+        while at < len(plines):
+            line = plines[at]
+            if _is_recipient_text(line):
+                at += 1
+                continue
+            # find_trailers() joins a name and an address wrapped onto the
+            # next line, so the series is sent to that address: drop both
+            # A blank line cannot be the name, so it is never part of one
+            if (
+                line.strip()
+                and at + 1 < len(plines)
+                and _is_recipient_text(f'{line}\n{plines[at + 1]}')
+            ):
+                at += 2
+                continue
+            lines.append(line)
+            at += 1
+        # Drop a paragraph that held only recipients
+        if para.strip() and not any(line.strip() for line in lines):
+            continue
+        paras.append('\n'.join(lines))
+    basement = '\n\n'.join(paras)
     cbody = b4.LoreMessage.rebuild_message(htrs, cmsg, main_trailers, basement, sig)
     return tos, ccs, cbody
 
