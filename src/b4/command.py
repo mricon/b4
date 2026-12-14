@@ -803,7 +803,10 @@ def setup_parser() -> argparse.ArgumentParser:
         '--output-mbox',
         dest='outmbox',
         default=None,
-        help='Save exploded messages into this mailbox (default: msgid.mbx)',
+        help=(
+            'Save exploded messages into this mailbox (default: msgid.mbx), '
+            'or with --send, save the pull request here instead of sending it'
+        ),
     )
     sp_pr.add_argument(
         '-f',
@@ -827,7 +830,10 @@ def setup_parser() -> argparse.ArgumentParser:
         dest='dryrun',
         action='store_true',
         default=False,
-        help='Force a --dry-run on git-send-email invocation (use with -s)',
+        help=(
+            'Force a --dry-run on git-send-email invocation (use with -s), '
+            'or with --send, show the pull request instead of sending it'
+        ),
     )
     sp_pr.add_argument(
         '--thanks-record',
@@ -837,6 +843,66 @@ def setup_parser() -> argparse.ArgumentParser:
     )
     sp_pr.add_argument(
         'msgid', nargs='?', help='Message ID to process, or pipe a raw message'
+    )
+    ag_prsend = sp_pr.add_argument_group(
+        'Sending a pull request', 'Compose a pull request for a signed tag and send it'
+    )
+    ag_prsend.add_argument(
+        '--send',
+        metavar='TAG',
+        default=None,
+        help='Send a pull request for this tag (use -o to save it instead)',
+    )
+    ag_prsend.add_argument(
+        '--base',
+        default=None,
+        help='Commit or branch the pull request starts from (default: b4.pr-send-base)',
+    )
+    ag_prsend.add_argument(
+        '--remote',
+        default=None,
+        help='Remote the tag is published to (default: the push remote of the current branch)',
+    )
+    ag_prsend.add_argument(
+        '--url',
+        default=None,
+        help='Repository URL to advertise (default: the public URL of the remote)',
+    )
+    ag_prsend.add_argument(
+        '--to', action='append', default=None, help='Add a To: recipient'
+    )
+    ag_prsend.add_argument(
+        '--cc', action='append', default=None, help='Add a Cc: recipient'
+    )
+    ag_prsend.add_argument(
+        '--cc-contributors',
+        action='store_true',
+        default=False,
+        help='Cc the authors of the commits being pulled',
+    )
+    ag_prsend.add_argument(
+        '--patch',
+        action='store_true',
+        default=False,
+        help='Include the full diff after the diffstat',
+    )
+    ag_prsend.add_argument(
+        '--no-verify',
+        action='store_true',
+        default=False,
+        help='Send even if the tag is unsigned or not published',
+    )
+    ag_prsend.add_argument(
+        '--no-sign',
+        action='store_true',
+        default=False,
+        help='Do not add a patatt signature to the message',
+    )
+    ag_prsend.add_argument(
+        '--no-edit',
+        action='store_true',
+        default=False,
+        help='Send the message without opening it in the editor first',
     )
     sp_pr.set_defaults(func=cmd_pr)
 

@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 by the Linux Foundation
+"""Tests for composing and sending pull requests (b4 pr --send)."""
+
+import os
+import pathlib
+import subprocess
+from email.message import EmailMessage
+from typing import Any, Dict, Generator, List, Optional, Tuple
+
+import pytest
+
+import b4
+import b4.command
+import b4.pr
+import b4.pr_send
+
+from .helpers.mail import make_msg
+
+PUBLIC_URL = 'https://git.example.org/pub/scm/test/tree.git'
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope='module')
+def gpgkey(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Generator[Tuple[str, str], None, None]:
+    """A throwaway passphrase-less signing key, made once per module.
+
+    Pre-flight must tell a good signature from a missing or bad one, and
+    only a real key exercises git verify-tag the way users hit it.
+    """
+    home = tmp_path_factory.mktemp('gnupg')
+    os.chmod(home, 0o700)
+    gpg = ['gpg', '--batch', '--homedir', str(home)]
+    subprocess.run(
+        [
+            *gpg,
+            '--passphrase',
+            '',
+            '--pinentry-mode',
+            'loopback',
+            '--quick-gen-key',
+            'Test Override <test-override@example.com>',
+            'ed25519',
+            'sign',
+            'never',
+        ],
+        check=True,
+        capture_output=True,
+    )
+    out = subprocess.run(
+        [*gpg, '--with-colons', '--list-secret-keys'],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    fpr = next(x.split(':')[9] for x in out.splitlines() if x.startswith('fpr:'))
+    yield str(home), fpr
+    subprocess.run(
+        ['gpgconf', '--homedir', str(home), '--kill', 'all'], capture_output=True
+    )
+
+
+def _git(gitdir: str, args: List[str], stdin: Optional[bytes] = None) -> str:
+    ecode, out = b4.git_run_command(gitdir, args, stdin=stdin)
+    assert ecode == 0, f'git {args} failed: {out}'
+    return out.strip()
+
+
+@pytest.fixture(scope='function')
+def prtree(
+    gitdir: str,
+    tmp_path: pathlib.Path,
+    gpgkey: Tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Dict[str, str]:
+    """A maintainer tree with one commit on top of master and a bare
+    "public" repository it publishes to as remote "pub".
+
+    Nothing is tagged or pushed yet: each test sets up the state it is
+    about, using tag() and push() below.
+    """
+    home, fpr = gpgkey
+    monkeypatch.setenv('GNUPGHOME', home)
+    b4.git_set_config(gitdir, 'user.signingkey', fpr)
+
+    public = str(tmp_path / 'public.git')
+    _git(gitdir, ['clone', '--bare', '-q', gitdir, public])
+    _git(gitdir, ['remote', 'add', 'pub', public])
+
+    base = _git(gitdir, ['rev-parse', 'master'])
+    _git(gitdir, ['checkout', '-q', '-b', 'for-linus'])
+    pathlib.Path(gitdir, 'pull-file.txt').write_text('pull change\n')
+    _git(gitdir, ['add', 'pull-file.txt'])
+    _git(
+        gitdir,
+        [
+            'commit',
+            '-q',
+            '--author',
+            'Contrib Author <contrib@example.com>',
+            '-m',
+            'Add pull-file',
+        ],
+    )
+    head = _git(gitdir, ['rev-parse', 'HEAD'])
+    return {'gitdir': gitdir, 'public': public, 'base': base, 'head': head}
+
+
+def tag(
+    gitdir: str,
+    name: str = 'for-linus-1',
+    how: str = '-s',
+    text: str = 'These fix the test tree.',
+) -> str:
+    """Tag HEAD; how is -s (signed), -a (unsigned annotated) or '' (lightweight)."""
+    args = ['tag', '-f']
+    if how:
+        args += [how, '-m', f'Test fixes for 1.0\n\n{text}']
+    _git(gitdir, [*args, name])
+    return _git(gitdir, ['rev-parse', f'refs/tags/{name}'])
+
+
+def push(gitdir: str, name: str = 'for-linus-1') -> None:
+    _git(gitdir, ['push', '-q', '-f', 'pub', f'refs/tags/{name}'])
+
+
+def collect(prtree: Dict[str, str], name: str = 'for-linus-1') -> Any:
+    return b4.pr_send.collect(prtree['gitdir'], name, prtree['base'], prtree['public'])
+
+
+# ---------------------------------------------------------------------------
+# Which remote, and which URL to advertise
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    'config,expected',
+    [
+        # Where we push is where others fetch from, so push config wins
+        ({'branch.for-linus.pushRemote': 'pub', 'remote.pushDefault': 'other'}, 'pub'),
+        ({'remote.pushDefault': 'pub', 'branch.for-linus.remote': 'other'}, 'pub'),
+        ({'branch.for-linus.remote': 'pub'}, 'pub'),
+        # A local upstream ('.') is no remote at all
+        ({'branch.for-linus.remote': '.'}, None),
+        # Two remotes and nothing to choose between them
+        ({}, None),
+    ],
+)
+def test_get_push_remote(
+    gitdir: str, config: Dict[str, str], expected: Optional[str]
+) -> None:
+    _git(gitdir, ['checkout', '-q', '-b', 'for-linus'])
+    _git(gitdir, ['remote', 'add', 'pub', 'https://example.org/pub.git'])
+    for key, val in config.items():
+        b4.git_set_config(gitdir, key, val)
+    assert b4.pr_send.get_push_remote(gitdir) == expected
+
+
+def test_get_push_remote_sole_remote(gitdir: str) -> None:
+    """With a single remote there is nothing to choose."""
+    assert b4.pr_send.get_push_remote(gitdir) == 'origin'
+
+
+@pytest.mark.parametrize(
+    'config,expected',
+    [
+        # Explicit settings win over the remote URL
+        (
+            {
+                'remote.pub.b4-public-url': 'https://a.example.org/x.git',
+                'remote.pub.b4-check-repo': 'https://b.example.org/x.git',
+            },
+            'https://a.example.org/x.git',
+        ),
+        # The thanks queue already knows this tree's public URL
+        (
+            {'remote.pub.b4-check-repo': 'https://b.example.org/x.git'},
+            'https://b.example.org/x.git',
+        ),
+        # Push hosts are mapped to the host others fetch from
+        (
+            {'remote.pub.url': 'git@gitolite.kernel.org:pub/scm/linux/x.git'},
+            'https://git.kernel.org/pub/scm/linux/x.git',
+        ),
+        (
+            {'remote.pub.url': 'ssh://git@gitolite.kernel.org/pub/scm/linux/x.git'},
+            'https://git.kernel.org/pub/scm/linux/x.git',
+        ),
+        (
+            {'remote.pub.url': 'git@github.com:user/repo.git'},
+            'https://github.com/user/repo.git',
+        ),
+        # There is no public counterpart we know of for other hosts
+        (
+            {'remote.pub.url': 'git@example.org:repo.git'},
+            'git@example.org:repo.git',
+        ),
+        (
+            {'remote.pub.url': 'git://example.org/repo.git'},
+            'git://example.org/repo.git',
+        ),
+    ],
+)
+def test_get_public_url(gitdir: str, config: Dict[str, str], expected: str) -> None:
+    _git(gitdir, ['remote', 'add', 'pub', 'https://example.org/unused.git'])
+    for key, val in config.items():
+        b4.git_set_config(gitdir, key, val)
+    assert b4.git_get_public_url(gitdir, 'pub') == expected
+
+
+def test_get_public_url_ignores_insteadof(gitdir: str) -> None:
+    """Fetching over ssh through insteadOf must not leak the ssh URL.
+
+    This is what git request-pull gets wrong: it prints the rewritten
+    URL, which nobody but the maintainer can fetch from.
+    """
+    url = 'https://git.kernel.org/pub/scm/linux/x.git'
+    _git(gitdir, ['remote', 'add', 'pub', url])
+    b4.git_set_config(
+        gitdir, 'url.git@gitolite.kernel.org:.insteadOf', 'https://git.kernel.org/'
+    )
+    # Make sure the rewrite is in effect, or this test proves nothing
+    assert _git(gitdir, ['remote', 'get-url', 'pub']).startswith('git@gitolite')
+    assert b4.git_get_public_url(gitdir, 'pub') == url
+
+
+@pytest.mark.parametrize(
+    'url,expected',
+    [
+        ('git@example.org:repo.git', True),
+        ('ssh://git@example.org/repo.git', True),
+        ('git+ssh://example.org/repo.git', True),
+        ('https://example.org/repo.git', False),
+        ('git://example.org/repo.git', False),
+        ('/srv/git/repo.git', False),
+    ],
+)
+def test_is_ssh_url(url: str, expected: bool) -> None:
+    """Others can't fetch over ssh, so b4 warns before advertising it."""
+    assert b4.is_ssh_url(url) is expected
+
+
+def test_get_public_url_unknown_remote(gitdir: str) -> None:
+    assert b4.git_get_public_url(gitdir, 'nosuchremote') is None
+
+
+# ---------------------------------------------------------------------------
+# Collecting and composing
+# ---------------------------------------------------------------------------
+def test_collect_refuses_empty_range(prtree: Dict[str, str]) -> None:
+    """Nothing to pull is a mistake, never something to send."""
+    tag(prtree['gitdir'])
+    with pytest.raises(ValueError, match='nothing to pull'):
+        b4.pr_send.collect(
+            prtree['gitdir'], 'for-linus-1', prtree['head'], prtree['public']
+        )
+
+
+def test_collect_refuses_missing_tag(prtree: Dict[str, str]) -> None:
+    with pytest.raises(ValueError, match='nosuchtag'):
+        b4.pr_send.collect(
+            prtree['gitdir'], 'nosuchtag', prtree['base'], prtree['public']
+        )
+
+
+def test_compose_round_trips_through_parse_pr_data(
+    prtree: Dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Our own consumer, and pr-tracker-bot with it, must parse what we send."""
+    tag(prtree['gitdir'])
+    pr = b4.pr_send.collect(prtree['gitdir'], 'for-linus-1', prtree['base'], PUBLIC_URL)
+    body = b4.pr_send.compose_request(prtree['gitdir'], pr)
+    monkeypatch.setattr(b4.pr, 'git_get_commit_id_from_repo_ref', lambda r, f: None)
+    lmsg = b4.pr.parse_pr_data(make_msg('pr@example.com', 'x', body=body))
+    assert lmsg is not None
+    assert lmsg.pr_repo == PUBLIC_URL
+    assert lmsg.pr_ref == 'tags/for-linus-1'
+    assert lmsg.pr_base_commit == prtree['base']
+    assert lmsg.pr_tip_commit == prtree['head']
+
+
+def test_compose_contents(prtree: Dict[str, str]) -> None:
+    """The tag text without its signature, then shortlog and diffstat."""
+    tag(prtree['gitdir'])
+    pr = collect(prtree)
+    body = b4.pr_send.compose_request(prtree['gitdir'], pr)
+    assert pr.subject == 'Test fixes for 1.0'
+    assert 'These fix the test tree.' in body
+    assert 'BEGIN PGP' not in body
+    assert 'Add pull-file' in body
+    assert 'pull-file.txt | 1 +' in body
+    # The full diff only goes in when asked for
+    assert '+pull change' not in body
+    body = b4.pr_send.compose_request(prtree['gitdir'], pr, patch=True)
+    assert '+pull change' in body
+
+
+# ---------------------------------------------------------------------------
+# Pre-flight
+# ---------------------------------------------------------------------------
+def test_preflight_passes(prtree: Dict[str, str]) -> None:
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    assert b4.pr_send.preflight(prtree['gitdir'], collect(prtree)) == []
+
+
+@pytest.mark.parametrize(
+    'how,pushed,match',
+    [
+        # The classic: tagged but forgot to push
+        ('-s', False, 'not found'),
+        ('-a', True, 'not signed'),
+        ('', True, 'not an annotated tag'),
+    ],
+)
+def test_preflight_problems(
+    prtree: Dict[str, str], how: str, pushed: bool, match: str
+) -> None:
+    tag(prtree['gitdir'], how=how)
+    if pushed:
+        push(prtree['gitdir'])
+    problems = b4.pr_send.preflight(prtree['gitdir'], collect(prtree))
+    assert len(problems) == 1
+    assert match in problems[0]
+
+
+@pytest.mark.parametrize('allowed,problem', [(True, None), (False, 'does not verify')])
+def test_preflight_ssh_signed_tag(
+    prtree: Dict[str, str],
+    tmp_path: pathlib.Path,
+    allowed: bool,
+    problem: Optional[str],
+) -> None:
+    """git signs tags with ssh keys too (gpg.format=ssh), and gpg never
+    sees those: a good ssh signature must pass, a bad one must not."""
+    gitdir = prtree['gitdir']
+    key = tmp_path / 'sshkey'
+    subprocess.run(
+        ['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True
+    )
+    signers = tmp_path / 'allowed_signers'
+    pubkey = pathlib.Path(f'{key}.pub').read_text()
+    signers.write_text(f'test@example.com {pubkey}' if allowed else '')
+    b4.git_set_config(gitdir, 'gpg.format', 'ssh')
+    b4.git_set_config(gitdir, 'user.signingkey', f'{key}.pub')
+    b4.git_set_config(gitdir, 'gpg.ssh.allowedSignersFile', str(signers))
+    tag(gitdir)
+    push(gitdir)
+    problems = b4.pr_send.preflight(gitdir, collect(prtree))
+    if problem is None:
+        assert problems == []
+    else:
+        assert len(problems) == 1
+        assert problem in problems[0]
+
+
+def test_preflight_retagged_after_push(prtree: Dict[str, str]) -> None:
+    """Re-tagging the same commit makes a new tag object: what we would
+    advertise is no longer what the public tree has."""
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    # Signatures are deterministic, so an unchanged re-tag within the same
+    # second would give the very same object
+    tag(prtree['gitdir'], text='Reworded after pushing.')
+    problems = b4.pr_send.preflight(prtree['gitdir'], collect(prtree))
+    assert len(problems) == 1
+    assert 'different' in problems[0]
+
+
+def _set_config(
+    gitdir: str, monkeypatch: pytest.MonkeyPatch, where: str, key: str, val: str
+) -> None:
+    """Set config in the repository, an included file or the environment."""
+    if where == 'env':
+        count = int(os.environ.get('GIT_CONFIG_COUNT', '0'))
+        monkeypatch.setenv('GIT_CONFIG_COUNT', str(count + 1))
+        monkeypatch.setenv(f'GIT_CONFIG_KEY_{count}', key)
+        monkeypatch.setenv(f'GIT_CONFIG_VALUE_{count}', val)
+    elif where == 'include':
+        incfile = os.path.join(gitdir, 'included.cfg')
+        _git(gitdir, ['config', '--file', incfile, key, val])
+        # Relative, which git only allows in files
+        b4.git_set_config(gitdir, 'include.path', '../included.cfg')
+    else:
+        b4.git_set_config(gitdir, key, val)
+
+
+@pytest.mark.parametrize('exact', [False, True])
+@pytest.mark.parametrize('where', ['repo', 'include', 'env'])
+@pytest.mark.parametrize('on_mirror', [False, True])
+def test_preflight_ignores_insteadof(
+    prtree: Dict[str, str],
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exact: bool,
+    where: str,
+    on_mirror: bool,
+) -> None:
+    """The tag must be where the person pulling will fetch it from.
+
+    Maintainers often fetch the public URL from their push host through
+    an insteadOf rewrite, which has a tag the public mirror may not have
+    yet. No such rule counts, wherever it comes from: a rule for a URL
+    prefix or for the exact URL, in a file or in the environment.
+    """
+    gitdir = prtree['gitdir']
+    mirror = str(tmp_path / 'mirror' / 'public.git')
+    _git(gitdir, ['clone', '--bare', '-q', prtree['public'], mirror])
+    tag(gitdir)
+    push(gitdir)
+    if on_mirror:
+        _git(gitdir, ['push', '-q', mirror, 'refs/tags/for-linus-1'])
+    if exact:
+        key, val = f'url.{prtree["public"]}.insteadOf', mirror
+    else:
+        key, val = f'url.{tmp_path}/public.insteadOf', f'{tmp_path}/mirror/public'
+    _set_config(gitdir, monkeypatch, where, key, val)
+    # Make sure the rewrite is in effect, or this test proves nothing
+    assert _git(gitdir, ['ls-remote', '--get-url', mirror]) == prtree['public']
+    pr = b4.pr_send.collect(gitdir, 'for-linus-1', prtree['base'], mirror)
+    problems = b4.pr_send.preflight(gitdir, pr)
+    if on_mirror:
+        assert problems == []
+    else:
+        assert len(problems) == 1
+        assert 'not found' in problems[0]
+
+
+@pytest.mark.parametrize('where', ['repo', 'include', 'env'])
+def test_preflight_keeps_other_config(
+    prtree: Dict[str, str], monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """Only insteadOf rules are left out of the check.
+
+    Corporate networks may need http.* settings (proxies, certificates)
+    to reach the public URL at all. Forbidding the file protocol stands
+    in for those here: if it still applies, the check cannot get to the
+    test repository.
+    """
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    _set_config(prtree['gitdir'], monkeypatch, where, 'protocol.file.allow', 'never')
+    problems = b4.pr_send.preflight(prtree['gitdir'], collect(prtree))
+    assert len(problems) == 1
+    assert 'could not' in problems[0]
+
+
+def test_preflight_unreachable_url(prtree: Dict[str, str], tmp_path: Any) -> None:
+    tag(prtree['gitdir'])
+    pr = b4.pr_send.collect(
+        prtree['gitdir'], 'for-linus-1', prtree['base'], str(tmp_path / 'nope.git')
+    )
+    problems = b4.pr_send.preflight(prtree['gitdir'], pr)
+    assert len(problems) == 1
+    assert 'could not' in problems[0]
+
+
+# ---------------------------------------------------------------------------
+# b4 pr --send end to end
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope='function')
+def sent(monkeypatch: pytest.MonkeyPatch) -> List[EmailMessage]:
+    """Capture what b4 pr --send hands over for delivery."""
+    msgs: List[EmailMessage] = []
+
+    def _send_mail(smtp: Any, smsgs: List[EmailMessage], *a: Any, **k: Any) -> int:
+        for smsg in smsgs:
+            smsg['X-Test-Patatt-Sign'] = str(k.get('patatt_sign'))
+        msgs.extend(smsgs)
+        return len(smsgs)
+
+    monkeypatch.setattr(b4, 'get_smtp', lambda **k: (None, 'me@example.com'))
+    monkeypatch.setattr(b4, 'send_mail', _send_mail)
+    return msgs
+
+
+def _run_send(prtree: Dict[str, str], extra: List[str], edit: bool = False) -> None:
+    if not edit:
+        extra = ['--no-edit', *extra]
+    b4.git_set_config(prtree['gitdir'], 'branch.for-linus.pushRemote', 'pub')
+    parser = b4.command.setup_parser()
+    cmdargs = parser.parse_args(
+        [
+            '--no-stdin',
+            'pr',
+            '--send',
+            'for-linus-1',
+            '--base',
+            prtree['base'],
+            '--to',
+            'Linus <linus@example.org>',
+            *extra,
+        ]
+    )
+    b4.pr_send.main(cmdargs)
+
+
+def test_main_refuses_on_failed_preflight(
+    prtree: Dict[str, str], sent: List[EmailMessage]
+) -> None:
+    tag(prtree['gitdir'])
+    with pytest.raises(SystemExit) as exc:
+        _run_send(prtree, [])
+    assert exc.value.code == 1
+    assert sent == []
+
+
+def test_main_no_verify_sends_anyway(
+    prtree: Dict[str, str], sent: List[EmailMessage]
+) -> None:
+    """People may shoot themselves in the foot if they ask for it."""
+    tag(prtree['gitdir'])
+    _run_send(prtree, ['--no-verify'])
+    assert len(sent) == 1
+
+
+def test_main_message(prtree: Dict[str, str], sent: List[EmailMessage]) -> None:
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    b4.git_set_config(prtree['gitdir'], 'remote.pub.b4-pr-cc', 'list@example.org')
+    _run_send(prtree, [])
+    msg = sent[0]
+    assert msg['Subject'] == '[GIT PULL] Test fixes for 1.0'
+    assert 'linus@example.org' in msg['To']
+    assert 'list@example.org' in msg['Cc']
+    # Contributors are only copied when asked for
+    assert 'contrib@example.com' not in str(msg['Cc'])
+    assert prtree['public'] in msg.get_content()
+    # A proper signature separator, so mail clients can trim it in replies
+    assert '\n-- \n' in msg.get_content()
+
+
+def test_main_cc_contributors(prtree: Dict[str, str], sent: List[EmailMessage]) -> None:
+    # Our own commits must not copy ourselves
+    pathlib.Path(prtree['gitdir'], 'own.txt').write_text('own\n')
+    _git(prtree['gitdir'], ['add', 'own.txt'])
+    _git(prtree['gitdir'], ['commit', '-q', '-m', 'Own change'])
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    _run_send(prtree, ['--cc-contributors'])
+    cc = str(sent[0]['Cc'])
+    assert 'contrib@example.com' in cc
+    assert str(b4.USER_CONFIG['email']) not in cc
+
+
+def test_main_cc_contributors_ignores_case(
+    prtree: Dict[str, str], sent: List[EmailMessage]
+) -> None:
+    """The domain part of an address is case-insensitive and nobody uses
+    case to tell local parts apart, so an author spelling an address
+    differently is still us, or someone the message already goes to."""
+    gitdir = prtree['gitdir']
+    myemail = str(b4.USER_CONFIG['email'])
+    for author, fname in (
+        (f'Me <{myemail.upper()}>', 'mine.txt'),
+        ('Linus <LINUS@example.org>', 'linus.txt'),
+    ):
+        pathlib.Path(gitdir, fname).write_text('change\n')
+        _git(gitdir, ['add', fname])
+        _git(gitdir, ['commit', '-q', '--author', author, '-m', f'Add {fname}'])
+    tag(gitdir)
+    push(gitdir)
+    _run_send(prtree, ['--cc-contributors'])
+    cc = str(sent[0]['Cc']).lower()
+    assert 'contrib@example.com' in cc
+    assert myemail.lower() not in cc
+    assert 'linus@example.org' not in cc
+
+
+def test_main_rejects_msgid_with_send(prtree: Dict[str, str]) -> None:
+    parser = b4.command.setup_parser()
+    cmdargs = parser.parse_args(
+        ['--no-stdin', 'pr', '--send', 'for-linus-1', 'some@msgid']
+    )
+    with pytest.raises(SystemExit) as exc:
+        b4.pr.main(cmdargs)
+    assert exc.value.code == 1
+
+
+def test_main_edit(
+    prtree: Dict[str, str], sent: List[EmailMessage], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the maintainer writes in the editor is what goes out, even
+    when it adds text the original 7bit encoding cannot carry."""
+
+    def _edit(bdata: bytes, *a: Any, **k: Any) -> bytes:
+        bdata = bdata.replace(b'Subject: [GIT PULL]', b'Subject: [GIT PULL v2]')
+        return bdata.replace(b'The following', 'Grüße,\n\nThe following'.encode())
+
+    monkeypatch.setattr(b4, 'edit_in_editor', _edit)
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    _run_send(prtree, [], edit=True)
+    msg = sent[0]
+    assert msg['Subject'] == '[GIT PULL v2] Test fixes for 1.0'
+    assert msg.get_content().startswith('Grüße,\n')
+    # 8-bit text labelled 7bit is invalid mail that strict MTAs bounce
+    assert msg['Content-Transfer-Encoding'] != '7bit'
+
+
+@pytest.mark.parametrize(
+    'extra,config,expected',
+    [
+        # Signed like everything b4 send sends
+        ([], 'no', 'True'),
+        ([], None, 'True'),
+        (['--no-sign'], 'no', 'False'),
+        ([], 'yes', 'False'),
+    ],
+)
+def test_main_patatt_sign(
+    prtree: Dict[str, str],
+    sent: List[EmailMessage],
+    monkeypatch: pytest.MonkeyPatch,
+    extra: List[str],
+    config: Optional[str],
+    expected: str,
+) -> None:
+    monkeypatch.setitem(b4.MAIN_CONFIG, 'send-no-patatt-sign', config)
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    _run_send(prtree, extra)
+    assert sent[0]['X-Test-Patatt-Sign'] == expected

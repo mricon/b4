@@ -23,6 +23,7 @@ from typing import List, Optional
 import requests
 
 import b4
+import b4.pr_send
 
 charset.add_charset('utf-8', None)
 
@@ -455,6 +456,13 @@ def get_pr_from_github(ghurl: str) -> Optional[b4.LoreMessage]:
 
 
 def main(cmdargs: argparse.Namespace) -> None:
+    if cmdargs.send:
+        if cmdargs.msgid:
+            logger.critical('ERROR: --send takes a tag, not a message-id')
+            sys.exit(1)
+        b4.pr_send.main(cmdargs)
+        return
+
     thanks_record = b4.get_thanks_record(cmdargs)
     gitdir = cmdargs.gitdir
     lmsg = None

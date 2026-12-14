@@ -4788,6 +4788,41 @@ def repo_url_key(repo_url: str) -> Optional[str]:
     return FORGE_WEB_HOSTS.get(host, host) + path
 
 
+def is_ssh_url(repo_url: str) -> bool:
+    """Tell if git would reach a remote repository over ssh."""
+    if parse_repo_location(repo_url) is None:
+        return False
+    return '://' not in repo_url or repo_url.startswith(('ssh://', 'git+ssh://'))
+
+
+def git_get_public_url(gitdir: Optional[str], remote: str) -> Optional[str]:
+    """Return the URL others fetch this remote's tree from.
+
+    This is not always the URL we fetch from ourselves: maintainers often
+    fetch and push over ssh, which nobody else can use. An explicit
+    b4-public-url (or the b4-check-repo the thanks queue already uses)
+    wins. Otherwise the remote URL is read raw, because url.*.insteadOf
+    rewrites are the maintainer's private plumbing, and push URLs on known
+    forges are mapped to the https URL of the same repository.
+    """
+    for key in ('b4-public-url', 'b4-check-repo', 'url'):
+        ecode, out = git_run_command(
+            gitdir, ['config', '--get', f'remote.{remote}.{key}']
+        )
+        if ecode == 0 and out.strip():
+            url = out.strip()
+            break
+    else:
+        return None
+    if key != 'url':
+        return url
+    location = forge_repo_location(url)
+    if location is not None and is_ssh_url(url):
+        webhost, path = location
+        return f'https://{webhost}{path}'
+    return url
+
+
 def git_get_branch_remote(
     gitdir: Optional[str], branch: str
 ) -> Optional[Tuple[str, str]]:

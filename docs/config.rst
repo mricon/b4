@@ -578,6 +578,79 @@ Attestation settings
 
      Default: ``None``
 
+.. _pr_settings:
+
+``pr`` settings
+~~~~~~~~~~~~~~~
+
+These settings control how ``b4 pr --send`` composes pull requests (see
+:ref:`sending_pull_requests`).
+
+.. glossary::
+   :sorted:
+
+   :term:`b4.pr-send-base`
+     Where pull requests start when you don't pass ``--base``, usually
+     the upstream branch you send pull requests to. b4 starts the pull
+     request at the last commit that this branch and your tag have in
+     common, the same way ``git request-pull`` does. For example::
+
+         pr-send-base = torvalds/master
+
+     .. versionadded:: v0.17
+
+     Default: ``None``
+
+   :term:`b4.pr-send-to`
+     Who pull requests go to, in addition to any ``--to`` addresses. You
+     can also set this per remote, which takes precedence::
+
+         [remote "spi"]
+             b4-pr-to = Linus Torvalds <torvalds@linux-foundation.org>
+
+     .. versionadded:: v0.17
+
+     Default: ``None``
+
+   :term:`b4.pr-send-cc`
+     Who gets a copy of pull requests, in addition to any ``--cc``
+     addresses. You can also set this per remote as ``b4-pr-cc``, which
+     takes precedence.
+
+     .. versionadded:: v0.17
+
+     Default: ``None``
+
+   :term:`b4.pr-send-cc-contributors`
+     Set to ``yes`` to always copy the authors of the commits in the pull
+     request, as ``--cc-contributors`` does. Your own address and the
+     addresses in :term:`b4.email-exclude` are left out.
+
+     .. versionadded:: v0.17
+
+     Default: ``no``
+
+   :term:`b4.pr-send-template`
+     Path to a template for pull request messages (see
+     :ref:`config_file_paths`). These variables are available:
+
+     - ``${request_pull}``: the request itself, in the same layout as
+       ``git request-pull`` makes it
+     - ``${tag}``, ``${url}`` and ``${subject}``: the tag, the URL in
+       the request and the first line of the tag message
+     - ``${signature}``: your email signature
+
+     If the template has no signature separator (a line with two dashes
+     and a space), b4 adds your signature at the end. For example::
+
+         Linus,
+
+         ${request_pull}
+
+     .. versionadded:: v0.17
+
+     Default: ``None``
+
 .. _ty_settings:
 
 ``ty`` settings
