@@ -270,6 +270,28 @@ def test_collect_refuses_missing_tag(prtree: Dict[str, str]) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    'given,expected',
+    [
+        # The request itself says tags/<name>, so people type that too
+        ('tags/for-linus-1', 'for-linus-1'),
+        ('refs/tags/for-linus-1', 'for-linus-1'),
+        # A tag may really be called tags/<name>
+        ('tags/nested', 'tags/nested'),
+    ],
+)
+def test_collect_accepts_tag_ref_spellings(
+    prtree: Dict[str, str], given: str, expected: str
+) -> None:
+    tag(prtree['gitdir'])
+    tag(prtree['gitdir'], name='tags/nested')
+    pr = b4.pr_send.collect(prtree['gitdir'], given, prtree['base'], PUBLIC_URL)
+    assert pr.tag == expected
+    assert pr.tag_object == _git(
+        prtree['gitdir'], ['rev-parse', f'refs/tags/{expected}']
+    )
+
+
 def test_compose_round_trips_through_parse_pr_data(
     prtree: Dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

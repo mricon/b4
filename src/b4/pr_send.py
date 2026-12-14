@@ -100,9 +100,21 @@ def collect(gitdir: Optional[str], tag: str, base: str, url: str) -> PullRequest
     Raises ValueError when there is no request to make at all; problems
     a maintainer may choose to ignore are left to preflight().
     """
-    tag_object = _git_out(gitdir, ['rev-parse', '--verify', '-q', f'refs/tags/{tag}'])
-    if not tag_object:
+    # The name as given comes first: a tag may be called tags/<name>.
+    # Then what the request prints, and the full ref.
+    names = [tag]
+    for prefix in ('refs/tags/', 'tags/'):
+        if tag.startswith(prefix):
+            names.append(tag[len(prefix) :])
+    for name in names:
+        tag_object = _git_out(
+            gitdir, ['rev-parse', '--verify', '-q', f'refs/tags/{name}']
+        )
+        if tag_object:
+            break
+    else:
         raise ValueError(f'No such tag: {tag}')
+    tag = name
     tag_object = tag_object.strip()
     head = (_git_out(gitdir, ['rev-parse', f'{tag_object}^{{commit}}']) or '').strip()
     baserev = _git_out(gitdir, ['rev-parse', '--verify', '-q', f'{base}^{{commit}}'])
