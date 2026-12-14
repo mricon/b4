@@ -656,6 +656,17 @@ def test_main_asks_before_sending(
     assert prtree['public'] in caplog.text
 
 
+def test_main_yes_sends_without_asking(
+    prtree: Dict[str, str], sent: List[EmailMessage], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scripts that used git request-pull have nobody to press Enter."""
+    monkeypatch.setattr('builtins.input', _refuse_input)
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    _run_send(prtree, ['--yes'])
+    assert len(sent) == 1
+
+
 @pytest.mark.parametrize('how', ['-o', '--dry-run'])
 def test_main_does_not_ask_when_nothing_is_sent(
     prtree: Dict[str, str],

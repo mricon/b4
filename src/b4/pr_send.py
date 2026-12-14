@@ -393,7 +393,7 @@ def _deliver(cmdargs: argparse.Namespace, pr: PullRequest, msg: EmailMessage) ->
         logger.critical('Use --to, or set b4.pr-send-to.')
         sys.exit(1)
 
-    if not cmdargs.dryrun:
+    if not (cmdargs.dryrun or cmdargs.yes):
         _confirm(pr, msg)
 
     sign = not (cmdargs.no_sign or _config_bool('send-no-patatt-sign'))

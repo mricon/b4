@@ -899,6 +899,13 @@ def setup_parser() -> argparse.ArgumentParser:
         help='Do not add a patatt signature to the message',
     )
     ag_prsend.add_argument(
+        '-y',
+        '--yes',
+        action='store_true',
+        default=False,
+        help='Send without asking for confirmation first (for scripts)',
+    )
+    ag_prsend.add_argument(
         '--no-edit',
         action='store_true',
         default=False,

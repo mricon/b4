@@ -106,6 +106,13 @@ so you can add a greeting or change the recipients. After that, b4
 shows who the message goes to and waits for you to press Enter. Press
 Ctrl-C instead to send nothing.
 
+To send pull requests from a script, as you would with
+``git request-pull``, turn off both the editor and the question::
+
+    b4 pr --send <tag> --base <upstream-branch> --no-edit --yes
+
+The checks still run, and b4 exits with an error if one of them fails.
+
 If the message does not go out after you edited it, for example
 because the mail server refused it, b4 saves your text to a file and
 tells you where it is.
@@ -189,6 +196,9 @@ Options for sending
 ``--no-edit``
   Do not open the message in your editor first. b4 still asks before
   it sends the message.
+
+``-y``, ``--yes``
+  Send the message without asking first.
 
 ``--no-sign``
   Do not add a patatt signature to the message. See also
