@@ -613,8 +613,8 @@ def test_base_commit_in_remote_tree(
 def test_get_thanks_target_check_repo_priority(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """Check-repo resolution: per-remote b4-public-url, then per-remote
-    b4-check-repo, then the b4.thanks-check-repo config, then the remote
+    """Check-repo resolution: per-remote b4-check-repo, then per-remote
+    b4-public-url, then the b4.thanks-check-repo config, then the remote
     URL."""
     repo = str(tmp_path / 'repo')
     _init_repo(repo)
@@ -634,12 +634,13 @@ def test_get_thanks_target_check_repo_priority(
     )
     assert _checkrepo('for-next') == 'https://example.com/g.git'
     assert _checkrepo('orphan') == 'https://example.com/g.git'
-    # remote.<name>.b4-check-repo beats everything
-    b4.git_set_config(repo, 'remote.spi.b4-check-repo', 'https://example.com/pub.git')
-    assert _checkrepo('for-next') == 'https://example.com/pub.git'
-    # The public URL pull requests advertise is the one to check against
+    # The public URL pull requests advertise is a place to check as well
     b4.git_set_config(repo, 'remote.spi.b4-public-url', 'https://example.com/p.git')
     assert _checkrepo('for-next') == 'https://example.com/p.git'
+    # remote.<name>.b4-check-repo beats everything: it is the setting
+    # for this very check, and may name a host that has commits sooner
+    b4.git_set_config(repo, 'remote.spi.b4-check-repo', 'https://example.com/pub.git')
+    assert _checkrepo('for-next') == 'https://example.com/pub.git'
 
 
 def test_get_thanks_target_remote_overrides_global(

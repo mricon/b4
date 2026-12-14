@@ -518,6 +518,7 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> List[EmailMessage]:
 
     monkeypatch.setattr(b4, 'get_smtp', lambda **k: (None, 'me@example.com'))
     monkeypatch.setattr(b4, 'send_mail', _send_mail)
+    monkeypatch.setattr('builtins.input', lambda *a: '')
     return msgs
 
 
@@ -628,6 +629,49 @@ def test_main_cc_contributors_skips_what_upstream_has(
     # Each of these is past one of the two merge bases
     assert 'contrib@example.com' not in cc
     assert 'upstream@example.com' not in cc
+
+
+def _refuse_input(*args: Any) -> str:
+    raise KeyboardInterrupt
+
+
+def test_main_asks_before_sending(
+    prtree: Dict[str, str],
+    sent: List[EmailMessage],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A pull request goes to the upstream maintainer and public lists,
+    and cannot be taken back, so the last word is the maintainer's: they
+    see who gets what, and Ctrl-C sends nothing."""
+    monkeypatch.setattr('builtins.input', _refuse_input)
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    with caplog.at_level('INFO'), pytest.raises(SystemExit) as exc:
+        _run_send(prtree, [])
+    assert exc.value.code == 130
+    assert sent == []
+    assert 'linus@example.org' in caplog.text
+    assert '[GIT PULL] Test fixes for 1.0' in caplog.text
+    assert prtree['public'] in caplog.text
+
+
+@pytest.mark.parametrize('how', ['-o', '--dry-run'])
+def test_main_does_not_ask_when_nothing_is_sent(
+    prtree: Dict[str, str],
+    sent: List[EmailMessage],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    how: str,
+) -> None:
+    monkeypatch.setattr('builtins.input', _refuse_input)
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    outfile = tmp_path / 'pull-request.eml'
+    _run_send(prtree, ['-o', str(outfile)] if how == '-o' else [how])
+    if how == '-o':
+        assert b'[GIT PULL] Test fixes for 1.0' in outfile.read_bytes()
+        assert sent == []
 
 
 def test_main_rejects_msgid_with_send(prtree: Dict[str, str]) -> None:

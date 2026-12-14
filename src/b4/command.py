@@ -902,7 +902,7 @@ def setup_parser() -> argparse.ArgumentParser:
         '--no-edit',
         action='store_true',
         default=False,
-        help='Send the message without opening it in the editor first',
+        help='Do not open the message in the editor before sending it',
     )
     sp_pr.set_defaults(func=cmd_pr)
 

@@ -351,6 +351,27 @@ def _edit_message(gitdir: Optional[str], msg: EmailMessage) -> EmailMessage:
     return newmsg
 
 
+def _confirm(pr: PullRequest, msg: EmailMessage) -> None:
+    """Show where the pull request is about to go, and ask to send it.
+
+    Nothing can take a sent pull request back, and closing the editor is
+    not a decision to send: editors offer no reliable way to say no.
+    """
+    logger.info('---')
+    for header in ('To', 'Cc'):
+        addrs = email.utils.getaddresses([str(x) for x in msg.get_all(header, [])])
+        b4.print_pretty_addrs(addrs, header)
+    logger.info('---')
+    logger.info('  %s', msg['Subject'])
+    logger.info('  %s tags/%s', pr.url, pr.tag)
+    logger.info('---')
+    try:
+        input('Press Enter to send or Ctrl-C to abort')
+    except KeyboardInterrupt:
+        logger.info('')
+        sys.exit(130)
+
+
 def main(cmdargs: argparse.Namespace) -> None:
     gitdir = cmdargs.gitdir
     config = b4.get_main_config()
@@ -428,6 +449,9 @@ def main(cmdargs: argparse.Namespace) -> None:
         logger.critical('No one to send this to.')
         logger.critical('Use --to, or set b4.pr-send-to.')
         sys.exit(1)
+
+    if not cmdargs.dryrun:
+        _confirm(pr, msg)
 
     sign = not (cmdargs.no_sign or _config_bool('send-no-patatt-sign'))
     try:

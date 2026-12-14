@@ -102,7 +102,9 @@ The message uses the same layout as ``git request-pull``, so people and
 tools that read pull requests (such as pr-tracker-bot) understand it.
 The first line of the tag message becomes the subject, after
 ``[GIT PULL]``. b4 opens the message in your editor before sending it,
-so you can add a greeting or change the recipients.
+so you can add a greeting or change the recipients. After that, b4
+shows who the message goes to and waits for you to press Enter. Press
+Ctrl-C instead to send nothing.
 
 b4 does a few things that ``git request-pull`` does not:
 
@@ -181,7 +183,8 @@ Options for sending
   Send the pull request even if the tag is not signed or not pushed.
 
 ``--no-edit``
-  Send the message without opening it in your editor first.
+  Do not open the message in your editor first. b4 still asks before
+  it sends the message.
 
 ``--no-sign``
   Do not add a patatt signature to the message. See also
