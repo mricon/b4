@@ -641,11 +641,10 @@ These settings control how ``b4 pr --send`` composes pull requests (see
      - ``${signature}``: your email signature
 
      If the template has no signature separator (a line with two dashes
-     and a space), b4 adds your signature at the end. For example::
+     and a space), b4 adds your signature at the end. Here is an example
+     you can copy and edit:
 
-         Linus,
-
-         ${request_pull}
+     .. literalinclude:: ../src/b4/templates/pr-send-template.example
 
      .. versionadded:: v0.17
 

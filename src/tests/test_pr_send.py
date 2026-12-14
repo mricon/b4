@@ -874,3 +874,32 @@ def test_main_patatt_sign(
     push(prtree['gitdir'])
     _run_send(prtree, extra)
     assert sent[0]['X-Test-Patatt-Sign'] == expected
+
+
+def test_main_example_template(
+    prtree: Dict[str, str],
+    sent: List[EmailMessage],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shipped example must work as is, as people copy it unchanged.
+
+    It must leave no placeholders or comments behind, and the request in
+    it must stay readable by b4 pr and pr-tracker-bot.
+    """
+    example = (
+        pathlib.Path(b4.__file__).parent / 'templates' / 'pr-send-template.example'
+    )
+    monkeypatch.setitem(b4.MAIN_CONFIG, 'pr-send-template', str(example))
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    _run_send(prtree, [])
+    body = sent[0].get_content()
+    assert body.startswith('Hi Linus,\n')
+    assert '${' not in body
+    assert not [line for line in body.splitlines() if line.startswith('#')]
+    assert body.count('\n-- \n') == 1
+    monkeypatch.setattr(b4.pr, 'git_get_commit_id_from_repo_ref', lambda r, f: None)
+    lmsg = b4.pr.parse_pr_data(make_msg('pr@example.com', 'x', body=body))
+    assert lmsg is not None
+    assert lmsg.pr_base_commit == prtree['base']
+    assert lmsg.pr_tip_commit == prtree['head']

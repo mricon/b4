@@ -1,0 +1,34 @@
+# Lines starting with '#' will be removed
+# This template wraps the pull requests sent with "b4 pr --send".
+# Point b4.pr-send-template at this file in your git config to
+# enable it:
+# [b4]
+#   pr-send-template = ~/.config/b4/pr-send-template
+#
+# Available placeholders:
+#   ${request_pull} - the request itself, in the same layout as
+#                     "git request-pull" makes it: base and tip
+#                     commits, the URL to pull from, the tag
+#                     message, the shortlog and the diffstat
+#   ${tag}          - the name of the tag (e.g. "spi-fix-v6.19-rc1")
+#   ${url}          - the URL in the request
+#   ${subject}      - the first line of the tag message, also used
+#                     in the "[GIT PULL] ..." subject
+#   ${signature}    - your email signature (~/.signature if present)
+#
+# Keep ${request_pull} as it is: pr-tracker-bot and "b4 pr" read
+# the URL and the commit IDs from it. The tag message is already a
+# part of it, so describe the changes in the tag, where they are
+# signed along with everything else, not here.
+#
+# If the message does not contain a signature delimiter ("-- " on
+# its own line), your signature is appended automatically, so most
+# templates do not need ${signature}.
+#
+# You will get to edit the message before it is sent, unless you
+# pass --no-edit.
+Hi Linus,
+
+Please pull the following changes:
+
+${request_pull}
