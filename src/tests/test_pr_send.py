@@ -533,6 +533,20 @@ def test_preflight_keeps_other_config(
     assert "transport 'file' not allowed" in problems[0]
 
 
+def test_preflight_keeps_secrets_out_of_the_environment(gitdir: str) -> None:
+    """The check hands our configuration to git in its environment,
+    which ssh and helper programs inherit. Mail and API passwords have
+    no part in reaching a repository, so they stay behind; settings
+    that do, such as a proxy, go along."""
+    for key in ('sendemail.smtpPass', 'sendemail.work.smtpPass', 'imap.pass'):
+        b4.git_set_config(gitdir, key, 'hunter2')
+    b4.git_set_config(gitdir, 'b4.pw-key', 'hunter2')
+    b4.git_set_config(gitdir, 'http.proxy', 'http://proxy.example.org:3128')
+    entries = b4.pr_send._config_without_insteadof(gitdir)
+    assert ('http.proxy', 'http://proxy.example.org:3128') in entries
+    assert 'hunter2' not in [val for _key, val in entries]
+
+
 def test_preflight_unreachable_url(prtree: Dict[str, str], tmp_path: Any) -> None:
     tag(prtree['gitdir'])
     pr = b4.pr_send.collect(
