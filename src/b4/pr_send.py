@@ -180,10 +180,23 @@ def ls_remote_as_puller(gitdir: Optional[str], url: str, ref: str) -> Tuple[int,
     ecode, out = b4.git_run_command(
         None,
         [*b4._REMOTE_TIMEOUT_OPTS, 'ls-remote', url, ref],
+        logstderr=True,
         rundir=os.path.abspath(os.sep),
         env=env,
     )
     return ecode, str(out)
+
+
+def _git_said(out: str) -> str:
+    """Quote git's output for a problem report.
+
+    We only know that a command failed. Why it failed, and so what to
+    fix, is in what git printed.
+    """
+    lines = [f'    {line}' for line in out.strip().splitlines() if line.strip()]
+    if not lines:
+        return ''
+    return '\n' + '\n'.join(lines)
 
 
 def preflight(gitdir: Optional[str], pr: PullRequest) -> List[str]:
@@ -199,13 +212,15 @@ def preflight(gitdir: Optional[str], pr: PullRequest) -> List[str]:
             gitdir, ['verify-tag', pr.tag_object], logstderr=True
         )
         if ecode > 0:
-            logger.debug('git verify-tag said: %s', out)
-            problems.append(f'{pr.tag} is signed, but the signature does not verify')
+            problems.append(
+                f'{pr.tag} is signed, but the signature does not verify'
+                + _git_said(out)
+            )
 
     ref = f'refs/tags/{pr.tag}'
     ecode, out = ls_remote_as_puller(gitdir, pr.url, ref)
     if ecode > 0:
-        problems.append(f'{pr.tag}: could not query {pr.url}')
+        problems.append(f'{pr.tag}: could not query {pr.url}' + _git_said(out))
         return problems
     remote_object = None
     for line in out.splitlines():

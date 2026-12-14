@@ -399,6 +399,8 @@ def test_preflight_ssh_signed_tag(
     else:
         assert len(problems) == 1
         assert problem in problems[0]
+        # Only git's own words tell what to fix: here, the signers file
+        assert 'No principal matched' in problems[0]
 
 
 def test_preflight_retagged_after_push(prtree: Dict[str, str]) -> None:
@@ -490,6 +492,9 @@ def test_preflight_keeps_other_config(
     problems = b4.pr_send.preflight(prtree['gitdir'], collect(prtree))
     assert len(problems) == 1
     assert 'could not' in problems[0]
+    # A wrong URL, a proxy and a typo all fail here, and only git's
+    # error tells them apart
+    assert "transport 'file' not allowed" in problems[0]
 
 
 def test_preflight_unreachable_url(prtree: Dict[str, str], tmp_path: Any) -> None:
