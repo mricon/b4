@@ -728,6 +728,14 @@ These settings control how ``b4 pr --send`` composes pull requests (see
          [remote "spi"]
              b4-check-repo = https://git.kernel.org/pub/scm/linux/kernel/git/username/spi.git
 
+     The per-remote ``b4-public-url`` setting, which ``b4 pr --send``
+     uses for the URL in pull requests, takes precedence over
+     ``b4-check-repo``. So one setting covers both (see
+     :ref:`sending_pull_requests`).
+
+     .. versionchanged:: v0.17
+        The per-remote ``b4-public-url`` setting is also used.
+
      See :ref:`queuing thanks <thanks_queue>` for details.
 
      Default: ``None``

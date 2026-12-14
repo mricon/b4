@@ -389,7 +389,7 @@ def get_thanks_target(gitdir: Optional[str], branch: str) -> ThanksTarget:
         else:
             treename = 'local tree'
 
-    checkrepo = binfo.get('b4-check-repo')
+    checkrepo = binfo.get('b4-public-url') or binfo.get('b4-check-repo')
     if not checkrepo:
         _ctcr = config.get('thanks-check-repo')
         if isinstance(_ctcr, str) and _ctcr:
