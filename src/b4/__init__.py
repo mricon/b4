@@ -4800,10 +4800,12 @@ def git_get_public_url(gitdir: Optional[str], remote: str) -> Optional[str]:
 
     This is not always the URL we fetch from ourselves: maintainers often
     fetch and push over ssh, which nobody else can use. An explicit
-    b4-public-url (or the b4-check-repo the thanks queue already uses)
-    wins. Otherwise the remote URL is read raw, because url.*.insteadOf
-    rewrites are the maintainer's private plumbing, and push URLs on known
-    forges are mapped to the https URL of the same repository.
+    b4-public-url wins and is returned as written. Next comes the
+    b4-check-repo the thanks queue already uses, and then the remote
+    URL, read raw because url.*.insteadOf rewrites are the maintainer's
+    private plumbing. Neither of these two was written with others in
+    mind, so push URLs on known forges are mapped to the https URL of
+    the same repository.
     """
     for key in ('b4-public-url', 'b4-check-repo', 'url'):
         ecode, out = git_run_command(
@@ -4814,7 +4816,7 @@ def git_get_public_url(gitdir: Optional[str], remote: str) -> Optional[str]:
             break
     else:
         return None
-    if key != 'url':
+    if key == 'b4-public-url':
         return url
     location = forge_repo_location(url)
     if location is not None and is_ssh_url(url):

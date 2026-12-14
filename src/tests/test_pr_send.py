@@ -184,6 +184,16 @@ def test_get_push_remote_sole_remote(gitdir: str) -> None:
             {'remote.pub.b4-check-repo': 'https://b.example.org/x.git'},
             'https://b.example.org/x.git',
         ),
+        # It may name the push host, which has new commits sooner
+        (
+            {'remote.pub.b4-check-repo': 'git@gitolite.kernel.org:pub/scm/x.git'},
+            'https://git.kernel.org/pub/scm/x.git',
+        ),
+        # An explicit public URL is advertised as written
+        (
+            {'remote.pub.b4-public-url': 'git@gitolite.kernel.org:pub/scm/x.git'},
+            'git@gitolite.kernel.org:pub/scm/x.git',
+        ),
         # Push hosts are mapped to the host others fetch from
         (
             {'remote.pub.url': 'git@gitolite.kernel.org:pub/scm/linux/x.git'},

@@ -157,9 +157,12 @@ can fetch from. b4 looks for the public URL of your tree instead:
 3. Otherwise, the ``b4-check-repo`` setting of that remote (see
    :term:`b4.thanks-check-repo`).
 4. Otherwise, the URL of that remote, as you wrote it in your git
-   configuration, without ``insteadOf`` rewrites. If it is an ssh URL
-   for git.kernel.org (``gitolite.kernel.org``), github.com or
-   gitlab.com, b4 uses the https URL of the same repository.
+   configuration, without ``insteadOf`` rewrites.
+
+If the URL from step 3 or 4 is an ssh URL for git.kernel.org
+(``gitolite.kernel.org``), github.com or gitlab.com, b4 uses the https
+URL of the same repository. A ``b4-public-url`` is used as you wrote
+it.
 
 To use a different URL just once, pass ``--url``.
 
