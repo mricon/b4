@@ -153,13 +153,18 @@ def collect(gitdir: Optional[str], tag: str, base: str, url: str) -> PullRequest
 # reach a repository
 PRIVATE_CONFIG_SECTIONS = ('sendemail.', 'imap.', 'b4.')
 
+# Sections that describe our repository, which the person pulling does
+# not have. Git before 2.54 also crashes when it finds a fetch refspec
+# outside of a repository, where the check runs.
+REPOSITORY_CONFIG_SECTIONS = ('remote.', 'branch.')
+
 
 def _config_without_insteadof(gitdir: Optional[str]) -> List[Tuple[str, str]]:
     """Return our effective git configuration minus url.*.insteadOf rules.
 
     The result is for the environment of another git, which every
-    program that git starts inherits, so sections that are private and
-    of no use there are left out too.
+    program that git starts inherits, so sections that are private or
+    about our own repository are left out too.
     """
     _ecode, out = b4.git_run_command(gitdir, ['config', '--list', '-z'])
     entries: List[Tuple[str, str]] = []
@@ -176,7 +181,7 @@ def _config_without_insteadof(gitdir: Optional[str]) -> List[Tuple[str, str]]:
         # relative includes outside of files
         if key.startswith(('include.', 'includeif.')):
             continue
-        if key.startswith(PRIVATE_CONFIG_SECTIONS):
+        if key.startswith(PRIVATE_CONFIG_SECTIONS + REPOSITORY_CONFIG_SECTIONS):
             continue
         entries.append((key, val))
     return entries

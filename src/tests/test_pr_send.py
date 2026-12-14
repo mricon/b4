@@ -533,14 +533,28 @@ def test_preflight_keeps_other_config(
     assert "transport 'file' not allowed" in problems[0]
 
 
-def test_preflight_keeps_secrets_out_of_the_environment(gitdir: str) -> None:
-    """The check hands our configuration to git in its environment,
-    which ssh and helper programs inherit. Mail and API passwords have
-    no part in reaching a repository, so they stay behind; settings
-    that do, such as a proxy, go along."""
-    for key in ('sendemail.smtpPass', 'sendemail.work.smtpPass', 'imap.pass'):
-        b4.git_set_config(gitdir, key, 'hunter2')
-    b4.git_set_config(gitdir, 'b4.pw-key', 'hunter2')
+@pytest.mark.parametrize(
+    'key',
+    [
+        # Mail and API passwords have no part in reaching a repository,
+        # and ssh and helper programs inherit the environment
+        pytest.param('sendemail.smtpPass', id='secret-sendemail'),
+        pytest.param('sendemail.work.smtpPass', id='secret-sendemail-identity'),
+        pytest.param('imap.pass', id='secret-imap'),
+        pytest.param('b4.pw-key', id='secret-b4'),
+        # Our remotes and branches are no part of what the person pulling
+        # has, and git before 2.54 crashes on a fetch refspec outside of a
+        # repository, which is where the check runs
+        pytest.param('remote.pub.fetch', id='repo-remote'),
+        pytest.param('branch.for-linus.merge', id='repo-branch'),
+    ],
+)
+def test_preflight_leaves_config_behind(gitdir: str, key: str) -> None:
+    """The check hands our configuration to git in its environment.
+
+    Only what helps to reach the URL goes along, such as a proxy.
+    """
+    b4.git_set_config(gitdir, key, 'hunter2')
     b4.git_set_config(gitdir, 'http.proxy', 'http://proxy.example.org:3128')
     entries = b4.pr_send._config_without_insteadof(gitdir)
     assert ('http.proxy', 'http://proxy.example.org:3128') in entries
