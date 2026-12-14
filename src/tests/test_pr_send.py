@@ -776,6 +776,36 @@ def test_main_rejects_msgid_with_send(prtree: Dict[str, str]) -> None:
     assert exc.value.code == 1
 
 
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['--no-verify'],
+        ['--yes'],
+        ['--to', 'someone@example.org'],
+        ['--base', 'master', '--patch'],
+    ],
+)
+def test_send_options_need_send(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    args: List[str],
+) -> None:
+    """An option that quietly does nothing hides a forgotten --send."""
+
+    def _went_on(*a: Any, **k: Any) -> None:
+        raise AssertionError('went on to retrieve the pull request')
+
+    monkeypatch.setattr(b4, 'get_thanks_record', _went_on)
+    parser = b4.command.setup_parser()
+    cmdargs = parser.parse_args(['--no-stdin', 'pr', *args, 'some@msgid'])
+    with pytest.raises(SystemExit) as exc:
+        b4.pr.main(cmdargs)
+    assert exc.value.code == 1
+    for arg in args:
+        if arg.startswith('--'):
+            assert arg in caplog.text
+
+
 def test_main_edit(
     prtree: Dict[str, str], sent: List[EmailMessage], monkeypatch: pytest.MonkeyPatch
 ) -> None:

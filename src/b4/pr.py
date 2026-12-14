@@ -463,6 +463,13 @@ def main(cmdargs: argparse.Namespace) -> None:
         b4.pr_send.main(cmdargs)
         return
 
+    stray = b4.pr_send.get_send_only_options(cmdargs)
+    if stray:
+        logger.critical(
+            'ERROR: not sending a pull request, so no use for: %s', ', '.join(stray)
+        )
+        sys.exit(1)
+
     thanks_record = b4.get_thanks_record(cmdargs)
     gitdir = cmdargs.gitdir
     lmsg = None

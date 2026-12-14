@@ -413,6 +413,27 @@ def _confirm(pr: PullRequest, msg: EmailMessage) -> None:
         sys.exit(130)
 
 
+# What b4 pr only takes together with --send, by argparse dest
+SEND_ONLY_OPTIONS = {
+    'base': '--base',
+    'remote': '--remote',
+    'url': '--url',
+    'to': '--to',
+    'cc': '--cc',
+    'cc_contributors': '--cc-contributors',
+    'patch': '--patch',
+    'no_verify': '--no-verify',
+    'no_sign': '--no-sign',
+    'yes': '--yes',
+    'no_edit': '--no-edit',
+}
+
+
+def get_send_only_options(cmdargs: argparse.Namespace) -> List[str]:
+    """Return the --send options that are set on the command line."""
+    return [opt for dest, opt in SEND_ONLY_OPTIONS.items() if getattr(cmdargs, dest)]
+
+
 def _deliver(cmdargs: argparse.Namespace, pr: PullRequest, msg: EmailMessage) -> None:
     """Send the message, or exit if it cannot or should not be sent."""
     if not msg['To']:
