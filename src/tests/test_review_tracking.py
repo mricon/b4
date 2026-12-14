@@ -848,6 +848,148 @@ class TestCmdTrack:
         conn.close()
         assert revs == {2, 3}, f'expected v2+v3 under one change-id, got {revs}'
 
+    @pytest.mark.parametrize(
+        'new_id,orphan,expected_id',
+        [
+            pytest.param('original', False, 'original-2', id='same-change-id'),
+            pytest.param('different', False, 'different', id='other-change-id'),
+            # A catalog row can outlive its series row, so the suffix must
+            # skip change-ids that only the revisions table still uses.
+            pytest.param('original', True, 'original-3', id='orphan-revision'),
+        ],
+    )
+    def test_force_new(
+        self, gitdir: str, new_id: str, orphan: bool, expected_id: str
+    ) -> None:
+        """--force-new takes a mistakenly folded posting back for good.
+
+        Starts from the state the option exists for: the posting was
+        recorded as v2 of the original series.  It must end up as a series
+        of its own, gone from the original one, and stay gone when the
+        original series is tracked again.
+        """
+        identifier = 'force-new'
+        review_tracking.cmd_enroll(
+            argparse.Namespace(repo_path=gitdir, identifier=identifier)
+        )
+        first = self._make_mock_lore_series(change_id='original')
+        second = self._make_mock_lore_series(
+            revision=2,
+            change_id=new_id,
+            cover_msgid='new@example.com',
+            first_patch_msgid='new-patch@example.com',
+        )
+        with (
+            mock.patch('b4.retrieve_messages', return_value=(None, [mock.Mock()])),
+            mock.patch('b4.LoreMailbox') as mailbox,
+            mock.patch('b4.can_network', False),
+        ):
+            mailbox.return_value.covers = {}
+            mailbox.return_value.series = {1: first}
+            mailbox.return_value.get_series.return_value = first
+            self._track('cover@example.com', identifier)
+
+            # Discovery folds the unrelated posting into the original series.
+            mailbox.return_value.series = {1: first, 2: second}
+            mailbox.return_value.get_series.return_value = second
+            self._track('new@example.com', identifier)
+            conn = review_tracking.get_db(identifier)
+            folded = {
+                r['revision'] for r in review_tracking.get_revisions(conn, 'original')
+            }
+            if orphan:
+                review_tracking.add_revision(
+                    conn, 'original-2', 1, 'orphan@example.com'
+                )
+            conn.close()
+            assert folded == {1, 2}
+
+            args = _track_cmdargs(
+                identifier, series_id='new@example.com', force_new=True
+            )
+            with (
+                mock.patch('b4.can_network', True),
+                mock.patch('b4.mbox.get_extra_series') as extra,
+            ):
+                review_tracking.cmd_track(args)
+                extra.assert_not_called()
+            with pytest.raises(SystemExit) as exc:
+                review_tracking.cmd_track(args)
+            assert exc.value.code == 1
+
+            # Tracking the original again finds nothing new to record.
+            mailbox.return_value.get_series.return_value = first
+            with pytest.raises(SystemExit) as exc:
+                self._track('cover@example.com', identifier)
+            assert exc.value.code == 1
+
+        conn = review_tracking.get_db(identifier)
+        series = {
+            tuple(row) for row in conn.execute('SELECT change_id, revision FROM series')
+        }
+        revisions = {
+            tuple(row)
+            for row in conn.execute(
+                'SELECT change_id, revision, message_id, source FROM revisions'
+            )
+        }
+        conn.close()
+        assert series == {('original', 1), (expected_id, 2)}
+        expected_revisions = {
+            ('original', 1, 'cover@example.com', 'heuristic'),
+            (expected_id, 2, 'new@example.com', 'manual'),
+        }
+        if orphan:
+            expected_revisions.add(('original-2', 1, 'orphan@example.com', 'heuristic'))
+        assert revisions == expected_revisions
+
+    @pytest.mark.parametrize(
+        'requested,revision',
+        [
+            pytest.param('v1-patch@example.com', 1, id='older-revision'),
+            # A reply is in no revision, so the newest one is tracked.
+            pytest.param('reply@example.com', 2, id='not-a-patch'),
+        ],
+    )
+    def test_force_new_tracks_requested_revision(
+        self, gitdir: str, requested: str, revision: int
+    ) -> None:
+        """--force-new tracks the revision of the message the user named.
+
+        A thread can hold more than one revision (a v2 sent in reply to
+        v1), and the user picks the posting to split off by message-id.
+        """
+        identifier = 'force-new-rev'
+        review_tracking.cmd_enroll(
+            argparse.Namespace(repo_path=gitdir, identifier=identifier)
+        )
+        revs = {
+            1: self._make_mock_lore_series(
+                cover_msgid='v1@example.com', first_patch_msgid='v1-patch@example.com'
+            ),
+            2: self._make_mock_lore_series(
+                revision=2,
+                cover_msgid='v2@example.com',
+                first_patch_msgid='v2-patch@example.com',
+            ),
+        }
+        with (
+            mock.patch('b4.retrieve_messages', return_value=(requested, [mock.Mock()])),
+            mock.patch('b4.LoreMailbox') as mailbox,
+            mock.patch('b4.can_network', False),
+        ):
+            mailbox.return_value.covers = {}
+            mailbox.return_value.series = dict(revs)
+            mailbox.return_value.get_series.side_effect = lambda v, **_kw: revs[v]
+            review_tracking.cmd_track(
+                _track_cmdargs(identifier, series_id=requested, force_new=True)
+            )
+
+        conn = review_tracking.get_db(identifier)
+        rows = conn.execute('SELECT revision, message_id FROM series').fetchall()
+        conn.close()
+        assert [tuple(r) for r in rows] == [(revision, f'v{revision}@example.com')]
+
     def _track(self, series_id: str, identifier: str) -> None:
         review_tracking.cmd_track(
             argparse.Namespace(
@@ -4704,10 +4846,10 @@ class TestSyncRevisionsCatalogToBranch:
 class TestManualClaims:
     """A manual claim on a message-id beats automated discovery.
 
-    The user says which series a posting belongs to by linking it by hand.
-    Discovery that matched the posting to another series by mistake must
-    not take it back on the next sweep, or the user's correction lasts only
-    until the next update.
+    The user says which series a posting belongs to by linking it by hand
+    or by tracking it with --force-new.  Discovery that matched the posting
+    to another series by mistake must not take it back on the next sweep,
+    or the user's correction lasts only until the next update.
     """
 
     @pytest.mark.parametrize(

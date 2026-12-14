@@ -620,6 +620,7 @@ def cmd_track(cmdargs: argparse.Namespace) -> None:
     # Parse the series identifier (message-id, URL, or change-id)
     # Support reading from stdin if no series_id provided
     rethread = getattr(cmdargs, 'rethread', None)
+    force_new = getattr(cmdargs, 'force_new', False)
     if rethread:
         if cmdargs.series_id:
             logger.critical(
@@ -685,11 +686,14 @@ def cmd_track(cmdargs: argparse.Namespace) -> None:
             logger.critical('No series found in retrieved messages')
             sys.exit(1)
 
-        # Track the latest revision
+        # Track the latest revision, unless --force-new names a posting:
+        # then it is the one the user wants to split off.
         wanted_ver = max(lmbx.series.keys())
+        if force_new and _msgid:
+            wanted_ver = _revision_with_msgid(lmbx, _msgid) or wanted_ver
 
         # Discover all available revisions (newer and older)
-        if b4.can_network:
+        if b4.can_network and not force_new:
             msgs = b4.mbox.get_extra_series(msgs, direction=1, nocache=True)
             if wanted_ver > 1:
                 msgs = b4.mbox.get_extra_series(
@@ -754,16 +758,40 @@ def cmd_track(cmdargs: argparse.Namespace) -> None:
     config = b4.get_main_config()
     linkmask = str(config.get('linkmask', ''))
     conn = get_db(identifier)
-    # The sibling revisions discovered alongside this thread reveal a new
-    # version of a tracked series even when its synthesized change-id and
-    # fingerprint differ from the tracked version (bug 70fe607).
-    discovered: List[Tuple[Optional[str], Optional[str]]] = []
-    for v in sorted(lmbx.series.keys()):
-        v_msgid, _, _ = _raw_revision_ref(
-            lmbx, v, rethreaded=(was_rethreaded and v == revision)
+    if force_new:
+        lmbx.series = {revision: lser}
+        row = conn.execute(
+            'SELECT change_id FROM series WHERE message_id = ?', (message_id,)
+        ).fetchone()
+        if row is not None:
+            conn.close()
+            logger.critical('This message is already tracked as %s', row[0])
+            sys.exit(1)
+        original_id = change_id
+        suffix = 1
+        while conn.execute(
+            'SELECT 1 FROM series WHERE change_id = ?'
+            ' UNION ALL SELECT 1 FROM revisions WHERE change_id = ?',
+            (change_id, change_id),
+        ).fetchone():
+            suffix += 1
+            change_id = f'{original_id}-{suffix}'
+        released = _release_guessed_claims(conn, message_id)
+        existing_change_id = None
+    else:
+        released = []
+        # The sibling revisions discovered alongside this thread reveal a new
+        # version of a tracked series even when its synthesized change-id and
+        # fingerprint differ from the tracked version (bug 70fe607).
+        discovered: List[Tuple[Optional[str], Optional[str]]] = []
+        for v in sorted(lmbx.series.keys()):
+            v_msgid, _, _ = _raw_revision_ref(
+                lmbx, v, rethreaded=(was_rethreaded and v == revision)
+            )
+            discovered.append((getattr(lmbx.series[v], 'fingerprint', None), v_msgid))
+        existing_change_id = find_tracked_series(
+            conn, change_id, fingerprint, discovered
         )
-        discovered.append((getattr(lmbx.series[v], 'fingerprint', None), v_msgid))
-    existing_change_id = find_tracked_series(conn, change_id, fingerprint, discovered)
 
     # The rethreaded revision can't be re-fetched from a single message-id, so
     # its member patches must be recorded under whichever change-id wins.
@@ -839,13 +867,23 @@ def cmd_track(cmdargs: argparse.Namespace) -> None:
         is_rethreaded=was_rethreaded,
     )
     add_series_patches(conn, change_id, revision, lser)
+    # A manual claim is what keeps discovery from folding the posting back
+    # into the series it was taken from.
     _record_discovered_revisions(
-        conn, change_id, lmbx, linkmask, rethreaded_revs=rethreaded_revs
+        conn,
+        change_id,
+        lmbx,
+        linkmask,
+        rethreaded_revs=rethreaded_revs,
+        source='manual' if force_new else 'heuristic',
     )
     conn.close()
     # Mirror the catalog onto the review branch when one already exists (a
     # fresh track usually has none yet — this is then a harmless no-op).
     sync_revisions_catalog_to_branch(topdir, identifier, change_id)
+    for other_id, other_rev in released:
+        sync_revisions_catalog_to_branch(topdir, identifier, other_id)
+        logger.info('  No longer offered as v%d of %s', other_rev, other_id)
 
     logger.info('Tracked series: %s v%d (%d patches)', subject, revision, num_patches)
     logger.info('  From: %s <%s>', sender_name, sender_email)
@@ -1414,7 +1452,7 @@ def revision_claimed_elsewhere(
     """Return True if a manual claim keeps *message_id* away from *change_id*.
 
     Discovery matches postings to series by guesswork, and a manual claim
-    (a hand-made link) is how the user corrects
+    (a hand-made link, or a ``track --force-new``) is how the user corrects
     a wrong guess.  The correction has to hold in both directions: the
     series the posting was taken from must not guess its way back to it,
     and the series that claims it manually must not guess its way into the
@@ -1928,6 +1966,50 @@ def find_tracked_change_id(conn: sqlite3.Connection, token: str) -> Optional[str
     return None
 
 
+def _revision_with_msgid(lmbx: 'b4.LoreMailbox', msgid: str) -> Optional[int]:
+    """Return the revision in *lmbx* that contains message *msgid*, if any."""
+    for v, v_ser in lmbx.series.items():
+        cover = lmbx.covers.get(v)
+        if cover is not None and cover.msgid == msgid:
+            return v
+        if any(p is not None and p.msgid == msgid for p in v_ser.patches):
+            return v
+    return None
+
+
+def _release_guessed_claims(
+    conn: sqlite3.Connection, message_id: str
+) -> List[Tuple[str, int]]:
+    """Drop every catalog entry that records *message_id* as a revision.
+
+    Used when the user claims the posting for a series of its own: the
+    entries are what makes the TUI offer it as an upgrade of another
+    series.  Returns the (change_id, revision) pairs that were dropped.
+    Patches stored for a revision count as tracked once it has a series
+    row, so they are kept then.
+    """
+    rows = [
+        (str(r[0]), int(r[1]))
+        for r in conn.execute(
+            'SELECT change_id, revision FROM revisions WHERE message_id = ?',
+            (message_id,),
+        )
+    ]
+    for other_id, other_rev in rows:
+        conn.execute(
+            'DELETE FROM revisions WHERE change_id = ? AND revision = ?',
+            (other_id, other_rev),
+        )
+        conn.execute(
+            'DELETE FROM series_patches WHERE change_id = ? AND revision = ?'
+            ' AND NOT EXISTS (SELECT 1 FROM series'
+            ' WHERE change_id = ? AND revision = ?)',
+            (other_id, other_rev, other_id, other_rev),
+        )
+    conn.commit()
+    return rows
+
+
 def _raw_revision_ref(
     lmbx: 'b4.LoreMailbox', revision: int, rethreaded: bool = False
 ) -> Tuple[str, str, bool]:
@@ -1971,6 +2053,7 @@ def _record_discovered_revisions(
     lmbx: 'b4.LoreMailbox',
     linkmask: str,
     rethreaded_revs: Optional[Set[int]] = None,
+    source: str = 'heuristic',
 ) -> List[int]:
     """Record every revision discovered in *lmbx* under *change_id*.
 
@@ -2005,6 +2088,7 @@ def _record_discovered_revisions(
             v_subject,
             v_link,
             fingerprint=getattr(v_ser, 'fingerprint', None),
+            source=source,
             is_rethreaded=is_rt,
             subject_from_cover=from_cover,
         ):

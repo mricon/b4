@@ -61,6 +61,20 @@ B4 fetches the series from lore, discovers all available revisions
 Press ``Ctrl-C`` at any point to cancel the network operation; b4
 exits cleanly with status 130.
 
+If b4 mistakes a posting for a revision of another series, use
+``b4 review track --force-new <msgid>``. B4 then tracks the revision
+that contains this message as a series of its own, and does not look
+for its other revisions. If the change-id is already in use, b4 adds a
+number to the end of it, such as ``-2``. B4 also stops offering the
+posting as an upgrade of the other series, and later updates do not mix
+the two series up again. B4 refuses a posting that is already tracked
+as a series.
+
+A later revision of the posting can still be mistaken for the other
+series, for example when the submitter kept its change-id. To fix that,
+open the separate series in the TUI and use **Link a revision** (see
+:ref:`review_link_revision`).
+
 Tracking unthreaded series
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 When a submitter sends patches without proper threading (each patch as a

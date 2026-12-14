@@ -306,8 +306,9 @@ For options and their descriptions, see ``b4 review --help`` and
 ``b4 review enroll``
   Enrol the current repository for review tracking.
 
-``b4 review track <msgid>``
+``b4 review track [--force-new] <msgid>``
   Track a series by its message-id, URL, or change-id.
+  Use ``--force-new`` to track only this revision as a separate series.
 
 ``b4 review track --rethread <msgid1> <msgid2> [...]``
   Track a series that was sent without proper threading by stitching

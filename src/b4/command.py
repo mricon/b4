@@ -585,6 +585,11 @@ def setup_parser() -> argparse.ArgumentParser:
         help='Project identifier (required if not in an enrolled repository)',
     )
     sp_rev_track.add_argument(
+        '--force-new',
+        action='store_true',
+        help='Track only this revision as a separate series, skipping revision discovery',
+    )
+    sp_rev_track.add_argument(
         '--rethread',
         nargs='+',
         metavar='MSGID',

@@ -358,8 +358,9 @@ For options and their descriptions, see \fBb4 review \-\-help\fP and
 .B \fBb4 review enroll\fP
 Enrol the current repository for review tracking.
 .TP
-.B \fBb4 review track <msgid>\fP
+.B \fBb4 review track [\-\-force\-new] <msgid>\fP
 Track a series by its message\-id, URL, or change\-id.
+Use \fB\-\-force\-new\fP to track only this revision as a separate series.
 .TP
 .B \fBb4 review track \-\-rethread <msgid1> <msgid2> [...]\fP
 Track a series that was sent without proper threading by stitching
