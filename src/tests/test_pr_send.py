@@ -283,20 +283,63 @@ def test_compose_round_trips_through_parse_pr_data(
     assert lmsg.pr_tip_commit == prtree['head']
 
 
-def test_compose_contents(prtree: Dict[str, str]) -> None:
-    """The tag text without its signature, then shortlog and diffstat."""
-    tag(prtree['gitdir'])
-    pr = collect(prtree)
-    body = b4.pr_send.compose_request(prtree['gitdir'], pr)
-    assert pr.subject == 'Test fixes for 1.0'
-    assert 'These fix the test tree.' in body
-    assert 'BEGIN PGP' not in body
-    assert 'Add pull-file' in body
-    assert 'pull-file.txt | 1 +' in body
-    # The full diff only goes in when asked for
-    assert '+pull change' not in body
-    body = b4.pr_send.compose_request(prtree['gitdir'], pr, patch=True)
-    assert '+pull change' in body
+def crisscross(prtree: Dict[str, str]) -> None:
+    """Give master and for-linus two merge bases.
+
+    This is what a maintainer tree looks like when upstream pulled its
+    fixes after a commit the tree had already merged back: neither the
+    fixes nor that commit is an ancestor of the other. The fixes are
+    upstream, so they are not part of the next pull request.
+    """
+    gitdir = prtree['gitdir']
+    _git(gitdir, ['checkout', '-q', 'master'])
+    _git(
+        gitdir,
+        [
+            'commit',
+            '-q',
+            '--allow-empty',
+            '--author',
+            'Upstream Author <upstream@example.com>',
+            '-m',
+            'Upstream moves on',
+        ],
+    )
+    _git(gitdir, ['checkout', '-q', 'for-linus'])
+    _git(gitdir, ['merge', '-q', '--no-edit', 'master'])
+    pathlib.Path(gitdir, 'next-file.txt').write_text('next change\n')
+    _git(gitdir, ['add', 'next-file.txt'])
+    _git(
+        gitdir,
+        ['commit', '-q', '--author', 'Next Author <next@example.com>', '-m', 'Next'],
+    )
+    _git(gitdir, ['checkout', '-q', 'master'])
+    _git(gitdir, ['merge', '-q', '--no-edit', prtree['head']])
+    _git(gitdir, ['checkout', '-q', 'for-linus'])
+
+
+@pytest.mark.parametrize('patch', [False, True])
+@pytest.mark.parametrize('history', ['linear', 'crisscross'])
+def test_compose_matches_git_request_pull(
+    prtree: Dict[str, str], history: str, patch: bool
+) -> None:
+    """The request is what git request-pull writes, to the letter.
+
+    People and tools read pull requests in that layout, and maintainers
+    must be able to switch to b4 without their requests changing.
+    """
+    gitdir = prtree['gitdir']
+    if history == 'crisscross':
+        crisscross(prtree)
+    tag(gitdir)
+    push(gitdir)
+    args = ['request-pull', 'master', prtree['public'], 'for-linus-1']
+    if patch:
+        args.insert(1, '-p')
+    expected = _git(gitdir, args)
+    pr = b4.pr_send.collect(gitdir, 'for-linus-1', 'master', prtree['public'])
+    body = b4.pr_send.compose_request(gitdir, pr, patch=patch)
+    assert body.strip() == expected
 
 
 # ---------------------------------------------------------------------------
@@ -569,6 +612,22 @@ def test_main_cc_contributors_ignores_case(
     assert 'contrib@example.com' in cc
     assert myemail.lower() not in cc
     assert 'linus@example.org' not in cc
+
+
+def test_main_cc_contributors_skips_what_upstream_has(
+    prtree: Dict[str, str], sent: List[EmailMessage]
+) -> None:
+    """Authors of commits that upstream already has are not part of this
+    pull request, even when their commits come after one merge base."""
+    crisscross(prtree)
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    _run_send(prtree, ['--cc-contributors', '--base', 'master'])
+    cc = str(sent[0]['Cc'])
+    assert 'next@example.com' in cc
+    # Each of these is past one of the two merge bases
+    assert 'contrib@example.com' not in cc
+    assert 'upstream@example.com' not in cc
 
 
 def test_main_rejects_msgid_with_send(prtree: Dict[str, str]) -> None:

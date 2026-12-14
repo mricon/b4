@@ -39,7 +39,11 @@ class PullRequest:
     # Comparing this, not the commit, catches a re-tag after pushing.
     tag_object: str
     head: str
+    # The last commit the two sides share, where the request starts
     base: str
+    # What the request is against. With more than one merge base, only
+    # this tells which commits upstream already has.
+    upstream: str
     url: str
     subject: str
     tag_message: str
@@ -103,8 +107,9 @@ def collect(gitdir: Optional[str], tag: str, base: str, url: str) -> PullRequest
     baserev = _git_out(gitdir, ['rev-parse', '--verify', '-q', f'{base}^{{commit}}'])
     if not baserev:
         raise ValueError(f'No such commit: {base}')
+    baserev = baserev.strip()
     # Like git request-pull: the base may be a branch that moved on since
-    mbase = _git_out(gitdir, ['merge-base', baserev.strip(), head])
+    mbase = _git_out(gitdir, ['merge-base', baserev, head])
     if not mbase:
         raise ValueError(f'{tag} and {base} have no history in common')
     mbase = mbase.strip()
@@ -120,6 +125,7 @@ def collect(gitdir: Optional[str], tag: str, base: str, url: str) -> PullRequest
         tag_object=tag_object,
         head=head,
         base=mbase,
+        upstream=baserev,
         url=url,
         subject=subject,
         tag_message=message,
@@ -236,19 +242,19 @@ def compose_request(gitdir: Optional[str], pr: PullRequest, patch: bool = False)
     ]
     if pr.tag_message:
         parts.append(f'{pr.tag_message}\n\n{DASHES}\n')
-    revrange = f'{pr.base}..{pr.head}'
-    parts.append(_git_out(gitdir, ['shortlog', revrange]) or '')
+    parts.append(_git_out(gitdir, ['shortlog', f'{pr.upstream}..{pr.head}']) or '')
     diffargs = ['diff', '-M', '--stat', '--summary']
     if patch:
         diffargs.append('--patch')
-    parts.append(_git_out(gitdir, [*diffargs, revrange]) or '')
+    parts.append(_git_out(gitdir, [*diffargs, f'{pr.base}..{pr.head}']) or '')
     return ''.join(parts)
 
 
 def get_contributors(gitdir: Optional[str], pr: PullRequest) -> List[Tuple[str, str]]:
     """Return the authors of the commits being pulled."""
     lines = b4.git_get_command_lines(
-        gitdir, ['log', '--no-merges', '--format=%aN%x00%aE', f'{pr.base}..{pr.head}']
+        gitdir,
+        ['log', '--no-merges', '--format=%aN%x00%aE', f'{pr.upstream}..{pr.head}'],
     )
     seen: Set[str] = set()
     authors: List[Tuple[str, str]] = []
