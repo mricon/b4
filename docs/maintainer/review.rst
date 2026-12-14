@@ -1323,6 +1323,7 @@ with their subjects and target URLs. From this screen, press ``T``
 again to attempt delivery: b4 verifies that each queued message's
 commit is reachable from the branch named in the thank-you message
 (``git ls-remote`` against the per-remote ``b4-check-repo`` setting,
+the per-remote ``b4-public-url`` setting,
 :term:`b4.thanks-check-repo`, the URL of the remote the target branch
 tracks, or a repository URL derived from the commit URL — in that
 order), and delivers the message via SMTP once the commit is pushed.
