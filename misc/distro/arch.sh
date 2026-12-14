@@ -8,7 +8,7 @@
 set -eu
 
 pacman -Syu --noconfirm --needed \
-    git python python-pip \
+    git openssh python python-pip \
     python-textual python-pygit2 python-dkim python-requests python-shtab \
     python-pytest python-pytest-asyncio python-pytest-xdist \
     >/dev/null

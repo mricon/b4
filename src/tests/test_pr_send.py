@@ -6,6 +6,7 @@
 
 import os
 import pathlib
+import shutil
 import subprocess
 from email.message import EmailMessage
 from typing import Any, Dict, Generator, List, Optional, Tuple
@@ -34,6 +35,8 @@ def gpgkey(
     Pre-flight must tell a good signature from a missing or bad one, and
     only a real key exercises git verify-tag the way users hit it.
     """
+    if not shutil.which('gpg'):
+        pytest.skip('gpg not installed')
     home = tmp_path_factory.mktemp('gnupg')
     os.chmod(home, 0o700)
     gpg = ['gpg', '--batch', '--homedir', str(home)]
@@ -371,6 +374,7 @@ def test_preflight_problems(
     assert match in problems[0]
 
 
+@pytest.mark.skipif(not shutil.which('ssh-keygen'), reason='ssh-keygen not installed')
 @pytest.mark.parametrize('allowed,problem', [(True, None), (False, 'does not verify')])
 def test_preflight_ssh_signed_tag(
     prtree: Dict[str, str],
