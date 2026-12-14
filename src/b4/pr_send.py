@@ -48,6 +48,8 @@ class PullRequest:
     url: str
     subject: str
     tag_message: str
+    # None for a lightweight tag, which has no place to keep one
+    signature: Optional[str]
 
 
 def get_push_remote(gitdir: Optional[str]) -> Optional[str]:
@@ -130,8 +132,9 @@ def collect(gitdir: Optional[str], tag: str, base: str, url: str) -> PullRequest
         raise ValueError(f'{tag} has nothing to pull since {base}')
 
     message = ''
+    signature = None
     if _git_out(gitdir, ['cat-file', '-t', tag_object]) == 'tag\n':
-        message, _signature = _split_tag(gitdir, tag_object)
+        message, signature = _split_tag(gitdir, tag_object)
     subject = message.split('\n', 1)[0].strip() or tag
     return PullRequest(
         tag=tag,
@@ -142,6 +145,7 @@ def collect(gitdir: Optional[str], tag: str, base: str, url: str) -> PullRequest
         url=url,
         subject=subject,
         tag_message=message,
+        signature=signature,
     )
 
 
@@ -214,9 +218,9 @@ def _git_said(out: str) -> str:
 def preflight(gitdir: Optional[str], pr: PullRequest) -> List[str]:
     """Return the reasons not to send this pull request, if any."""
     problems: List[str] = []
-    if _git_out(gitdir, ['cat-file', '-t', pr.tag_object]) != 'tag\n':
+    if pr.signature is None:
         problems.append(f'{pr.tag} is not an annotated tag, so it cannot be signed')
-    elif not _split_tag(gitdir, pr.tag_object)[1]:
+    elif not pr.signature:
         problems.append(f'{pr.tag} is not signed')
     else:
         # Only git knows how to check each signature format it can make
