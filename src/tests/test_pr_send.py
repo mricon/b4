@@ -674,6 +674,56 @@ def test_main_does_not_ask_when_nothing_is_sent(
         assert sent == []
 
 
+@pytest.mark.parametrize(
+    'failure,edit',
+    [
+        ('delivery', True),
+        ('no-recipient', True),
+        ('abort', True),
+        # An unedited message is made again by running the same command
+        ('delivery', False),
+    ],
+)
+def test_main_keeps_edited_message_when_not_sent(
+    prtree: Dict[str, str],
+    sent: List[EmailMessage],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    failure: str,
+    edit: bool,
+) -> None:
+    """What the maintainer wrote in the editor must not be lost when the
+    message does not go out, whatever the reason."""
+
+    def _edit(bdata: bytes, *a: Any, **k: Any) -> bytes:
+        if failure == 'no-recipient':
+            bdata = bdata.replace(b'To: Linus <linus@example.org>\n', b'')
+        return bdata.replace(b'The following', 'Grüße,\n\nThe following'.encode())
+
+    def _fail(*a: Any, **k: Any) -> int:
+        raise RuntimeError('mail server is away')
+
+    monkeypatch.setattr(b4, 'edit_in_editor', _edit)
+    if failure == 'delivery':
+        monkeypatch.setattr(b4, 'send_mail', _fail)
+    elif failure == 'abort':
+        monkeypatch.setattr('builtins.input', _refuse_input)
+    savedir = tmp_path / 'saved'
+    savedir.mkdir()
+    monkeypatch.setattr('tempfile.tempdir', str(savedir))
+    tag(prtree['gitdir'])
+    push(prtree['gitdir'])
+    with pytest.raises(SystemExit):
+        _run_send(prtree, [], edit=edit)
+    assert sent == []
+    saved = list(savedir.glob('b4-pull-request-*.eml'))
+    if not edit:
+        assert saved == []
+        return
+    assert len(saved) == 1
+    assert 'Grüße,' in saved[0].read_text()
+
+
 def test_main_rejects_msgid_with_send(prtree: Dict[str, str]) -> None:
     parser = b4.command.setup_parser()
     cmdargs = parser.parse_args(

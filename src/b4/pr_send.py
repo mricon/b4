@@ -19,6 +19,7 @@ import email.utils
 import os
 import re
 import sys
+import tempfile
 from email.message import EmailMessage
 from string import Template
 from typing import List, Optional, Set, Tuple
@@ -351,6 +352,19 @@ def _edit_message(gitdir: Optional[str], msg: EmailMessage) -> EmailMessage:
     return newmsg
 
 
+def _keep_message(msg: EmailMessage) -> None:
+    """Save a message that was edited but did not go out.
+
+    The text is the maintainer's own work, and no other copy of it
+    exists once we exit.
+    """
+    with tempfile.NamedTemporaryFile(
+        mode='wb', prefix='b4-pull-request-', suffix='.eml', delete=False
+    ) as fh:
+        fh.write(msg.as_bytes(policy=b4.emlpolicy))
+    logger.critical('Your message was saved in %s', fh.name)
+
+
 def _confirm(pr: PullRequest, msg: EmailMessage) -> None:
     """Show where the pull request is about to go, and ask to send it.
 
@@ -370,6 +384,35 @@ def _confirm(pr: PullRequest, msg: EmailMessage) -> None:
     except KeyboardInterrupt:
         logger.info('')
         sys.exit(130)
+
+
+def _deliver(cmdargs: argparse.Namespace, pr: PullRequest, msg: EmailMessage) -> None:
+    """Send the message, or exit if it cannot or should not be sent."""
+    if not msg['To']:
+        logger.critical('No one to send this to.')
+        logger.critical('Use --to, or set b4.pr-send-to.')
+        sys.exit(1)
+
+    if not cmdargs.dryrun:
+        _confirm(pr, msg)
+
+    sign = not (cmdargs.no_sign or _config_bool('send-no-patatt-sign'))
+    try:
+        smtp, fromaddr = b4.get_smtp(dryrun=cmdargs.dryrun)
+    except Exception as ex:
+        logger.critical('Failed to configure the smtp connection:')
+        logger.critical(ex)
+        sys.exit(1)
+    try:
+        sent = b4.send_mail(
+            smtp, [msg], fromaddr, patatt_sign=sign, dryrun=cmdargs.dryrun
+        )
+    except RuntimeError as ex:
+        logger.critical('Failed to send the pull request:')
+        logger.critical(ex)
+        sys.exit(1)
+    if sent and not cmdargs.dryrun:
+        logger.info('Sent: %s', msg['Subject'])
 
 
 def main(cmdargs: argparse.Namespace) -> None:
@@ -445,28 +488,10 @@ def main(cmdargs: argparse.Namespace) -> None:
         logger.info('Wrote %s', cmdargs.outmbox)
         return
 
-    if not msg['To']:
-        logger.critical('No one to send this to.')
-        logger.critical('Use --to, or set b4.pr-send-to.')
-        sys.exit(1)
-
-    if not cmdargs.dryrun:
-        _confirm(pr, msg)
-
-    sign = not (cmdargs.no_sign or _config_bool('send-no-patatt-sign'))
     try:
-        smtp, fromaddr = b4.get_smtp(dryrun=cmdargs.dryrun)
-    except Exception as ex:
-        logger.critical('Failed to configure the smtp connection:')
-        logger.critical(ex)
-        sys.exit(1)
-    try:
-        sent = b4.send_mail(
-            smtp, [msg], fromaddr, patatt_sign=sign, dryrun=cmdargs.dryrun
-        )
-    except RuntimeError as ex:
-        logger.critical('Failed to send the pull request:')
-        logger.critical(ex)
-        sys.exit(1)
-    if sent and not cmdargs.dryrun:
-        logger.info('Sent: %s', msg['Subject'])
+        _deliver(cmdargs, pr, msg)
+    except BaseException:
+        # Whatever stopped us, including Ctrl-C while signing
+        if not cmdargs.no_edit:
+            _keep_message(msg)
+        raise

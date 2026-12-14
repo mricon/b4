@@ -106,6 +106,10 @@ so you can add a greeting or change the recipients. After that, b4
 shows who the message goes to and waits for you to press Enter. Press
 Ctrl-C instead to send nothing.
 
+If the message does not go out after you edited it, for example
+because the mail server refused it, b4 saves your text to a file and
+tells you where it is.
+
 b4 does a few things that ``git request-pull`` does not:
 
 * it checks that the tag is signed, and that the signature is good
