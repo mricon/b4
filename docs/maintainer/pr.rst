@@ -125,10 +125,19 @@ b4 does a few things that ``git request-pull`` does not:
   that you changed after pushing it
 * it puts the URL that others can fetch from into the pull request, not
   the one you fetch from (see below)
-* it sends the message itself, the same way ``b4 send`` does
+* it sends the message itself, through the mail server that
+  ``b4 send`` uses
 
 If a check fails, b4 does not send the pull request. To send it anyway,
 use ``--no-verify``.
+
+.. note::
+
+   ``b4 pr --send`` needs a mail server, set up as for
+   ``git send-email``. It cannot send through the
+   :ref:`web submission endpoint <web_endpoint>` yet. If the endpoint
+   is all you have, save the message with ``-o`` and send that file
+   with your mail client.
 
 Which URL goes into the pull request
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
