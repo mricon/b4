@@ -3733,6 +3733,32 @@ class TestRecordLinkedRevision:
         assert review_tracking.get_revisions(conn, 'series-B') == []
         conn.close()
 
+    def test_absorbing_a_stray_releases_other_guesses(
+        self, tmp_path: pytest.TempPathFactory
+    ) -> None:
+        """Absorbing a stray copy still corrects the other wrong guesses.
+
+        The link says which series the posting belongs to, whether or not
+        it was also tracked on its own.  A third series that discovery gave
+        the posting to must stop offering it as an upgrade either way.
+        """
+        conn = review_tracking.init_db('mrl-link-absorb-release-test')
+        _seed_target(conn, 'series-A', 1)
+        _seed_target(conn, 'series-C', 1)
+        lser = _build_series('[PATCH v2] foo: fix bar', AUTHOR, 2, '<v2@example.com>')
+        _seed_stray_series(conn, 'series-B', 2, lser.fingerprint)
+        review_tracking.add_revision(
+            conn, 'series-C', 2, 'v2@example.com', fingerprint=lser.fingerprint
+        )
+
+        result = review_tracking.record_linked_revision(conn, 'series-A', lser)
+
+        c_revs = review_tracking.get_revisions(conn, 'series-C')
+        conn.close()
+        assert result['absorbed'] is True
+        assert [r['revision'] for r in c_revs] == [1]
+        assert result['released'] == [('series-C', 2)]
+
     def test_link_absorbs_stray_without_fingerprint(
         self, tmp_path: pytest.TempPathFactory
     ) -> None:
@@ -3757,6 +3783,7 @@ class TestRecordLinkedRevision:
         ).fetchone()[0]
         conn.close()
         assert result['absorbed'] is True
+        assert result['released'] == []
         assert b_rows == 0
         assert [(r['revision'], r['message_id']) for r in a_revs] == [
             (1, 'series-A-v1@example.com'),
@@ -3771,7 +3798,7 @@ class TestRecordLinkedRevision:
         Update sweeps store fingerprints on the revisions they discover, so
         a posting that discovery wrongly gave to series-B matches by
         fingerprint.  series-B tracks a different posting of its own and
-        must survive the link untouched.
+        must survive the link, but stop offering the posting as an upgrade.
         """
         conn = review_tracking.init_db('mrl-link-guessed-test')
         _seed_target(conn, 'series-A', 2)
@@ -3784,6 +3811,7 @@ class TestRecordLinkedRevision:
         result = review_tracking.record_linked_revision(conn, 'series-A', lser)
 
         a_revs = review_tracking.get_revisions(conn, 'series-A')
+        b_revs = review_tracking.get_revisions(conn, 'series-B')
         b_series = conn.execute(
             "SELECT revision, message_id FROM series WHERE change_id = 'series-B'"
         ).fetchall()
@@ -3794,6 +3822,8 @@ class TestRecordLinkedRevision:
             (3, 'v3@example.com'),
         ]
         assert [tuple(r) for r in b_series] == [(1, 'series-B-v1@example.com')]
+        assert [r['revision'] for r in b_revs] == [1]
+        assert result['released'] == [('series-B', 3)]
 
 
 class TestUnlinkRevision:

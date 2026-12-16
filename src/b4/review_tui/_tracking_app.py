@@ -4843,6 +4843,12 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         except Exception as ex:
             self.notify(f'Could not link revision: {ex}', severity='error')
             return
+        # Their branches must stop offering the posting as an upgrade too.
+        topdir = b4.git_get_toplevel()
+        for other_id, _other_rev in result.get('released', []):
+            b4.review.tracking.sync_revisions_catalog_to_branch(
+                topdir, self._identifier, other_id
+            )
         rev = result.get('revision')
         status = result.get('status')
         if status == 'no-series':

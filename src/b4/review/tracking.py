@@ -776,7 +776,7 @@ def cmd_track(cmdargs: argparse.Namespace) -> None:
         ).fetchone():
             suffix += 1
             change_id = f'{original_id}-{suffix}'
-        released = _release_guessed_claims(conn, message_id)
+        released = release_other_claims(conn, message_id)
         existing_change_id = None
     else:
         released = []
@@ -1977,24 +1977,35 @@ def _revision_with_msgid(lmbx: 'b4.LoreMailbox', msgid: str) -> Optional[int]:
     return None
 
 
-def _release_guessed_claims(
-    conn: sqlite3.Connection, message_id: str
+def find_other_claims(
+    conn: sqlite3.Connection, message_id: str, except_change_id: Optional[str] = None
 ) -> List[Tuple[str, int]]:
-    """Drop every catalog entry that records *message_id* as a revision.
+    """Return the (change_id, revision) catalog entries listing *message_id*.
 
-    Used when the user claims the posting for a series of its own: the
-    entries are what makes the TUI offer it as an upgrade of another
-    series.  Returns the (change_id, revision) pairs that were dropped.
+    Entries of *except_change_id* are left out.
+    """
+    rows = conn.execute(
+        'SELECT change_id, revision FROM revisions WHERE message_id = ?'
+        ' ORDER BY change_id, revision',
+        (message_id,),
+    ).fetchall()
+    return [(str(r[0]), int(r[1])) for r in rows if r[0] != except_change_id]
+
+
+def release_other_claims(
+    conn: sqlite3.Connection, message_id: str, except_change_id: Optional[str] = None
+) -> List[Tuple[str, int]]:
+    """Drop the catalog entries of other series that list *message_id*.
+
+    Used when the user claims the posting by hand: the entries are what
+    makes the TUI offer it as an upgrade of another series.  The newest
+    claim wins, so an older manual link to another series goes as well.
+    Entries of *except_change_id*, the series that claims it, are kept.
+    Returns the (change_id, revision) pairs that were dropped.
     Patches stored for a revision count as tracked once it has a series
     row, so they are kept then.
     """
-    rows = [
-        (str(r[0]), int(r[1]))
-        for r in conn.execute(
-            'SELECT change_id, revision FROM revisions WHERE message_id = ?',
-            (message_id,),
-        )
-    ]
+    rows = find_other_claims(conn, message_id, except_change_id)
     for other_id, other_rev in rows:
         conn.execute(
             'DELETE FROM revisions WHERE change_id = ? AND revision = ?',
@@ -2261,6 +2272,9 @@ def record_linked_revision(
       (``absorbed=True``) rather than duplicated.
     - Otherwise the revision and its patches are recorded with
       ``source='manual'``.
+    - Either way, other series stop listing the posting as one of their
+      revisions (``released``, a list of (change_id, revision) pairs whose
+      review branches need their catalogs synced).
 
     When *is_rethreaded* is set, the fetched series was stitched from
     individually-fetched patches, so the revision is flagged accordingly and
@@ -2268,7 +2282,7 @@ def record_linked_revision(
 
     A waiting target series is promoted back to reviewing (``promoted=True``).
     Returns a result dict with keys ``status``, ``revision``, ``absorbed``,
-    and ``promoted``.
+    ``promoted``, and ``released``.
     """
     revision = int(lser.revision)
     result: Dict[str, Any] = {
@@ -2276,6 +2290,7 @@ def record_linked_revision(
         'revision': revision,
         'absorbed': False,
         'promoted': False,
+        'released': [],
     }
 
     ref_msg = _series_ref_message(lser)
@@ -2289,12 +2304,12 @@ def record_linked_revision(
         return result
 
     fingerprint = lser.fingerprint
-    stray_id = find_stray_series(conn, change_id, fingerprint, ref_msg.msgid)
+    message_id = ref_msg.msgid
+    stray_id = find_stray_series(conn, change_id, fingerprint, message_id)
     if stray_id is not None:
         absorb_series_as_revision(conn, change_id, stray_id, revision)
         result['absorbed'] = True
     else:
-        message_id = ref_msg.msgid
         add_revision(
             conn,
             change_id,
@@ -2307,6 +2322,9 @@ def record_linked_revision(
             is_rethreaded=is_rethreaded,
         )
         add_series_patches(conn, change_id, revision, lser)
+    result['released'] = release_other_claims(
+        conn, message_id, except_change_id=change_id
+    )
 
     result['promoted'] = _promote_if_waiting(conn, change_id)
     return result
