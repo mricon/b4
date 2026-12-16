@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import io
+import json
 import logging
 import mailbox
 import os
@@ -894,3 +895,28 @@ def test_applied_patches(
         lser.patches[missing] = None
     applied = b4.mbox._applied_patches(lser, cherrypick)
     assert [pmsg.msgid for pmsg in applied] == [f'{m}@example.com' for m in expected]
+
+
+@pytest.mark.parametrize(
+    'cherrypick,expected',
+    [
+        pytest.param(None, False, id='no-cherrypick'),
+        pytest.param([1, 2, 3], False, id='cherrypick-all'),
+        pytest.param([1, 3], True, id='cherrypick-some'),
+    ],
+)
+def test_thanks_record_am_cherrypick(
+    cherrypick: Optional[List[int]], expected: bool
+) -> None:
+    """The thanks record marks a subset only when patches were left out.
+
+    "b4 ty" turns the flag into "(subset)" in the subject and a line in
+    the body, which would be wrong after "-P 1-" picked every patch.
+    """
+    lser = _make_three_patch_series()
+    applied = b4.mbox._applied_patches(lser, cherrypick)
+    b4.mbox.thanks_record_am(lser, applied)
+    datadir = b4.get_data_dir()
+    (amfile,) = [f for f in os.listdir(datadir) if f.endswith('.am')]
+    with open(os.path.join(datadir, amfile), encoding='utf-8') as fh:
+        assert json.load(fh)['cherrypick'] is expected

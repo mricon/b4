@@ -664,7 +664,7 @@ def _record_am_state(
 ) -> None:
     applied = _applied_patches(lser, cherrypick)
     if thanks_record:
-        thanks_record_am(lser, applied, cherrypick=cherrypick)
+        thanks_record_am(lser, applied)
     b4.patchwork_set_review_state([pmsg.msgid for pmsg in applied])
 
 
@@ -688,11 +688,7 @@ def _applied_patches(
     return applied
 
 
-def thanks_record_am(
-    lser: b4.LoreSeries,
-    applied: List[b4.LoreMessage],
-    cherrypick: Optional[List[int]],
-) -> None:
+def thanks_record_am(lser: b4.LoreSeries, applied: List[b4.LoreMessage]) -> None:
     datadir = b4.get_data_dir()
     slug = lser.get_slug(extended=True)
     filename = '%s.am' % slug
@@ -736,7 +732,8 @@ def thanks_record_am(
         'references': b4.LoreMessage.clean_header(lmsg.msg['References']),
         'sentdate': b4.LoreMessage.clean_header(lmsg.msg['Date']),
         'quote': b4.make_quote(lmsg.body, maxlines=5),
-        'cherrypick': cherrypick is not None,
+        # -P can name every patch (e.g. -P 1-), which is not a subset
+        'cherrypick': len(applied) < len(_applied_patches(lser, None)),
         'patches': patches,
     }
     fullpath = os.path.join(datadir, filename)
