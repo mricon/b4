@@ -3292,12 +3292,18 @@ def update_series_tracking(
     # Recording them here by hand picked the first present patch of the raw,
     # never-get_series()'d LoreSeries — which has no cover injected into
     # patches[0] — and left the series titled after patch 1/N (bug 8bb6e4c).
+    # Only a revision in the catalog can be offered as an upgrade: a manual
+    # claim gives a discovered revision to another series and keeps it out.
+    catalog = set(lmbx.series)
     try:
         conn = b4.review.tracking.get_db(identifier)
         new_revs = b4.review.tracking._record_discovered_revisions(
             conn, change_id, lmbx, str(linkmask)
         )
         result['new_revisions'] = len(new_revs)
+        catalog = {
+            r['revision'] for r in b4.review.tracking.get_revisions(conn, change_id)
+        }
         try:
             b4.review.tracking.realign_series_subject(
                 conn, change_id, current_rev, lmbx
@@ -3308,7 +3314,7 @@ def update_series_tracking(
     except Exception as ex:
         logger.warning('Could not record revisions: %s', ex)
 
-    newer_vers = sorted(v for v in lmbx.series if v > current_rev)
+    newer_vers = sorted(v for v in lmbx.series if v > current_rev and v in catalog)
 
     # Note: [u]pdate deliberately does NOT mutate a waiting series' status.
     # Discovering a newer version records it (above) and lights up the

@@ -1408,6 +1408,36 @@ def _source_rank(source: Optional[str]) -> int:
     return _SOURCE_RANK.get(source or '', 0)
 
 
+def revision_claimed_elsewhere(
+    conn: sqlite3.Connection, change_id: str, message_id: str
+) -> bool:
+    """Return True if a manual claim keeps *message_id* away from *change_id*.
+
+    Discovery matches postings to series by guesswork, and a manual claim
+    (a hand-made link) is how the user corrects
+    a wrong guess.  The correction has to hold in both directions: the
+    series the posting was taken from must not guess its way back to it,
+    and the series that claims it manually must not guess its way into the
+    postings of the other one.  When no manual claim is involved, a posting
+    may still be recorded under several series, as before.
+    """
+    claims = conn.execute(
+        'SELECT source FROM revisions WHERE message_id = ? AND change_id != ?'
+        ' UNION ALL'
+        " SELECT 'heuristic' FROM series WHERE message_id = ? AND change_id != ?",
+        (message_id, change_id, message_id, change_id),
+    ).fetchall()
+    if not claims:
+        return False
+    if any(row[0] == 'manual' for row in claims):
+        return True
+    own_manual = conn.execute(
+        "SELECT 1 FROM revisions WHERE change_id = ? AND source = 'manual' LIMIT 1",
+        (change_id,),
+    ).fetchone()
+    return own_manual is not None
+
+
 def add_revision(
     conn: sqlite3.Connection,
     change_id: str,
@@ -1419,8 +1449,14 @@ def add_revision(
     source: str = 'heuristic',
     is_rethreaded: bool = False,
     subject_from_cover: bool = False,
-) -> None:
+) -> bool:
     """Insert a revision record, ignoring core fields if already present.
+
+    Returns False, and records nothing, for a non-manual *source* when
+    :func:`revision_claimed_elsewhere` says a manual claim keeps the
+    message-id away from *change_id*.  Doing it here covers every path that
+    records guessed revisions: tracking, update sweeps, Patchwork, and
+    catalogs replayed from review branches.
 
     The core fields (message_id, subject, link, found_at) follow first-wins
     semantics — re-adding an existing revision leaves them untouched.  Four
@@ -1437,6 +1473,14 @@ def add_revision(
       first-patch fallback recorded before the cover was seen (bug 8bb6e4c),
       unless the stored row's provenance outranks the incoming one.
     """
+    if source != 'manual' and revision_claimed_elsewhere(conn, change_id, message_id):
+        logger.debug(
+            'Not recording %s as v%d of %s: claimed by another series',
+            message_id,
+            revision,
+            change_id,
+        )
+        return False
     found_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     conn.execute(
         """INSERT OR IGNORE INTO revisions
@@ -1494,6 +1538,7 @@ def add_revision(
             (subject, change_id, revision),
         )
     conn.commit()
+    return True
 
 
 def set_revision_thread_blob(
@@ -1643,7 +1688,7 @@ def record_known_revisions(
         except (TypeError, ValueError):
             continue
         is_rethreaded = bool(entry.get('is-rethreaded'))
-        add_revision(
+        if not add_revision(
             conn,
             change_id,
             revision,
@@ -1653,7 +1698,8 @@ def record_known_revisions(
             fingerprint=entry.get('fingerprint'),
             source=entry.get('source') or 'heuristic',
             is_rethreaded=is_rethreaded,
-        )
+        ):
+            continue
         patches = entry.get('patches') or []
         if is_rethreaded and patches:
             rows = [
@@ -1709,9 +1755,24 @@ def sync_revisions_catalog_to_branch(
         known = build_known_revisions(conn, change_id)
     finally:
         conn.close()
-    if tracking.get('known-revisions') == known:
+    # newer-versions offers upgrades, so it must not name a revision that
+    # the catalog no longer has (one that a manual claim took away).
+    changed = False
+    t_series = tracking.get('series', {})
+    newer = t_series.get('newer-versions') or []
+    known_revs = {e['revision'] for e in known}
+    kept = [v for v in newer if v in known_revs]
+    if kept != newer:
+        changed = True
+        if kept:
+            t_series['newer-versions'] = kept
+        else:
+            t_series.pop('newer-versions')
+    if tracking.get('known-revisions') != known:
+        changed = True
+        tracking['known-revisions'] = known
+    if not changed:
         return False
-    tracking['known-revisions'] = known
     return bool(b4.review.save_tracking_ref(topdir, branch, cover_text, tracking))
 
 
@@ -1936,7 +1997,7 @@ def _record_discovered_revisions(
         if not v_msgid:
             continue
         v_link = (linkmask % v_msgid) if '%s' in linkmask else ''
-        add_revision(
+        if not add_revision(
             conn,
             change_id,
             v,
@@ -1946,7 +2007,8 @@ def _record_discovered_revisions(
             fingerprint=getattr(v_ser, 'fingerprint', None),
             is_rethreaded=is_rt,
             subject_from_cover=from_cover,
-        )
+        ):
+            continue
         if is_rt:
             add_series_patches(conn, change_id, v, v_ser)
         if v not in known:

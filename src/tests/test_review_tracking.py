@@ -4583,6 +4583,38 @@ class TestKnownRevisionsCatalog:
         assert r6['is_rethreaded']
         assert r6['source'] == 'manual'
 
+    def test_refused_revision_leaves_no_patches(
+        self, tmp_path: pytest.TempPathFactory
+    ) -> None:
+        """An entry that a manual claim refuses records nothing at all.
+
+        Patches without a catalog entry would never be read or cleaned up.
+        """
+        conn = review_tracking.init_db('rt-port-claimed')
+        review_tracking.add_revision(
+            conn, 'other', 6, 'v6@example.com', source='manual'
+        )
+        review_tracking.record_known_revisions(
+            conn,
+            'cid',
+            [
+                {
+                    'revision': 6,
+                    'message-id': 'v6@example.com',
+                    'source': 'heuristic',
+                    'is-rethreaded': True,
+                    'patches': [
+                        {'position': 1, 'message-id': 'p1@example.com', 'subject': 'p1'}
+                    ],
+                }
+            ],
+        )
+        revs = review_tracking.get_revisions(conn, 'cid')
+        patches = review_tracking.get_series_patches(conn, 'cid', 6)
+        conn.close()
+        assert revs == []
+        assert patches == []
+
 
 class TestRescanReplaysCatalog:
     """Step 2: rescan_branches rebuilds the catalog from a synced branch."""
@@ -4667,6 +4699,128 @@ class TestSyncRevisionsCatalogToBranch:
             )
             is False
         )
+
+
+class TestManualClaims:
+    """A manual claim on a message-id beats automated discovery.
+
+    The user says which series a posting belongs to by linking it by hand.
+    Discovery that matched the posting to another series by mistake must
+    not take it back on the next sweep, or the user's correction lasts only
+    until the next update.
+    """
+
+    @pytest.mark.parametrize(
+        'other_source,own_manual,source,recorded',
+        [
+            pytest.param('manual', False, 'heuristic', False, id='other-manual'),
+            pytest.param('heuristic', True, 'heuristic', False, id='own-manual'),
+            pytest.param('heuristic', False, 'heuristic', True, id='no-manual'),
+            pytest.param('manual', False, 'manual', True, id='manual-add'),
+        ],
+    )
+    def test_add_revision_respects_manual_claims(
+        self,
+        tmp_path: pytest.TempPathFactory,
+        other_source: str,
+        own_manual: bool,
+        source: str,
+        recorded: bool,
+    ) -> None:
+        conn = review_tracking.init_db('manual-claims')
+        review_tracking.add_revision(
+            conn, 'other', 1, 'posting@example.com', source=other_source
+        )
+        if own_manual:
+            review_tracking.add_revision(
+                conn, 'own', 1, 'own-v1@example.com', source='manual'
+            )
+        ret = review_tracking.add_revision(
+            conn, 'own', 2, 'posting@example.com', source=source
+        )
+        revs = {r['revision'] for r in review_tracking.get_revisions(conn, 'own')}
+        conn.close()
+        assert ret is recorded
+        assert (2 in revs) is recorded
+
+    def test_update_sweep_skips_manually_claimed_revision(self, gitdir: str) -> None:
+        """A sweep of the original series neither records nor offers it."""
+        identifier = 'manual-claims-sweep'
+        conn = review_tracking.init_db(identifier)
+        review_tracking.add_series_to_db(
+            conn,
+            'original',
+            1,
+            'Subject',
+            'Author',
+            'a@example.com',
+            '2024-01-15T10:00:00+00:00',
+            'v1@example.com',
+            1,
+        )
+        review_tracking.add_revision(conn, 'original', 1, 'v1@example.com')
+        review_tracking.add_revision(
+            conn, 'separate', 2, 'v2@example.com', source='manual'
+        )
+        conn.close()
+        branch = create_review_branch(gitdir, 'original', identifier=identifier)
+
+        # No patches on v1: the sweep then has no follow-ups to collect.
+        v1 = mock.Mock(revision=1, expected=1, has_cover=False, patches=[None, None])
+        v2 = mock.Mock(revision=2, patches=[None, None], fingerprint=None)
+        v2_cover = mock.Mock(msgid='v2@example.com', full_subject='[PATCH v2] test')
+        mock_lmbx = mock.Mock()
+        mock_lmbx.series = {1: v1, 2: v2}
+        mock_lmbx.covers = {2: v2_cover}
+        mock_lmbx.get_series.return_value = v1
+        series_dict: Dict[str, Any] = {
+            'change_id': 'original',
+            'revision': 1,
+            'status': 'reviewing',
+            'message_id': 'v1@example.com',
+        }
+        with (
+            mock.patch('b4.review._review.retrieve_series_messages', return_value=[]),
+            mock.patch('b4.review._review.check_series_attestation', return_value=None),
+            mock.patch('b4.LoreMailbox', return_value=mock_lmbx),
+        ):
+            result = b4.review.update_series_tracking(
+                series_dict, identifier, 'https://example.com/%s', topdir=gitdir
+            )
+
+        conn = review_tracking.get_db(identifier)
+        revs = {r['revision'] for r in review_tracking.get_revisions(conn, 'original')}
+        conn.close()
+        _cover, tracking = b4.review.load_tracking(gitdir, branch)
+        assert result['error'] is None
+        assert result['new_revisions'] == 0
+        assert revs == {1}
+        assert 'newer-versions' not in tracking['series']
+
+    def test_sync_drops_newer_versions_missing_from_catalog(self, gitdir: str) -> None:
+        """newer-versions on the branch never names a revision b4 dropped."""
+        identifier = 'manual-claims-sync'
+        trk = make_tracking_data(
+            'cid-A',
+            identifier=identifier,
+            revision=1,
+            subject='cid-A',
+            sender_name='Author',
+            sender_email='author@example.com',
+            header_info={'msgid': 'cid-A-v1@example.com'},
+            series_extra={'newer-versions': [2, 3]},
+        )
+        create_review_branch(gitdir, 'cid-A', tracking_data=trk)
+        conn = review_tracking.init_db(identifier)
+        review_tracking.add_revision(conn, 'cid-A', 1, 'cid-A-v1@example.com')
+        review_tracking.add_revision(conn, 'cid-A', 3, 'cid-A-v3@example.com')
+        conn.close()
+
+        assert review_tracking.sync_revisions_catalog_to_branch(
+            gitdir, identifier, 'cid-A'
+        )
+        _cover, tracking = b4.review.load_tracking(gitdir, 'b4/review/cid-A')
+        assert tracking['series'].get('newer-versions') == [3]
 
 
 class TestKnownProjects:

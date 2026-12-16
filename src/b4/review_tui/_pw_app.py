@@ -1128,6 +1128,9 @@ class PwApp(LoreNodeShutdownMixin, App[None]):
         identifier = self._tracking_identifier
         conn = b4.review.tracking.get_db(identifier)
         try:
+            # A manual claim by another series keeps a revision out of the
+            # catalog of this one.
+            refused = False
             existing = b4.review.tracking.find_tracked_series(
                 conn,
                 data.change_id,
@@ -1176,7 +1179,7 @@ class PwApp(LoreNodeShutdownMixin, App[None]):
                 # tracked one to this revision.  The catalog is where the
                 # review TUI looks for revisions to offer.
                 linkmask = str(b4.get_main_config().get('linkmask', ''))
-                b4.review.tracking.add_revision(
+                refused = not b4.review.tracking.add_revision(
                     conn,
                     existing,
                     data.revision,
@@ -1189,6 +1192,12 @@ class PwApp(LoreNodeShutdownMixin, App[None]):
         finally:
             conn.close()
 
+        if refused:
+            self.notify(
+                f'Not recorded: v{data.revision} belongs to another series',
+                severity='warning',
+            )
+            return
         if existing is not None and data.revision not in tracked:
             # Keep the review branch's copy of the catalog current, so the
             # pending upgrade travels with the branch on push.

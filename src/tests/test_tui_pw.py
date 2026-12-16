@@ -394,6 +394,35 @@ class TestPwTrackSiblingRevision:
         conn.close()
 
     @pytest.mark.asyncio
+    async def test_claimed_revision_is_not_reported_as_recorded(
+        self, sibling_app: PwApp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A manual claim keeps v2 out of the catalog, and b4 must say so.
+
+        Telling the user to upgrade to a revision that was not recorded
+        sends them looking for an upgrade that the review TUI never offers.
+        """
+        synced: List[str] = []
+        monkeypatch.setattr(
+            tracking,
+            'sync_revisions_catalog_to_branch',
+            lambda topdir, identifier, change_id: synced.append(change_id),
+        )
+        async with sibling_app.run_test(size=(120, 30)) as pilot:
+            await pilot.pause()
+            await _track(sibling_app, pilot, 42)
+            conn = tracking.get_db(SIBLING_IDENTIFIER)
+            tracking.add_revision(conn, 'other', 2, 'v2@example.com', source='manual')
+            conn.close()
+            await _track(sibling_app, pilot, 43)
+            notes = [n.message for n in sibling_app._notifications]
+            assert not any('recorded v2' in m for m in notes), notes
+            assert any('v2 belongs to another series' in m for m in notes), notes
+
+        assert 2 not in _catalog()
+        assert synced == []
+
+    @pytest.mark.asyncio
     async def test_older_revision_is_recorded(self, sibling_app: PwApp) -> None:
         """v1 of a series tracked at v2 must not be called an upgrade."""
         async with sibling_app.run_test(size=(120, 30)) as pilot:
