@@ -435,7 +435,10 @@ def create_review_branch(
 
     # Build tracking metadata
     tracked_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    change_id = lser.change_id or branch_name.removeprefix(REVIEW_BRANCH_PREFIX)
+    # The branch name carries the change-id that b4 tracks the series
+    # under.  The one in the patches can differ: a manually linked revision
+    # keeps its own, and a series split off with --force-new gets a suffix.
+    change_id = branch_name.removeprefix(REVIEW_BRANCH_PREFIX)
 
     # Seed the portable revisions catalog from the DB so every known version
     # (including a pending rethreaded upgrade and its stitched patch list)

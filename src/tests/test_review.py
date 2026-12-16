@@ -5614,6 +5614,42 @@ class TestCreateReviewBranchNoCheckout:
         assert tracking['series']['base-commit'] == base
         assert tracking['series']['first-patch-commit'] == tip
 
+    def test_tracking_keeps_the_change_id_of_the_branch(self, gitdir: str) -> None:
+        """The tracking data names the series the way the branch does.
+
+        The patches can carry another change-id: a posting split off with
+        ``track --force-new`` shares one with the series it was mistaken
+        for, and a manually linked revision keeps the one its submitter
+        gave it.  Tracking data with that other change-id would make a
+        rescan file this branch under the wrong series.
+        """
+        identifier = 'create-branch-change-id'
+        conn = b4.review.tracking.init_db(identifier)
+        b4.review.tracking.add_revision(conn, 'original', 1, 'v1@example.com')
+        b4.review.tracking.add_revision(
+            conn, 'original-2', 2, 'v2@example.com', source='manual'
+        )
+        conn.close()
+        base, _tip = self._seed(gitdir)
+        lser = b4.LoreSeries(2, 1)
+        lser.change_id = 'original'
+
+        review.create_review_branch(
+            gitdir,
+            'b4/review/original-2',
+            base,
+            lser,
+            'https://example.com/x',
+            'https://example.com/%s',
+            identifier=identifier,
+        )
+
+        _cover, tracking = review.load_tracking(gitdir, 'b4/review/original-2')
+        assert tracking['series']['change-id'] == 'original-2'
+        assert [e['message-id'] for e in tracking['known-revisions']] == [
+            'v2@example.com'
+        ]
+
     def test_refuses_patches_that_do_not_descend_from_base(self, gitdir: str) -> None:
         """A conflict resolved by hand can leave FETCH_HEAD anywhere.  Building
         a ref on the wrong parent would misreport every patch in the series, so
