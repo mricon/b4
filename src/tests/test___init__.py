@@ -1813,6 +1813,31 @@ def test_lore_subject_prefixes(
     assert lsubj.get_rebuilt_subject(eprefixes=extras) == expected
 
 
+@pytest.mark.parametrize(
+    ('subject', 'with_counter', 'with_revision', 'expected'),
+    [
+        # v1 keeps the plain name that git format-patch also uses
+        ('[PATCH 1/3] Foo bar', True, True, '0001-foo-bar'),
+        ('[PATCH v2 1/3] Foo bar', True, True, 'v2-0001-foo-bar'),
+        ('[PATCH v3 0/3] Cover', True, True, 'v3-0000-cover'),
+        ('[PATCH v2] Foo bar', False, True, 'v2-foo-bar'),
+        # Branch-name callers do not ask for the revision
+        ('[PATCH v2 1/3] Foo bar', True, False, '0001-foo-bar'),
+        # No prefix below v2
+        ('[PATCH v0 1/3] Foo bar', True, True, '0001-foo-bar'),
+    ],
+)
+def test_lore_subject_slug(
+    subject: str, with_counter: bool, with_revision: bool, expected: str
+) -> None:
+    """Exported filenames must not collide across revisions of a series."""
+    lsubj = b4.LoreSubject(subject)
+    slug = lsubj.get_slug(
+        sep='-', with_counter=with_counter, with_revision=with_revision
+    )
+    assert slug == expected
+
+
 class TestGetLoreNode:
     """Tests for get_lore_node() liblore integration."""
 

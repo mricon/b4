@@ -828,14 +828,51 @@ def test_resume_export_never_connects_or_updates_progress(
     )
     out = tmp_path / 'outgoing'
     run_send('--resume', '-o', str(out))
-    assert sorted(path.read_bytes() for path in out.glob('*.eml')) == sorted(
+    exported = sorted(out.glob('*.eml'))
+    # The first revision keeps the plain names that git format-patch uses
+    assert [path.name for path in exported] == [
+        '0001-change-0.eml',
+        '0002-change-1.eml',
+    ]
+    assert [path.read_bytes() for path in exported] == [
         saved.message_bytes(n).replace(b'\r\n', b'\n') for n in (1, 2)
-    )
+    ]
     assert (saved.directory / 'state.json').read_bytes() == before
     run_send('--resume', '--dry-run')
     assert 'Change 1' in caplog.text
     assert '\r' not in caplog.text
     assert (saved.directory / 'state.json').read_bytes() == before
+
+
+def test_exported_filenames_carry_revision(
+    send_repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """People export each revision of a series into the same directory to
+    compare them, so every command that writes patch files must name them
+    by revision, or a new export overwrites the previous one."""
+    b4.ez.force_revision(2)
+    configure_smtp(monkeypatch, FakeSMTP())
+    stems = ['v2-0000-two-changes', 'v2-0001-change-0', 'v2-0002-change-1']
+
+    presend = tmp_path / 'presend'
+    run_send('--no-sign', '-o', str(presend))
+    assert sorted(path.name for path in presend.iterdir()) == [
+        f'{stem}.eml' for stem in stems
+    ]
+
+    patches = tmp_path / 'patches'
+    b4.ez.format_patch(str(patches))
+    assert sorted(path.name for path in patches.iterdir()) == [
+        f'{stem}.patch' for stem in stems
+    ]
+
+    # The cover goes out before the interruption, so only patches are pending
+    interrupt_send(send_repo, monkeypatch)
+    pending = tmp_path / 'pending'
+    run_send('--resume', '-o', str(pending))
+    assert sorted(path.name for path in pending.iterdir()) == [
+        f'{stem}.eml' for stem in stems[1:]
+    ]
 
 
 @pytest.mark.parametrize(
