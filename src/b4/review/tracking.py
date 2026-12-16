@@ -1773,8 +1773,15 @@ def sync_revisions_catalog_to_branch(
     Writes (or refreshes) the ``known-revisions`` block on
     ``b4/review/<change_id>`` so a pending upgrade — notably a rethreaded one
     that cannot be re-derived from lore — travels with the branch on push.
+    Also drops from ``newer-versions`` any revision that the catalog no
+    longer has, so the branch does not offer it as an upgrade.
     No-op (returns False) when there is no topdir, no such branch, or the
-    catalog is already current.
+    branch is already current.
+
+    A branch that is checked out (in any worktree) is left alone too: the
+    maintainer is working on it right there, and the sync may come from an
+    action on another series.  The next update of the series refreshes its
+    branch.
     """
     if not topdir:
         return False
@@ -1783,6 +1790,9 @@ def sync_revisions_catalog_to_branch(
     branch = f'b4/review/{change_id}'
     ecode, _ = b4.git_run_command(topdir, ['rev-parse', '--verify', branch])
     if ecode != 0:
+        return False
+    if b4.git_branch_checked_out(topdir, branch):
+        logger.debug('%s is checked out, leaving the branch alone', branch)
         return False
     try:
         cover_text, tracking = b4.review.load_tracking(topdir, branch)

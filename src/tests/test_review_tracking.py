@@ -4950,6 +4950,30 @@ class TestSyncRevisionsCatalogToBranch:
             is False
         )
 
+    def test_sync_leaves_checked_out_branch_alone(self, gitdir: str) -> None:
+        """A branch someone has checked out keeps its tip.
+
+        The maintainer is working on it right there, and a sync can come
+        from an action on another series.  The next update of the series
+        refreshes the catalog once the branch is free again.
+        """
+        identifier = 'rt-port-sync-checked-out'
+        _make_review_branch_with_catalog(gitdir, identifier, 'cid-A', 5, [])
+        conn = review_tracking.init_db(identifier)
+        review_tracking.add_revision(conn, 'cid-A', 5, 'v5@example.com')
+        conn.close()
+        ecode, _out = b4.git_run_command(gitdir, ['checkout', '-q', 'b4/review/cid-A'])
+        assert ecode == 0
+        _ecode, tip = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
+
+        wrote = review_tracking.sync_revisions_catalog_to_branch(
+            gitdir, identifier, 'cid-A'
+        )
+
+        _ecode, new_tip = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
+        assert wrote is False
+        assert new_tip == tip
+
     def test_sync_no_branch_is_noop(self, tmp_path: pytest.TempPathFactory) -> None:
         review_tracking.init_db('rt-port-sync-nobranch').close()
         assert (
