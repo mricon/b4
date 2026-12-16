@@ -1881,10 +1881,10 @@ def find_existing_change_id(
 
     Message-ids are the reliable signal: every tracked and auto-discovered
     revision records one, and a given message belongs to exactly one series.
-    Fingerprints are only stored for the originally tracked revision (in
-    ``series``) and for manually linked revisions (in ``revisions``), and can
-    collide for content-poor series (bug 78c0fa1), so they are consulted only
-    as a fallback and must never override a message-id match.
+    Fingerprints are stored with most revisions too, discovered ones
+    included, but they can collide for content-poor series (bug 78c0fa1), so
+    they are consulted only as a fallback and must never override a
+    message-id match.
 
     Accordingly this runs in two passes: first match message-ids across every
     discovered revision, and only if none match fall back to fingerprints.
@@ -2216,6 +2216,31 @@ def _series_ref_message(lser: 'b4.LoreSeries') -> Optional['b4.LoreMessage']:
     return None
 
 
+def find_stray_series(
+    conn: sqlite3.Connection,
+    change_id: str,
+    fingerprint: Optional[str],
+    message_id: str,
+) -> Optional[str]:
+    """Return another series that tracks this very posting, or None.
+
+    Only such a series is a stand-alone copy of the posting that may be
+    absorbed.  A series that merely lists the posting in its catalog (a
+    guess by discovery) tracks a different posting, and absorbing it would
+    delete that one.  The tracked message-id identifies the posting when
+    the catalog entry has no fingerprint.
+    """
+    row = conn.execute(
+        'SELECT s.change_id FROM series s'
+        ' LEFT JOIN revisions r'
+        ' ON r.change_id = s.change_id AND r.revision = s.revision'
+        ' WHERE s.change_id != ? AND (s.message_id = ? OR r.fingerprint = ?)'
+        ' LIMIT 1',
+        (change_id, message_id, fingerprint or None),
+    ).fetchone()
+    return str(row[0]) if row is not None else None
+
+
 def record_linked_revision(
     conn: sqlite3.Connection,
     change_id: str,
@@ -2231,8 +2256,8 @@ def record_linked_revision(
     - If that revision is already known for *change_id* and *force* is False,
       returns ``status='collision'`` without mutating anything, so the caller
       can confirm before overwriting.
-    - If the posting is already tracked as its own stray series (matched by
-      fingerprint under a different change_id), that series is absorbed
+    - If the posting is already tracked as its own stray series (see
+      :func:`find_stray_series`), that series is absorbed
       (``absorbed=True``) rather than duplicated.
     - Otherwise the revision and its patches are recorded with
       ``source='manual'``.
@@ -2264,9 +2289,9 @@ def record_linked_revision(
         return result
 
     fingerprint = lser.fingerprint
-    stray = find_revision_by_fingerprint(conn, fingerprint)
-    if stray is not None and stray['change_id'] != change_id:
-        absorb_series_as_revision(conn, change_id, stray['change_id'], revision)
+    stray_id = find_stray_series(conn, change_id, fingerprint, ref_msg.msgid)
+    if stray_id is not None:
+        absorb_series_as_revision(conn, change_id, stray_id, revision)
         result['absorbed'] = True
     else:
         message_id = ref_msg.msgid

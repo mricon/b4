@@ -3733,6 +3733,68 @@ class TestRecordLinkedRevision:
         assert review_tracking.get_revisions(conn, 'series-B') == []
         conn.close()
 
+    def test_link_absorbs_stray_without_fingerprint(
+        self, tmp_path: pytest.TempPathFactory
+    ) -> None:
+        """A stray series is known by its tracked message, too.
+
+        Not every catalog entry has a fingerprint.  A series that tracks
+        this very posting is a stray copy all the same: it must be
+        absorbed, not left behind without the entry for its own revision.
+        """
+        conn = review_tracking.init_db('mrl-link-absorb-nofp-test')
+        _seed_target(conn, 'series-A', 1)
+        _seed_target(conn, 'series-B', 2)
+        lser = _build_series(
+            '[PATCH v2] foo: fix bar', AUTHOR, 2, '<series-B-v2@example.com>'
+        )
+
+        result = review_tracking.record_linked_revision(conn, 'series-A', lser)
+
+        a_revs = review_tracking.get_revisions(conn, 'series-A')
+        b_rows = conn.execute(
+            "SELECT COUNT(*) FROM series WHERE change_id = 'series-B'"
+        ).fetchone()[0]
+        conn.close()
+        assert result['absorbed'] is True
+        assert b_rows == 0
+        assert [(r['revision'], r['message_id']) for r in a_revs] == [
+            (1, 'series-A-v1@example.com'),
+            (2, 'series-B-v2@example.com'),
+        ]
+
+    def test_link_keeps_series_that_only_guessed_the_posting(
+        self, tmp_path: pytest.TempPathFactory
+    ) -> None:
+        """A guessed catalog entry is not a stray series to absorb.
+
+        Update sweeps store fingerprints on the revisions they discover, so
+        a posting that discovery wrongly gave to series-B matches by
+        fingerprint.  series-B tracks a different posting of its own and
+        must survive the link untouched.
+        """
+        conn = review_tracking.init_db('mrl-link-guessed-test')
+        _seed_target(conn, 'series-A', 2)
+        _seed_target(conn, 'series-B', 1)
+        lser = _build_series('[PATCH v3] foo: fix bar', AUTHOR, 3, '<v3@example.com>')
+        review_tracking.add_revision(
+            conn, 'series-B', 3, 'v3@example.com', fingerprint=lser.fingerprint
+        )
+
+        result = review_tracking.record_linked_revision(conn, 'series-A', lser)
+
+        a_revs = review_tracking.get_revisions(conn, 'series-A')
+        b_series = conn.execute(
+            "SELECT revision, message_id FROM series WHERE change_id = 'series-B'"
+        ).fetchall()
+        conn.close()
+        assert result['absorbed'] is False
+        assert [(r['revision'], r['message_id']) for r in a_revs] == [
+            (2, 'series-A-v2@example.com'),
+            (3, 'v3@example.com'),
+        ]
+        assert [tuple(r) for r in b_series] == [(1, 'series-B-v1@example.com')]
+
 
 class TestUnlinkRevision:
     """Tier 5: unlink_revision() undoes a manual link only."""
