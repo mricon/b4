@@ -2596,6 +2596,75 @@ class TestLinkRevisionAction:
                 assert 'upgrade' in _get_action_keys(app)
                 await pilot.press('escape')
 
+    @pytest.mark.asyncio
+    async def test_link_releases_guess_of_other_series(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Linking a posting that another series only guessed says so.
+
+        The other series tracks a posting of its own, so it is not absorbed:
+        it only stops listing this one.  The user is told which series
+        changes, before and after, and its review branch is synced so the
+        upgrade is no longer offered from there.
+        """
+        identifier = 'test-link-release'
+        change_id = 'link-1'
+        seed_db(
+            identifier,
+            [
+                {'change_id': 'unrelated'},
+                {
+                    'change_id': change_id,
+                    'subject': '[PATCH] linkable series',
+                    'message_id': 'link-v1@ex.com',
+                    'revisions': [1],
+                },
+            ],
+        )
+        lmbx = b4.LoreMailbox()
+        lmbx.add_message(
+            make_msg('link-v2@ex.com', '[PATCH v2] linkable series', body=MINIMAL_DIFF)
+        )
+        lser = lmbx.get_series()
+        assert lser is not None
+        conn = tracking.get_db(identifier)
+        tracking.add_revision(
+            conn, 'unrelated', 2, 'link-v2@ex.com', fingerprint=lser.fingerprint
+        )
+        conn.close()
+
+        app = TrackingApp(identifier, focus_change_id=change_id)
+        with (
+            patch.object(tracking, 'fetch_series_for_link', return_value=lser),
+            patch.object(tracking, 'sync_revisions_catalog_to_branch') as sync,
+        ):
+            async with app.run_test(size=(120, 30)) as pilot:
+                await settle_tracking_app(app, pilot)
+                await pilot.press('a', 'l')
+                await pilot.pause()
+                app.screen.query_one('#link-rev-input', Input).value = 'link-v2@ex.com'
+                await pilot.press('enter')
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert isinstance(app.screen, LinkRevisionConfirmScreen)
+                warning = static_text(
+                    app.screen.query_one('#link-confirm-warning', Static)
+                )
+                assert 'absorbed' not in warning
+                assert 'v2 of unrelated' in warning
+
+                await pilot.press('enter')
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                messages = [n.message for n in app._notifications]
+                assert any(
+                    m.startswith('Linked v2') and 'v2 of unrelated' in m
+                    for m in messages
+                ), messages
+                assert [c.args[1:] for c in sync.call_args_list] == [
+                    (identifier, 'unrelated')
+                ]
+
 
 class TestSeriesLifecycle:
     """End-to-end lifecycle: new → reviewing → waiting → reviewing

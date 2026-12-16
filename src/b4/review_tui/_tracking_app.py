@@ -191,6 +191,11 @@ def _format_positions(positions: List[int]) -> str:
     )
 
 
+def _format_claims(claims: List[Tuple[str, int]]) -> str:
+    """Render (change_id, revision) pairs as 'v2 of foo, v3 of bar'."""
+    return ', '.join(f'v{rev} of {cid}' for cid, rev in claims)
+
+
 def _effective_tier(series: Dict[str, Any]) -> int:
     """Sort/priority tier for *series*, accounting for pending actions.
 
@@ -4793,24 +4798,25 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
         revision = int(lser.revision)
         try:
             conn = b4.review.tracking.get_db(self._identifier)
-            known = {
-                r['revision'] for r in b4.review.tracking.get_revisions(conn, change_id)
-            }
-            stray = b4.review.tracking.find_revision_by_fingerprint(
-                conn, lser.fingerprint
-            )
+            preview = b4.review.tracking.preview_linked_revision(conn, change_id, lser)
             conn.close()
         except Exception as ex:
             self.notify(f'DB error: {ex}', severity='error')
             self._link_ctx = None
             return
 
-        collision = revision in known
-        warning = ''
+        collision = preview['collision']
+        warnings: List[str] = []
         if collision:
-            warning = f'v{revision} is already tracked — linking replaces it.'
-        elif stray is not None and stray['change_id'] != change_id:
-            warning = 'Already tracked as a separate series — it will be absorbed.'
+            warnings.append(f'v{revision} is already tracked — linking replaces it.')
+        elif preview['stray'] is not None:
+            warnings.append(
+                'Already tracked as a separate series — it will be absorbed.'
+            )
+        if preview['released']:
+            listed = _format_claims(preview['released'])
+            warnings.append(f'Listed as {listed} — it will be removed from there.')
+        warning = '\n'.join(warnings)
 
         num_patches = sum(1 for p in lser.patches[1:] if p is not None)
         sender = getattr(lser, 'fromname', '') or getattr(lser, 'fromemail', '')
@@ -4865,10 +4871,15 @@ class TrackingApp(LoreNodeShutdownMixin, CheckRunnerMixin, App[Optional[str]]):
                 f'Nothing linked: v{rev} was tracked meanwhile',
                 severity='warning',
             )
-        elif result.get('absorbed'):
-            self.notify(f'Linked v{rev} (absorbed a duplicate)')
         else:
-            self.notify(f'Linked v{rev}')
+            notes = []
+            if result.get('absorbed'):
+                notes.append('absorbed a duplicate')
+            if result.get('released'):
+                listed = _format_claims(result['released'])
+                notes.append(f'no longer offered as {listed}')
+            suffix = f' ({", ".join(notes)})' if notes else ''
+            self.notify(f'Linked v{rev}{suffix}')
         self._focus_change_id = change_id
         # The revision row is new, and only a full drop re-reads revisions.
         self._invalidate_caches()

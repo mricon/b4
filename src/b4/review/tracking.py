@@ -2252,6 +2252,36 @@ def find_stray_series(
     return str(row[0]) if row is not None else None
 
 
+def preview_linked_revision(
+    conn: sqlite3.Connection, change_id: str, lser: 'b4.LoreSeries'
+) -> Dict[str, Any]:
+    """Say what :func:`record_linked_revision` would do, changing nothing.
+
+    Returns a dict with ``collision`` (the revision is already known for
+    *change_id*), ``stray`` (the change-id of the series that would be
+    absorbed, or None), and ``released`` (the (change_id, revision) entries
+    that other series would lose).
+    """
+    known = {r['revision'] for r in get_revisions(conn, change_id)}
+    preview: Dict[str, Any] = {
+        'collision': int(lser.revision) in known,
+        'stray': None,
+        'released': [],
+    }
+    ref_msg = _series_ref_message(lser)
+    if ref_msg is None:
+        return preview
+    stray_id = find_stray_series(conn, change_id, lser.fingerprint, ref_msg.msgid)
+    preview['stray'] = stray_id
+    # The entries of an absorbed series go away with it.
+    preview['released'] = [
+        claim
+        for claim in find_other_claims(conn, ref_msg.msgid, change_id)
+        if claim[0] != stray_id
+    ]
+    return preview
+
+
 def record_linked_revision(
     conn: sqlite3.Connection,
     change_id: str,

@@ -1118,6 +1118,11 @@ a series already tracked under a different change-id (a stray duplicate),
 b4 warns that the duplicate will be absorbed and the standalone tracking
 entry removed.
 
+A link also corrects a wrong guess. If b4 listed the posting as a
+revision of another series, the confirmation screen names that series.
+After the link, that series no longer offers the posting as an upgrade,
+and later updates do not add it back.
+
 Press ``Ctrl-y`` to record the link, or ``Escape`` to cancel without
 making any changes.
 

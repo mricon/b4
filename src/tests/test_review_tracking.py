@@ -3759,6 +3759,31 @@ class TestRecordLinkedRevision:
         assert [r['revision'] for r in c_revs] == [1]
         assert result['released'] == [('series-C', 2)]
 
+    def test_preview_changes_nothing(self, tmp_path: pytest.TempPathFactory) -> None:
+        """The preview names what a link would absorb and release.
+
+        The confirmation screen shows it before the user decides, so the
+        database must be the same afterwards.
+        """
+        conn = review_tracking.init_db('mrl-link-preview-test')
+        _seed_target(conn, 'series-A', 1)
+        _seed_target(conn, 'series-C', 1)
+        lser = _build_series('[PATCH v2] foo: fix bar', AUTHOR, 2, '<v2@example.com>')
+        _seed_stray_series(conn, 'series-B', 2, lser.fingerprint)
+        review_tracking.add_revision(conn, 'series-C', 2, 'v2@example.com')
+        before = list(conn.iterdump())
+
+        preview = review_tracking.preview_linked_revision(conn, 'series-A', lser)
+
+        after = list(conn.iterdump())
+        conn.close()
+        assert preview == {
+            'collision': False,
+            'stray': 'series-B',
+            'released': [('series-C', 2)],
+        }
+        assert after == before
+
     def test_link_absorbs_stray_without_fingerprint(
         self, tmp_path: pytest.TempPathFactory
     ) -> None:
