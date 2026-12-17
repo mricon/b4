@@ -28,30 +28,6 @@ def applied_log(gitdir: str, tmp_path: Path) -> Path:
     return log
 
 
-class TestAmConflictError:
-    """Tests for the AmConflictError exception class."""
-
-    @pytest.mark.parametrize(
-        'output',
-        [
-            pytest.param('patch failed to apply', id='stores-worktree-path-and-output'),
-            pytest.param('', id='empty-output'),
-        ],
-    )
-    def test_stores_worktree_path_and_output(self, output: str) -> None:
-        exc = b4.AmConflictError('/tmp/worktree', output)
-        assert exc.worktree_path == '/tmp/worktree'
-        assert exc.output == output
-
-    def test_inherits_from_runtime_error(self) -> None:
-        exc = b4.AmConflictError('/tmp/wt', 'conflict')
-        assert isinstance(exc, RuntimeError)
-
-    def test_str_is_output(self) -> None:
-        exc = b4.AmConflictError('/tmp/wt', 'the error output')
-        assert str(exc) == 'the error output'
-
-
 class TestRewriteFetchHeadOrigin:
     """Tests for the _rewrite_fetch_head_origin helper."""
 
@@ -169,9 +145,10 @@ class TestGitFetchAmIntoRepo:
         # Worktree should be cleaned up after success
         assert not os.path.exists(gwt)
 
-        # FETCH_HEAD should exist
-        fh_path = os.path.join(gitdir, '.git', 'FETCH_HEAD')
-        assert os.path.exists(fh_path)
+        # FETCH_HEAD holds both patches
+        ecode, file1 = b4.git_run_command(gitdir, ['show', 'FETCH_HEAD:file1.txt'])
+        assert ecode == 0
+        assert file1.endswith('Added by clean patch 1.\nAdded by clean patch 2.\n')
 
     def test_clean_apply_with_origin_rewrites_fetch_head(self, gitdir: str) -> None:
         """When origin is provided, FETCH_HEAD is rewritten to show it."""
@@ -188,38 +165,47 @@ class TestGitFetchAmIntoRepo:
         assert f'patches from {origin}' in contents
 
     def test_conflict_raises_am_conflict_error(self, gitdir: str) -> None:
-        """AmConflictError is raised when patches conflict, and the worktree
-        is preserved for user resolution."""
+        """A conflict raises AmConflictError and parks the am for the user.
+
+        The worktree must survive with the am still in progress, and only
+        the paths the patch touches are materialized in the sparse checkout.
+        """
         ambytes, _base = _build_conflicting_patches(gitdir)
 
-        try:
-            with pytest.raises(b4.AmConflictError) as exc_info:
-                b4.git_fetch_am_into_repo(
-                    gitdir, ambytes, at_base='HEAD', am_flags=['-3']
-                )
+        # Callers such as the prep base check catch it as RuntimeError.
+        with pytest.raises(RuntimeError) as exc_info:
+            b4.git_fetch_am_into_repo(gitdir, ambytes, at_base='HEAD', am_flags=['-3'])
 
-            assert exc_info.value.worktree_path != ''
-            assert exc_info.value.output != ''
-            wt_path = exc_info.value.worktree_path
-            # Worktree must still exist for user to resolve
-            assert os.path.isdir(wt_path)
-            # rebase-apply should be present (am still in progress)
-            ecode, wt_gitdir = b4.git_run_command(
-                wt_path, ['rev-parse', '--git-dir'], logstderr=True, rundir=wt_path
-            )
-            assert ecode == 0
-            rebase_apply = os.path.join(wt_gitdir.strip(), 'rebase-apply')
-            assert os.path.isdir(rebase_apply)
-        finally:
-            # Clean up worktree
-            common_dir = b4.git_get_common_dir(gitdir)
-            if common_dir:
-                gwt = os.path.join(common_dir, 'b4-shazam-worktree')
-                if os.path.exists(gwt):
-                    b4.git_run_command(gitdir, ['worktree', 'remove', '--force', gwt])
+        cex = exc_info.value
+        assert isinstance(cex, b4.AmConflictError)
+        common_dir = b4.git_get_common_dir(gitdir)
+        assert common_dir is not None
+        wt_path = cex.worktree_path
+        assert wt_path == os.path.join(common_dir, 'b4-shazam-worktree')
+        assert 'Rewrite file1 (patch side)' in cex.output
+        # The message callers show is git's own output
+        assert str(cex) == cex.output
+        # Worktree must still exist for user to resolve
+        assert os.path.isdir(wt_path)
+        # rebase-apply should be present (am still in progress)
+        ecode, wt_gitdir = b4.git_run_command(
+            wt_path, ['rev-parse', '--git-dir'], logstderr=True, rundir=wt_path
+        )
+        assert ecode == 0
+        rebase_apply = os.path.join(wt_gitdir.strip(), 'rebase-apply')
+        assert os.path.isdir(rebase_apply)
+        # Only the touched path is on disk; the rest of the tree stays hidden
+        assert os.path.exists(os.path.join(wt_path, 'file1.txt'))
+        assert not os.path.exists(os.path.join(wt_path, 'file2.txt'))
 
-    def test_check_only_with_three_way(self, gitdir: str) -> None:
-        """check_only mode returns early without fetching, even with -3."""
+    def test_check_only_with_three_way(self, gitdir: str, applied_log: Path) -> None:
+        """check_only returns early without fetching, even with -3.
+
+        A check throws its commits away, so it must not run git am hooks
+        either: hooks have side effects that outlive the scratch worktree
+        (git notes, notifications), and here they would be about commits
+        nobody keeps.
+        """
         ambytes, base = _build_clean_patches(gitdir)
 
         # Remove any existing FETCH_HEAD
@@ -233,26 +219,13 @@ class TestGitFetchAmIntoRepo:
 
         # check_only should not fetch (no FETCH_HEAD created)
         assert not os.path.exists(fh_path)
+        assert not applied_log.exists()
 
         # Worktree should still be cleaned up
         common_dir = b4.git_get_common_dir(gitdir)
         assert common_dir is not None
         gwt = os.path.join(common_dir, 'b4-shazam-worktree')
         assert not os.path.exists(gwt)
-
-    def test_check_only_runs_no_hooks(self, gitdir: str, applied_log: Path) -> None:
-        """A check throws its commits away, so it must not run git am hooks.
-
-        Hooks have side effects that outlive the scratch worktree (git notes,
-        notifications), and here they would be about commits nobody keeps.
-        """
-        ambytes, base = _build_clean_patches(gitdir)
-
-        b4.git_fetch_am_into_repo(
-            gitdir, ambytes, at_base=base, check_only=True, am_flags=['-3']
-        )
-
-        assert not applied_log.exists()
 
 
 def _build_subdir_three_way(gitdir: str) -> Tuple[bytes, str]:
@@ -639,160 +612,6 @@ class TestSuspendToShellZsh:
         assert out['ps1'].startswith('(b4) ')
 
 
-class TestConflictResolutionFlow:
-    """Integration tests for the conflict resolution workflow.
-
-    The scratch worktree starts out sparse, holding only the paths the
-    patches touch.  These tests exercise the same git operations that the
-    TUI conflict handlers use (sparse-checkout disable to expose the whole
-    tree, rebase-apply detection, fetch from worktree), without requiring
-    the TUI itself.
-    """
-
-    def test_worktree_resolve_and_fetch(self, gitdir: str) -> None:
-        """Full worktree flow: conflict -> resolve -> fetch succeeds."""
-        ambytes, _base = _build_conflicting_patches(gitdir)
-
-        with pytest.raises(b4.AmConflictError) as exc_info:
-            b4.git_fetch_am_into_repo(gitdir, ambytes, at_base='HEAD', am_flags=['-3'])
-
-        wt = exc_info.value.worktree_path
-
-        # --- same steps the TUI handler takes ---
-        # 1. Disable sparse checkout so the whole tree is visible
-        b4.git_run_command(
-            wt, ['sparse-checkout', 'disable'], logstderr=True, rundir=wt
-        )
-        assert os.path.exists(os.path.join(wt, 'file1.txt'))
-
-        # 2. Simulate user resolving: accept theirs and continue
-        b4.git_run_command(wt, ['checkout', '--theirs', '.'], logstderr=True, rundir=wt)
-        b4.git_run_command(wt, ['add', '-A'], logstderr=True, rundir=wt)
-        ecode, _out = b4.git_run_command(
-            wt, ['am', '--continue'], logstderr=True, rundir=wt
-        )
-        assert ecode == 0
-
-        # 3. Verify rebase-apply is gone (am completed)
-        ecode, wt_gitdir = b4.git_run_command(
-            wt, ['rev-parse', '--git-dir'], logstderr=True, rundir=wt
-        )
-        assert ecode == 0
-        rebase_apply = os.path.join(wt_gitdir.strip(), 'rebase-apply')
-        assert not os.path.isdir(rebase_apply)
-
-        # 4. Fetch result into main repo
-        ecode, _out = b4.git_run_command(gitdir, ['fetch', wt], logstderr=True)
-        assert ecode == 0
-        fh_path = os.path.join(gitdir, '.git', 'FETCH_HEAD')
-        assert os.path.exists(fh_path)
-
-        # 5. Rewrite FETCH_HEAD so it names the patch source, not the
-        #    scratch worktree (as the TUI handler does)
-        origin = 'https://lore.kernel.org/r/test@example.com'
-        b4._rewrite_fetch_head_origin(gitdir, wt, origin)
-        with open(fh_path, 'r') as fh:
-            contents = fh.read()
-        assert wt not in contents
-        assert f'patches from {origin}' in contents
-
-        # 6. Clean up worktree
-        b4.git_run_command(gitdir, ['worktree', 'remove', '--force', wt])
-        assert not os.path.exists(wt)
-
-    def test_worktree_unresolved_detected(self, gitdir: str) -> None:
-        """When user doesn't resolve, rebase-apply is still present."""
-        ambytes, _base = _build_conflicting_patches(gitdir)
-
-        with pytest.raises(b4.AmConflictError) as exc_info:
-            b4.git_fetch_am_into_repo(gitdir, ambytes, at_base='HEAD', am_flags=['-3'])
-
-        wt = exc_info.value.worktree_path
-
-        # User returns from shell without resolving
-        ecode, wt_gitdir = b4.git_run_command(
-            wt, ['rev-parse', '--git-dir'], logstderr=True, rundir=wt
-        )
-        assert ecode == 0
-        rebase_apply = os.path.join(wt_gitdir.strip(), 'rebase-apply')
-        assert os.path.isdir(rebase_apply)
-
-        # Handler cleans up the worktree
-        b4.git_run_command(gitdir, ['worktree', 'remove', '--force', wt])
-        assert not os.path.exists(wt)
-
-    def test_sparse_checkout_disable_exposes_files(self, gitdir: str) -> None:
-        """Disabling sparse checkout makes worktree files visible."""
-        ambytes, _base = _build_conflicting_patches(gitdir)
-
-        with pytest.raises(b4.AmConflictError) as exc_info:
-            b4.git_fetch_am_into_repo(gitdir, ambytes, at_base='HEAD', am_flags=['-3'])
-
-        wt = exc_info.value.worktree_path
-
-        # Before: only the paths the patch touches (file1.txt) were
-        # materialized; the rest of the tree is hidden by the sparse checkout.
-        assert os.path.exists(os.path.join(wt, 'file1.txt'))
-        assert not os.path.exists(os.path.join(wt, 'file2.txt'))
-        b4.git_run_command(
-            wt, ['sparse-checkout', 'disable'], logstderr=True, rundir=wt
-        )
-
-        # All repo files should now be visible
-        assert os.path.exists(os.path.join(wt, 'file1.txt'))
-        assert os.path.exists(os.path.join(wt, 'file2.txt'))
-        assert os.path.exists(os.path.join(wt, 'lipsum.txt'))
-
-        b4.git_run_command(gitdir, ['worktree', 'remove', '--force', wt])
-
-
-class TestDirectAmConflictFlow:
-    """Integration tests for the direct git-am conflict path (_do_take_am).
-
-    This path runs git-am directly on the user's working branch
-    (not in a worktree), so resolution happens in-place.  It only drives
-    plain git commands; it does not call into b4 itself.
-    """
-
-    def test_am_conflict_and_resolution(self, gitdir: str) -> None:
-        """Direct git-am -3 conflict, resolved with --continue."""
-        ambytes, _base = _build_conflicting_patches(gitdir)
-
-        # Run git-am directly (as _do_take_am does)
-        ecode, _out = b4.git_run_command(
-            gitdir, ['am', '-3'], stdin=ambytes, logstderr=True
-        )
-        assert ecode != 0
-
-        # rebase-apply should exist
-        rebase_apply = os.path.join(gitdir, '.git', 'rebase-apply')
-        assert os.path.isdir(rebase_apply)
-
-        # Resolve: accept theirs and continue
-        b4.git_run_command(gitdir, ['checkout', '--theirs', '.'], logstderr=True)
-        b4.git_run_command(gitdir, ['add', '-A'], logstderr=True)
-        ecode, _out = b4.git_run_command(gitdir, ['am', '--continue'], logstderr=True)
-        assert ecode == 0
-        assert not os.path.isdir(rebase_apply)
-
-    def test_am_conflict_unresolved(self, gitdir: str) -> None:
-        """Direct git-am -3 conflict, user aborts."""
-        ambytes, _base = _build_conflicting_patches(gitdir)
-
-        ecode, _out = b4.git_run_command(
-            gitdir, ['am', '-3'], stdin=ambytes, logstderr=True
-        )
-        assert ecode != 0
-
-        # rebase-apply is present (handler detects this)
-        rebase_apply = os.path.join(gitdir, '.git', 'rebase-apply')
-        assert os.path.isdir(rebase_apply)
-
-        # Abort (as user would after incomplete resolution)
-        b4.git_run_command(gitdir, ['am', '--abort'], logstderr=True)
-        assert not os.path.isdir(rebase_apply)
-
-
 def _build_multi_patch_conflict(gitdir: str) -> Tuple[bytes, str]:
     """Create a 3-patch mbox where patches 1-2 are clean but patch 3 conflicts.
 
@@ -1007,23 +826,6 @@ class TestShazamResolveInline:
         ecode, file1 = b4.git_run_command(gitdir, ['show', 'HEAD:file1.txt'])
         assert ecode == 0 and 'Resolved file1.' in file1
 
-    def test_resolve_unfinished_am_tears_down(self, gitdir: str) -> None:
-        # Leaving the shell with the git-am still parked is treated as "gave up":
-        # the worktree is torn down and no merge happens.
-        cex, _base = _trigger_am_conflict(gitdir)
-        wt = cex.worktree_path
-        _e, head_before = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
-
-        def do_nothing(_worktree: str) -> None:
-            pass
-
-        with patch('b4._suspend_to_shell', side_effect=_resolve_in_shell(do_nothing)):
-            ok = b4.resolve_am_conflict_in_shell(gitdir, cex)
-        assert ok is False
-        assert not os.path.exists(wt)
-        _e, head_after = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
-        assert head_after.strip() == head_before.strip()
-
     def test_resolve_shell_gets_series_env(self, gitdir: str) -> None:
         # The hooks of every patch applied by "git am --continue" in the
         # shell must see the series variables, not just the patches before
@@ -1036,26 +838,39 @@ class TestShazamResolveInline:
             b4.resolve_am_conflict_in_shell(gitdir, cex)
         assert mock_shell.call_args.kwargs['extra_env'] == series_env
 
-    def test_resolve_aborted_am_tears_down(self, gitdir: str) -> None:
-        # Regression: "git am --abort" after a partial multi-patch apply resets the
-        # worktree HEAD all the way back to base. The HEAD-vs-base check must catch
-        # that as "nothing applied" (a before/after-HEAD compare would not), so we
-        # refuse rather than merge a no-op that silently drops the whole series.
+    @pytest.mark.parametrize(
+        'action',
+        [
+            # Leaving the shell with the git-am still parked means "gave up".
+            pytest.param('unfinished', id='unfinished'),
+            # Regression: "git am --abort" after a partial multi-patch apply
+            # resets the worktree HEAD all the way back to base. The
+            # HEAD-vs-base check must catch that as "nothing applied" (a
+            # before/after-HEAD compare would not), so we refuse rather than
+            # merge a no-op that silently drops the whole series.
+            pytest.param('aborted', id='aborted'),
+        ],
+    )
+    def test_resolve_without_finished_am_tears_down(
+        self, gitdir: str, action: str
+    ) -> None:
+        """A shell left without a finished am tears the worktree down and
+        merges nothing, so no commit lands on the branch."""
         cex, _base = _trigger_am_conflict(gitdir)
         wt = cex.worktree_path
         _e, head_before = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
 
-        def abort_am(worktree: str) -> None:
-            ecode, _out = b4.git_run_command(
-                worktree, ['am', '--abort'], rundir=worktree
-            )
-            assert ecode == 0
+        def leave_shell(worktree: str) -> None:
+            if action == 'aborted':
+                ecode, _out = b4.git_run_command(
+                    worktree, ['am', '--abort'], rundir=worktree
+                )
+                assert ecode == 0
 
-        with patch('b4._suspend_to_shell', side_effect=_resolve_in_shell(abort_am)):
+        with patch('b4._suspend_to_shell', side_effect=_resolve_in_shell(leave_shell)):
             ok = b4.resolve_am_conflict_in_shell(gitdir, cex)
         assert ok is False
         assert not os.path.exists(wt)
-        # No commit was made on the branch.
         _e, head_after = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
         assert head_after.strip() == head_before.strip()
 
@@ -1093,7 +908,7 @@ class TestSubdirConflictResolve:
         _ecode, unmerged = b4.git_run_command(
             wt, ['diff', '--name-only', '--diff-filter=U'], rundir=wt
         )
-        assert 'drivers/foo.txt' in unmerged
+        assert unmerged.splitlines() == ['drivers/foo.txt']
 
         def finish(worktree: str) -> None:
             with open(os.path.join(worktree, 'drivers', 'foo.txt'), 'w') as fh:
@@ -1213,13 +1028,14 @@ class TestAmHooksRunOncePerPatch:
     """
 
     @pytest.mark.parametrize(
-        'builder,sparse_paths,applied',
+        'builder,sparse_paths,applied,conflicted',
         [
             # The usual case: the conflicting file is in the sparse checkout.
             pytest.param(
                 lambda gitdir: _build_multi_patch_conflict(gitdir)[0],
                 None,
                 ['Patch 1: modify file2', 'Patch 2: modify lipsum'],
+                'file1.txt',
                 id='conflict-in-sparse-set',
             ),
             # The conflicting file could not be mapped to a sparse path, so
@@ -1228,6 +1044,7 @@ class TestAmHooksRunOncePerPatch:
                 _build_subdir_conflict,
                 set(),
                 ['Patch 1: modify file2'],
+                'drivers/foo.txt',
                 id='conflict-outside-sparse-set',
             ),
         ],
@@ -1239,7 +1056,10 @@ class TestAmHooksRunOncePerPatch:
         builder: Callable[[str], bytes],
         sparse_paths: Optional[Set[str]],
         applied: List[str],
+        conflicted: str,
     ) -> None:
+        """Hooks of the patches before the conflict run exactly once, and
+        the user still finds the conflict recorded in the worktree."""
         ambytes = builder(gitdir)
 
         with ExitStack() as stack:
@@ -1258,7 +1078,7 @@ class TestAmHooksRunOncePerPatch:
         _ecode, unmerged = b4.git_run_command(
             wt, ['diff', '--name-only', '--diff-filter=U'], rundir=wt
         )
-        assert unmerged.strip()
+        assert unmerged.splitlines() == [conflicted]
 
     def test_git_without_retry_still_parks_conflict(self, gitdir: str) -> None:
         """Before git 2.46 there is no ``git am --retry`` to finish in place.
@@ -1281,7 +1101,7 @@ class TestAmHooksRunOncePerPatch:
         _ecode, unmerged = b4.git_run_command(
             wt, ['diff', '--name-only', '--diff-filter=U'], rundir=wt
         )
-        assert 'drivers/foo.txt' in unmerged
+        assert unmerged.splitlines() == ['drivers/foo.txt']
 
     def test_conflict_with_file_outside_sparse_set(
         self, gitdir: str, applied_log: Path
