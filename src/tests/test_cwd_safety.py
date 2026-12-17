@@ -22,75 +22,51 @@ import pytest
 import b4
 from b4 import review
 
+from .helpers.patches import commit_file, post_patch
 
-def _build_one_patch_series(gitdir: str) -> tuple[b4.LoreSeries, str]:
+
+def _build_one_patch_series(gitdir: str, body: str = '') -> tuple[b4.LoreSeries, str]:
     """Build a 1-patch LoreSeries that modifies an existing tracked file.
 
     Modifying an *existing* file means the patch carries real ``index a..b``
     blob lines that resolve against the repo, which is what
     ``make_fake_am_range`` needs to synthesize its fake-am base tree.
-    Returns ``(lser, base_commit)`` where ``base_commit`` still holds the old
-    blob, so the series applies on top of it.
+    *body* becomes the commit message body.  Returns ``(lser, base_commit)``,
+    where ``base_commit`` still holds the old blob, so the series applies on
+    top of it.
     """
-    _ecode, base = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
-    base = base.strip()
-
-    b4.git_run_command(gitdir, ['checkout', '-b', 'cwd-fakeam'])
-    with open(os.path.join(gitdir, 'file1.txt'), 'a') as fh:
-        fh.write('Tweaked by cwd-safety fake-am test.\n')
-    b4.git_run_command(gitdir, ['add', 'file1.txt'])
-    b4.git_run_command(gitdir, ['commit', '-m', 'cwd-safety: tweak file1'])
-
-    _ecode, mbox = b4.git_run_command(gitdir, ['format-patch', '-1', '--stdout'])
-
-    b4.git_run_command(gitdir, ['checkout', 'master'])
-    b4.git_run_command(gitdir, ['branch', '-D', 'cwd-fakeam'])
-
-    msgs = b4.mailsplit_bytes(mbox.encode())
-    # git format-patch doesn't emit a Message-Id here; LoreMailbox needs one.
-    for idx, msg in enumerate(msgs):
-        if not msg['Message-Id']:
-            msg['Message-Id'] = f'<cwd-fakeam-{idx}@test.local>'
-    lser = review._get_lore_series(msgs)
-    return lser, base
-
-
-def _build_one_patch_series_with_badchars(gitdir: str) -> tuple[b4.LoreSeries, str]:
-    """Like ``_build_one_patch_series``, but the commit message carries a
-    ZERO WIDTH NON-JOINER (Cf, no Lo chars on the line) -- the same class of
-    character that crashed Mark Brown's ``b4 review`` a second time, this
-    time inside ``make_fake_am_range``'s own ``get_am_message()`` call.
-    """
-    zwnj = '‌'
-    _ecode, base = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
-    base = base.strip()
-
-    b4.git_run_command(gitdir, ['checkout', '-b', 'cwd-fakeam-badchars'])
-    with open(os.path.join(gitdir, 'file1.txt'), 'a') as fh:
-        fh.write('Tweaked by cwd-safety fake-am badchars test.\n')
-    b4.git_run_command(gitdir, ['add', 'file1.txt'])
-    _ecode, _out = b4.git_run_command(
-        gitdir,
-        [
-            'commit',
-            '-m',
-            'cwd-safety: tweak file1',
-            '-m',
-            f'This tweak{zwnj} adds a line to file1.',
-        ],
+    base = b4.git_revparse_obj('HEAD', gitdir)
+    with open(os.path.join(gitdir, 'file1.txt')) as fh:
+        content = fh.read()
+    message = 'cwd-safety: tweak file1\n'
+    if body:
+        message += f'\n{body}\n'
+    commit = commit_file(
+        gitdir, 'file1.txt', content + 'Tweaked by cwd-safety test.\n', message
     )
+    msg = post_patch(gitdir, commit, 'cwd-fakeam@test.local')
+    ecode, _out = b4.git_run_command(gitdir, ['reset', '-q', '--hard', base])
+    assert ecode == 0
+    return review._get_lore_series([msg]), base
 
-    _ecode, mbox = b4.git_run_command(gitdir, ['format-patch', '-1', '--stdout'])
 
-    b4.git_run_command(gitdir, ['checkout', 'master'])
-    b4.git_run_command(gitdir, ['branch', '-D', 'cwd-fakeam-badchars'])
+# A ZERO WIDTH NON-JOINER (Cf, no Lo chars on the line) -- the same class of
+# character that crashed Mark Brown's ``b4 review`` a second time, this time
+# inside ``make_fake_am_range``'s own ``get_am_message()`` call.
+BADCHARS_BODY = 'This tweak\u200c adds a line to file1.'
 
-    msgs = b4.mailsplit_bytes(mbox.encode())
-    for idx, msg in enumerate(msgs):
-        if not msg['Message-Id']:
-            msg['Message-Id'] = f'<cwd-fakeam-badchars-{idx}@test.local>'
-    lser = review._get_lore_series(msgs)
-    return lser, base
+
+def _spy_chdir(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every os.chdir() call made from now on; return the list."""
+    calls: list[str] = []
+    real_chdir = os.chdir
+
+    def spy_chdir(path: str) -> None:
+        calls.append(os.fspath(path))
+        real_chdir(path)
+
+    monkeypatch.setattr(os, 'chdir', spy_chdir)
+    return calls
 
 
 class TestWorktreeCwdRace:
@@ -139,10 +115,7 @@ class TestRunCommandRundir:
     """``_run_command(rundir=)`` must run the child elsewhere without chdir."""
 
     def test_rundir_does_not_call_chdir(
-        self,
-        gitdir: str,
-        tmp_path: pathlib.Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, gitdir: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Running a command with ``rundir`` set must not touch the process
         cwd at all — the child's directory is the subprocess's concern.
@@ -153,15 +126,7 @@ class TestRunCommandRundir:
         foreign = tmp_path / 'foreign'
         foreign.mkdir()
         os.chdir(foreign)
-
-        chdir_calls: list[str] = []
-        real_chdir = os.chdir
-
-        def spy_chdir(path: str) -> None:
-            chdir_calls.append(os.fspath(path))
-            real_chdir(path)
-
-        monkeypatch.setattr(os, 'chdir', spy_chdir)
+        chdir_calls = _spy_chdir(monkeypatch)
 
         ecode, out, _err = b4._run_command(
             ['git', '--no-pager', 'rev-parse', '--show-toplevel'], rundir=gitdir
@@ -185,17 +150,10 @@ class TestMakeFakeAmRangeNoChdir:
     def test_make_fake_am_range_does_not_chdir(
         self, gitdir: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """A usable fake-am range comes out without any os.chdir() call."""
         lser, base = _build_one_patch_series(gitdir)
         start_cwd = os.getcwd()
-
-        chdir_calls: list[str] = []
-        real_chdir = os.chdir
-
-        def spy_chdir(path: str) -> None:
-            chdir_calls.append(os.fspath(path))
-            real_chdir(path)
-
-        monkeypatch.setattr(os, 'chdir', spy_chdir)
+        chdir_calls = _spy_chdir(monkeypatch)
 
         start, end = lser.make_fake_am_range(gitdir=gitdir, at_base=base)
 
@@ -221,7 +179,7 @@ class TestMakeFakeAmRangeBadChars:
     """
 
     def test_raises_badchars_by_default(self, gitdir: str) -> None:
-        lser, base = _build_one_patch_series_with_badchars(gitdir)
+        lser, base = _build_one_patch_series(gitdir, body=BADCHARS_BODY)
 
         with pytest.raises(b4.BadCharsError) as excinfo:
             lser.make_fake_am_range(gitdir=gitdir, at_base=base)
@@ -229,7 +187,7 @@ class TestMakeFakeAmRangeBadChars:
         assert excinfo.value.charname == 'ZERO WIDTH NON-JOINER'
 
     def test_allowbadchars_succeeds(self, gitdir: str) -> None:
-        lser, base = _build_one_patch_series_with_badchars(gitdir)
+        lser, base = _build_one_patch_series(gitdir, body=BADCHARS_BODY)
 
         start, end = lser.make_fake_am_range(
             gitdir=gitdir, at_base=base, allowbadchars=True
