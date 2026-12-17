@@ -60,12 +60,9 @@ class TestLiteSendReply:
         ):
             screen._send_reply(node, CUT_BUFFER)
 
-        body = lmsg.make_reply.call_args.args[0]
-        assert body.startswith(CUT_TRIMMED)
-        assert '>--cut--\n' not in body
-        assert '> old context one' not in body
-        assert '> trailing untouched quote' not in body
-        assert body.endswith('\n\n-- \n' + b4.get_email_signature())
+        lmsg.make_reply.assert_called_once_with(
+            CUT_TRIMMED + '\n\n-- \n' + b4.get_email_signature()
+        )
         assert send_mail.call_args.args[1] == [outgoing]
 
 
