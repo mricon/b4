@@ -10,6 +10,7 @@ tests run without a real terminal.  Only lightweight, self-contained
 modals are exercised here — no database, network, or git needed.
 """
 
+import datetime
 import email.message
 import importlib
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,7 +21,7 @@ import pytest
 pytest.importorskip('textual')
 
 from textual.app import App, ComposeResult
-from textual.widgets import Checkbox, Input, Label, ListView, Select, Static
+from textual.widgets import Checkbox, Input, Label, ListView, RichLog, Select, Static
 
 import b4
 import b4.bugs
@@ -271,6 +272,7 @@ class TestConfirmScreen:
 
     @pytest.mark.asyncio
     async def test_subject_shown(self) -> None:
+        """The subject names what is being confirmed, above the body."""
         app = ModalTestApp()
 
         async with app.run_test() as pilot:
@@ -280,7 +282,7 @@ class TestConfirmScreen:
             await pilot.pause()
 
             title_widget = app.screen.query_one('#confirm-title')
-            assert 'My Subject' in static_text(title_widget)
+            assert static_text(title_widget) == 'My Subject'
 
     @pytest.mark.asyncio
     async def test_warning_border(self) -> None:
@@ -394,15 +396,24 @@ class TestNoteScreen:
             assert results == [expected]
 
     @pytest.mark.asyncio
-    async def test_empty_notes(self) -> None:
-        """Modal should still render with no entries."""
+    @pytest.mark.parametrize(
+        'with_entries',
+        [pytest.param(True, id='entries'), pytest.param(False, id='empty')],
+    )
+    async def test_entries_rendered(self, with_entries: bool) -> None:
+        """Each note is shown under its reviewer's name, and a modal with no
+        notes still opens, just empty."""
         app = ModalTestApp()
+        entries = self._entries() if with_entries else []
 
         async with app.run_test() as pilot:
-            app.push_screen(NoteScreen([]))
+            app.push_screen(NoteScreen(entries))
             await pilot.pause()
-            assert isinstance(app.screen, NoteScreen)
-            assert app.screen.query_one('#note-viewer') is not None
+            viewer = app.screen.query_one('#note-viewer', RichLog)
+            expected = []
+            for header, _colour, note in entries:
+                expected += [header, *note.splitlines(), '']
+            assert [line.text.rstrip() for line in viewer.lines] == expected
 
 
 # ---------------------------------------------------------------------------
@@ -433,12 +444,17 @@ class TestPriorReviewScreen:
 
     @pytest.mark.asyncio
     async def test_content_rendered(self) -> None:
+        """The prior review context is shown line by line."""
         app = ModalTestApp()
 
         async with app.run_test() as pilot:
             app.push_screen(PriorReviewScreen('== Header ==\nSome text'))
             await pilot.pause()
-            assert app.screen.query_one('#prior-review-viewer') is not None
+            viewer = app.screen.query_one('#prior-review-viewer', RichLog)
+            assert [line.text.rstrip() for line in viewer.lines] == [
+                '== Header ==',
+                'Some text',
+            ]
 
 
 # ---------------------------------------------------------------------------
@@ -510,6 +526,7 @@ class TestSnoozeScreen:
             # The duration input should be focused by default
             dur_input = app.screen.query_one('#snooze-duration', Input)
             dur_input.value = '3d'
+            now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
 
             await pilot.press('ctrl+y')
             await pilot.pause()
@@ -518,8 +535,14 @@ class TestSnoozeScreen:
             assert results[0] is not None
             assert results[0]['source'] == 'duration'
             assert results[0]['input'] == '3d'
-            # until should be an ISO datetime
-            assert 'T' in results[0]['until']
+            # Stored without a timezone, but meant as UTC
+            until = datetime.datetime.fromisoformat(results[0]['until'])
+            ahead = until.replace(tzinfo=datetime.timezone.utc) - now
+            assert (
+                datetime.timedelta(days=3)
+                <= ahead
+                < datetime.timedelta(days=3, minutes=1)
+            )
 
     @pytest.mark.asyncio
     async def test_tag_snooze(self) -> None:
@@ -1047,6 +1070,7 @@ class TestLinkRevisionConfirmScreen:
 
     @pytest.mark.asyncio
     async def test_warning_is_shown(self) -> None:
+        """The caller's warning (e.g. a series being absorbed) is shown as is."""
         app = ModalTestApp()
         async with app.run_test() as pilot:
             app.push_screen(
@@ -1056,7 +1080,7 @@ class TestLinkRevisionConfirmScreen:
             )
             await pilot.pause()
             warning = app.screen.query_one('#link-confirm-warning', Static)
-            assert 'absorbed' in static_text(warning)
+            assert static_text(warning) == 'will be absorbed'
 
 
 # ---------------------------------------------------------------------------
@@ -1177,6 +1201,7 @@ class TestFetchViewerScreen:
 
     @pytest.mark.asyncio
     async def test_fetch_error_stays_on_screen(self) -> None:
+        """A failed fetch says why, in place of the result."""
         app = ModalTestApp()
 
         async with app.run_test() as pilot:
@@ -1186,6 +1211,10 @@ class TestFetchViewerScreen:
             await pilot.pause()
             # The screen stays up showing the error rather than crashing.
             assert isinstance(app.screen, _FetchViewerScreen)
+            title = app.screen.query_one('#fv-title', Static)
+            viewer = app.screen.query_one('#fv-viewer', RichLog)
+            assert static_text(title) == 'Error'
+            assert [line.text.rstrip() for line in viewer.lines] == ['boom']
 
     @pytest.mark.asyncio
     async def test_cancellation_dismisses_quietly(self) -> None:
@@ -1417,10 +1446,6 @@ class TestFollowupReplyPreviewTrim:
             )
             await pilot.pause()
 
-        body = lmsg.make_reply.call_args.args[0]
-        assert body.startswith(CUT_TRIMMED)
-        assert '# Put ">--cut--"' not in body
-        assert '>--cut--\n' not in body
-        assert '> old context one' not in body
-        assert '> trailing untouched quote' not in body
-        assert body.endswith('\n\n-- \n' + b4.get_email_signature())
+        lmsg.make_reply.assert_called_once_with(
+            CUT_TRIMMED + '\n\n-- \n' + b4.get_email_signature()
+        )
