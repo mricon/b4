@@ -12,7 +12,7 @@ modals are exercised here — no database, network, or git needed.
 
 import email.message
 import importlib
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
 import pytest
@@ -898,14 +898,6 @@ class TestUpdateAllScreenCancellation:
     * OperationCancelledError propagating up from update_series_tracking —
       tested without needing a real HTTP connection
     """
-
-    @pytest.fixture(autouse=True)
-    def _reset_lore_node(self) -> Generator[None, None, None]:
-        """Reset the LORENODE singleton so tests don't share cancel state."""
-        saved = b4.LORENODE
-        b4.LORENODE = None
-        yield
-        b4.LORENODE = saved
 
     # ------------------------------------------------------------------
     # Sync test — no app context needed

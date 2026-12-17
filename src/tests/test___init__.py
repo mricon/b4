@@ -1841,9 +1841,6 @@ def test_lore_subject_slug(
 class TestGetLoreNode:
     """Tests for get_lore_node() liblore integration."""
 
-    def setup_method(self) -> None:
-        b4.LORENODE = None
-
     def test_uses_from_git_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """get_lore_node() constructs via LoreNode.from_git_config()."""
         from unittest.mock import MagicMock

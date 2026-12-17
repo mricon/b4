@@ -34,6 +34,10 @@ def settestdefaults(
         os.chdir(topdir)
     monkeypatch.setattr(b4, 'can_network', False)
     monkeypatch.setattr(b4, 'URL_SERVERS', {})
+    # get_lore_node() caches its node module-wide, built from whatever
+    # config and cache dir were live at the time.  Start every test without
+    # one, so no test inherits another's node (or a mock standing in for it).
+    monkeypatch.setattr(b4, 'LORENODE', None)
     monkeypatch.setattr(
         b4,
         'MAIN_CONFIG',
