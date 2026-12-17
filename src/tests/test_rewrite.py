@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any, List, Optional, Tuple, Union, cast
+from typing import Any, Dict, Generator, List, Optional, Tuple, Union, cast
 from unittest.mock import patch
 
 import pygit2
@@ -88,10 +88,9 @@ def _seed(repo: pygit2.Repository, messages: List[str]) -> List[pygit2.Oid]:
         oid = _mkcommit(repo, msg, parent_oid=parent, file_content=f'v{i}\n'.encode())
         oids.append(oid)
         parent = oid
-    repo.references.create(BRANCH, oids[-1])
-    repo.references['HEAD'].set_target(BRANCH) if 'HEAD' in repo.references else None
     # A fresh bare repo already has HEAD -> refs/heads/master symbolically;
-    # creating refs/heads/master above makes it resolvable.
+    # creating refs/heads/master makes it resolvable.
+    repo.references.create(BRANCH, oids[-1])
     return oids
 
 
@@ -100,36 +99,49 @@ def _patch_gitdir(repo: pygit2.Repository) -> AbstractContextManager[Any]:
     return patch('b4.git_get_gitdir', return_value=repo.path.rstrip('/'))
 
 
+@pytest.fixture()
+def repo(bare_repo: pygit2.Repository) -> Generator[pygit2.Repository, None, None]:
+    """``bare_repo`` as the repo b4 works on, with the rewrite hooks stubbed.
+
+    The hooks shell out to user commands; the hook tests below cover them,
+    so everything else runs the engine alone.
+    """
+    with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
+        yield bare_repo
+
+
 # -- rewrite_commits core tests --------------------------------------
+
+
+def _rewrite(
+    oids: List[pygit2.Oid], edit_map: Dict[str, str], **kwargs: Any
+) -> Dict[str, str]:
+    """Rewrite everything after the first seeded commit up to HEAD."""
+    return b4._rewrite.rewrite_commits(
+        edit_map=edit_map, start=str(oids[0]), end='HEAD', **kwargs
+    )
 
 
 class TestRewriteCore:
     def test_empty_edit_map_shortcircuits(self, bare_repo: pygit2.Repository) -> None:
+        """Nothing to edit means no new commits, no ref move and no hooks."""
         oids = _seed(bare_repo, ['a\n', 'b\n', 'c\n'])
         tip_before = bare_repo.references[BRANCH].target
         with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook') as mock_hook:
-            result = b4._rewrite.rewrite_commits(
-                edit_map={},
-                start=str(oids[0]),
-                end='HEAD',
-            )
+            result = _rewrite(oids, {})
         assert result == {}
         assert bare_repo.references[BRANCH].target == tip_before
         mock_hook.assert_not_called()
 
     def test_rewrite_preserves_author_restamps_committer(
-        self, bare_repo: pygit2.Repository
+        self, repo: pygit2.Repository
     ) -> None:
-        oids = _seed(bare_repo, ['a\n', 'b\n', 'c\n'])
+        """An edited commit keeps its tree and author; the committer is us, now."""
+        oids = _seed(repo, ['a\n', 'b\n', 'c\n'])
         middle_hex = str(oids[1])
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            result = b4._rewrite.rewrite_commits(
-                edit_map={middle_hex: 'b (edited)\n'},
-                start=str(oids[0]),
-                end='HEAD',
-            )
-        new_middle = _commit(bare_repo, result[middle_hex])
-        old_middle = _commit(bare_repo, oids[1])
+        result = _rewrite(oids, {middle_hex: 'b (edited)\n'})
+        new_middle = _commit(repo, result[middle_hex])
+        old_middle = _commit(repo, oids[1])
         assert new_middle.tree_id == old_middle.tree_id
         # Authorship is credit -> preserved verbatim.
         assert new_middle.author.name == old_middle.author.name
@@ -146,192 +158,105 @@ class TestRewriteCore:
         assert new_middle.message == 'b (edited)\n'
 
     def test_rewrite_refuses_thirdparty_committer(
-        self, bare_repo: pygit2.Repository
+        self, repo: pygit2.Repository
     ) -> None:
         """A rewrite must refuse to re-create commits committed by someone
         else -- doing so would falsely record us as their committer."""
-        oids = _seed(bare_repo, ['a\n', 'b\n', 'c\n'])
+        oids = _seed(repo, ['a\n', 'b\n', 'c\n'])
         # Become a different identity than the one that committed the seeds.
         notme = {'name': 'Someone Else', 'email': 'someone-else@example.com'}
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            with patch('b4.get_user_config', return_value=notme):
-                with pytest.raises(b4._rewrite.ThirdpartyCommitterError) as ei:
-                    b4._rewrite.rewrite_commits(
-                        edit_map={str(oids[1]): 'b (edited)\n'},
-                        start=str(oids[0]),
-                        end='HEAD',
-                    )
+        with patch('b4.get_user_config', return_value=notme):
+            with pytest.raises(b4._rewrite.ThirdpartyCommitterError) as ei:
+                _rewrite(oids, {str(oids[1]): 'b (edited)\n'})
         # The error names every offending commit and its committer.
         offenders = {sha for sha, _email in ei.value.commits}
         assert str(oids[1]) in offenders
         assert all(email == 'test@example.com' for _sha, email in ei.value.commits)
         # Nothing was rewritten: the branch tip is unchanged.
-        assert bare_repo.references[BRANCH].target == oids[-1]
+        assert repo.references[BRANCH].target == oids[-1]
 
     def test_rewrite_allows_thirdparty_committer_when_claimed(
-        self, bare_repo: pygit2.Repository
+        self, repo: pygit2.Repository
     ) -> None:
         """With allow_thirdparty_committer=True (the prep --claim path), the
         same rewrite proceeds and re-stamps the committer to the claimer."""
-        oids = _seed(bare_repo, ['a\n', 'b\n', 'c\n'])
+        oids = _seed(repo, ['a\n', 'b\n', 'c\n'])
         claimer = {'name': 'Claimer', 'email': 'claimer@example.com'}
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            with patch('b4.get_user_config', return_value=claimer):
-                result = b4._rewrite.rewrite_commits(
-                    edit_map={},
-                    start=str(oids[0]),
-                    end='HEAD',
-                    force=True,
-                    allow_thirdparty_committer=True,
-                )
-        assert str(oids[1]) in result and str(oids[2]) in result
-        new_mid = _commit(bare_repo, result[str(oids[1])])
+        with patch('b4.get_user_config', return_value=claimer):
+            result = _rewrite(oids, {}, force=True, allow_thirdparty_committer=True)
+        assert set(result) == {str(oids[1]), str(oids[2])}
+        new_mid = _commit(repo, result[str(oids[1])])
         # Committer re-stamped to the claimer; authorship still the original.
         assert new_mid.committer.email == 'claimer@example.com'
         assert new_mid.author.email == 'test@example.com'
 
-    def test_rewrite_descendants_reparented(self, bare_repo: pygit2.Repository) -> None:
-        oids = _seed(bare_repo, ['a\n', 'b\n', 'c\n', 'd\n'])
-        second_hex = str(oids[1])
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            result = b4._rewrite.rewrite_commits(
-                edit_map={second_hex: 'b!\n'},
-                start=str(oids[0]),
-                end='HEAD',
-            )
+    def test_rewrite_descendants_reparented(self, repo: pygit2.Repository) -> None:
+        """Commits after an edited one are re-emitted on top of it, unedited.
+
+        Their parents change, so they get new ids, but their messages must
+        come through as they were.
+        """
+        oids = _seed(repo, ['a\n', 'b\n', 'c\n', 'd\n'])
+        result = _rewrite(oids, {str(oids[1]): 'b!\n'})
         # Every commit after the first should have been re-emitted.
-        for old in oids[1:]:
-            assert str(old) in result
+        assert set(result) == {str(old) for old in oids[1:]}
         # Chain should be walk-able from the new tip.
-        new_tip = _commit(bare_repo, result[str(oids[3])])
+        new_tip = _commit(repo, result[str(oids[3])])
         assert str(new_tip.parents[0].id) == result[str(oids[2])]
         assert str(new_tip.parents[0].parents[0].id) == result[str(oids[1])]
+        # Commits not in the edit map keep their messages.
+        for old in oids[2:]:
+            assert _commit(repo, result[str(old)]).message == _commit(repo, old).message
 
-    def test_branch_backup_created(self, bare_repo: pygit2.Repository) -> None:
-        oids = _seed(bare_repo, ['a\n', 'b\n'])
-        pre_tip = bare_repo.references[BRANCH].target
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            b4._rewrite.rewrite_commits(
-                edit_map={str(oids[1]): 'b!\n'},
-                start=str(oids[0]),
-                end='HEAD',
-            )
-        assert 'refs/original/master' in bare_repo.references
-        assert bare_repo.references['refs/original/master'].target == pre_tip
+    def test_branch_backup_created(self, repo: pygit2.Repository) -> None:
+        """The pre-rewrite tip is kept under refs/original/ for recovery."""
+        oids = _seed(repo, ['a\n', 'b\n'])
+        pre_tip = repo.references[BRANCH].target
+        _rewrite(oids, {str(oids[1]): 'b!\n'})
+        assert repo.references['refs/original/master'].target == pre_tip
 
-    def test_reflog_entry_written(self, bare_repo: pygit2.Repository) -> None:
-        oids = _seed(bare_repo, ['a\n', 'b\n'])
+    def test_reflog_entry_written(self, repo: pygit2.Repository) -> None:
+        """The branch move is logged with the caller's reflog message."""
+        oids = _seed(repo, ['a\n', 'b\n'])
         reflog_msg = 'b4: custom reflog message'
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            b4._rewrite.rewrite_commits(
-                edit_map={str(oids[1]): 'b!\n'},
-                start=str(oids[0]),
-                end='HEAD',
-                reflog_msg=reflog_msg,
-            )
-        entries = list(bare_repo.references[BRANCH].log())
+        _rewrite(oids, {str(oids[1]): 'b!\n'}, reflog_msg=reflog_msg)
+        entries = list(repo.references[BRANCH].log())
         assert any(e.message == reflog_msg for e in entries)
 
-    def test_commit_not_in_edit_map_passes_message_through(
-        self, bare_repo: pygit2.Repository
-    ) -> None:
-        oids = _seed(bare_repo, ['a\n', 'b\n', 'c\n'])
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            result = b4._rewrite.rewrite_commits(
-                edit_map={str(oids[1]): 'b!\n'},
-                start=str(oids[0]),
-                end='HEAD',
-            )
-        # Third commit had its parent remapped but its message untouched.
-        new_third = _commit(bare_repo, result[str(oids[2])])
-        old_third = _commit(bare_repo, oids[2])
-        assert new_third.message == old_third.message
-
-    def test_trailing_newline_normalized(self, bare_repo: pygit2.Repository) -> None:
-        oids = _seed(bare_repo, ['a\n', 'b\n'])
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            result = b4._rewrite.rewrite_commits(
-                edit_map={str(oids[1]): 'no trailing newline'},
-                start=str(oids[0]),
-                end='HEAD',
-            )
-        assert (
-            _commit(bare_repo, result[str(oids[1])]).message == 'no trailing newline\n'
-        )
+    def test_trailing_newline_normalized(self, repo: pygit2.Repository) -> None:
+        """An edited message always ends in a newline, as git writes them."""
+        oids = _seed(repo, ['a\n', 'b\n'])
+        result = _rewrite(oids, {str(oids[1]): 'no trailing newline'})
+        assert _commit(repo, result[str(oids[1])]).message == 'no trailing newline\n'
 
 
 # -- Notes migration ---------------------------------------------------------
 
 
 class TestNotesMigration:
-    def test_notes_migrated_default_ref(self, bare_repo: pygit2.Repository) -> None:
-        oids = _seed(bare_repo, ['a\n', 'b\n', 'c\n'])
-        bare_repo.create_note('the note body', SIG, SIG, str(oids[1]))
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            result = b4._rewrite.rewrite_commits(
-                edit_map={str(oids[1]): 'b (edited)\n'},
-                start=str(oids[0]),
-                end='HEAD',
-            )
-        new_hex = result[str(oids[1])]
-        migrated = bare_repo.lookup_note(new_hex)
-        assert migrated.message == 'the note body'
-        # Old-OID note is still reachable (we don't delete).
-        original = bare_repo.lookup_note(str(oids[1]))
-        assert original.message == 'the note body'
+    def test_notes_migrated_to_rewritten_commit(self, repo: pygit2.Repository) -> None:
+        """Notes under every notes ref follow the commit to its new id.
 
-    def test_notes_migrated_custom_ref(self, bare_repo: pygit2.Repository) -> None:
-        oids = _seed(bare_repo, ['a\n', 'b\n'])
-        bare_repo.create_note(
-            'review note',
-            SIG,
-            SIG,
-            str(oids[1]),
-            'refs/notes/review',
-        )
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            result = b4._rewrite.rewrite_commits(
-                edit_map={str(oids[1]): 'b!\n'},
-                start=str(oids[0]),
-                end='HEAD',
-            )
+        The default ref and a custom one are both carried over, and the
+        notes on the old id are left alone: nothing is deleted.
+        """
+        oids = _seed(repo, ['a\n', 'b\n', 'c\n'])
+        repo.create_note('default', SIG, SIG, str(oids[1]))
+        repo.create_note('review', SIG, SIG, str(oids[1]), 'refs/notes/review')
+        result = _rewrite(oids, {str(oids[1]): 'b (edited)\n'})
         new_hex = result[str(oids[1])]
-        migrated = bare_repo.lookup_note(new_hex, 'refs/notes/review')
-        assert migrated.message == 'review note'
+        assert repo.lookup_note(new_hex).message == 'default'
+        assert repo.lookup_note(new_hex, 'refs/notes/review').message == 'review'
+        # Old-OID notes are still reachable (we don't delete).
+        assert repo.lookup_note(str(oids[1])).message == 'default'
+        assert repo.lookup_note(str(oids[1]), 'refs/notes/review').message == 'review'
 
-    def test_notes_migrated_multiple_refs(self, bare_repo: pygit2.Repository) -> None:
-        oids = _seed(bare_repo, ['a\n', 'b\n'])
-        bare_repo.create_note('default', SIG, SIG, str(oids[1]))
-        bare_repo.create_note(
-            'review',
-            SIG,
-            SIG,
-            str(oids[1]),
-            'refs/notes/review',
-        )
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            result = b4._rewrite.rewrite_commits(
-                edit_map={str(oids[1]): 'b!\n'},
-                start=str(oids[0]),
-                end='HEAD',
-            )
-        new_hex = result[str(oids[1])]
-        assert bare_repo.lookup_note(new_hex).message == 'default'
-        assert bare_repo.lookup_note(new_hex, 'refs/notes/review').message == 'review'
-
-    def test_no_notes_no_work(self, bare_repo: pygit2.Repository) -> None:
-        oids = _seed(bare_repo, ['a\n', 'b\n'])
-        # No notes created.
-        with _patch_gitdir(bare_repo), patch('b4.ez.run_rewrite_hook'):
-            result = b4._rewrite.rewrite_commits(
-                edit_map={str(oids[1]): 'b!\n'},
-                start=str(oids[0]),
-                end='HEAD',
-            )
-        # Rewrite still succeeds and no refs/notes/* were created.
-        new_hex = result[str(oids[1])]
-        assert new_hex  # sanity
-        notes_refs = [r for r in bare_repo.references if r.startswith('refs/notes/')]
+    def test_no_notes_no_work(self, repo: pygit2.Repository) -> None:
+        """A rewrite without notes must not create any refs/notes/* ref."""
+        oids = _seed(repo, ['a\n', 'b\n'])
+        result = _rewrite(oids, {str(oids[1]): 'b!\n'})
+        assert set(result) == {str(oids[1])}
+        notes_refs = [r for r in repo.references if r.startswith('refs/notes/')]
         assert notes_refs == []
 
 
@@ -339,61 +264,47 @@ class TestNotesMigration:
 
 
 class TestHookIntegration:
+    # settestdefaults hands every test its own MAIN_CONFIG, so the hook
+    # settings below need no cleanup.
+
     def test_pre_hook_blocks_rewrite(self, bare_repo: pygit2.Repository) -> None:
         """A failing pre-hook prevents any rewrite work from happening."""
         oids = _seed(bare_repo, ['a\n', 'b\n'])
         pre_tip = bare_repo.references[BRANCH].target
         b4.MAIN_CONFIG['prep-pre-rewrite-hook'] = 'false'
-        try:
-            with (
-                patch('b4.ez.b4._run_command', return_value=(1, b'', b'hook failed\n')),
-                patch('b4.ez.b4.git_get_toplevel', return_value='/tmp'),
-                _patch_gitdir(bare_repo),
-            ):
-                with pytest.raises(RuntimeError, match='Pre-rewrite hook'):
-                    b4._rewrite.rewrite_commits(
-                        edit_map={str(oids[1]): 'b!\n'},
-                        start=str(oids[0]),
-                        end='HEAD',
-                    )
-            # Branch must not have moved.
-            assert bare_repo.references[BRANCH].target == pre_tip
-            # No backup ref should have been created.
-            assert 'refs/original/master' not in bare_repo.references
-        finally:
-            b4.MAIN_CONFIG.pop('prep-pre-rewrite-hook', None)
+        with (
+            patch('b4.ez.b4._run_command', return_value=(1, b'', b'hook failed\n')),
+            patch('b4.ez.b4.git_get_toplevel', return_value='/tmp'),
+            _patch_gitdir(bare_repo),
+        ):
+            with pytest.raises(RuntimeError, match='Pre-rewrite hook'):
+                _rewrite(oids, {str(oids[1]): 'b!\n'})
+        # Branch must not have moved.
+        assert bare_repo.references[BRANCH].target == pre_tip
+        # No backup ref should have been created.
+        assert 'refs/original/master' not in bare_repo.references
 
     def test_hooks_bracket_rewrite(self, bare_repo: pygit2.Repository) -> None:
         """Both hooks run around a successful rewrite, in the right order."""
         oids = _seed(bare_repo, ['a\n', 'b\n'])
         b4.MAIN_CONFIG['prep-pre-rewrite-hook'] = 'pre-cmd'
         b4.MAIN_CONFIG['prep-post-rewrite-hook'] = 'post-cmd'
-        try:
-            call_order: List[str] = []
+        call_order: List[str] = []
 
-            def _track_run(
-                cmdargs: List[str], **kwargs: Any
-            ) -> Tuple[int, bytes, bytes]:
-                call_order.append(cmdargs[0])
-                return (0, b'', b'')
+        def _track_run(cmdargs: List[str], **kwargs: Any) -> Tuple[int, bytes, bytes]:
+            call_order.append(cmdargs[0])
+            return (0, b'', b'')
 
-            with (
-                patch('b4.ez.b4._run_command', side_effect=_track_run),
-                patch('b4.ez.b4.git_get_toplevel', return_value='/tmp'),
-                _patch_gitdir(bare_repo),
-            ):
-                b4._rewrite.rewrite_commits(
-                    edit_map={str(oids[1]): 'b!\n'},
-                    start=str(oids[0]),
-                    end='HEAD',
-                )
+        with (
+            patch('b4.ez.b4._run_command', side_effect=_track_run),
+            patch('b4.ez.b4.git_get_toplevel', return_value='/tmp'),
+            _patch_gitdir(bare_repo),
+        ):
+            _rewrite(oids, {str(oids[1]): 'b!\n'})
 
-            # pre-cmd must run before the rewrite; post-cmd after. We don't
-            # have a direct "rewrite happened" marker in call_order, but if
-            # both are present in order and the branch moved, that's the
-            # guarantee we care about.
-            assert call_order == ['pre-cmd', 'post-cmd']
-            assert bare_repo.references[BRANCH].target != oids[1]
-        finally:
-            b4.MAIN_CONFIG.pop('prep-pre-rewrite-hook', None)
-            b4.MAIN_CONFIG.pop('prep-post-rewrite-hook', None)
+        # pre-cmd must run before the rewrite; post-cmd after. We don't
+        # have a direct "rewrite happened" marker in call_order, but if
+        # both are present in order and the branch moved, that's the
+        # guarantee we care about.
+        assert call_order == ['pre-cmd', 'post-cmd']
+        assert bare_repo.references[BRANCH].target != oids[1]
