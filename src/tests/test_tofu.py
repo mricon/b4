@@ -66,7 +66,7 @@ def parse(raw: bytes) -> email.message.EmailMessage:
     ).parsebytes(raw)
 
 
-def series_msgs(
+def signed_series(
     dev: Dev,
     tag: str,
     count: int = 2,
@@ -235,31 +235,37 @@ class TestEmbeddedKey:
     """A "no key" ed25519 signature is checked with the key the message carries."""
 
     def test_valid_signature_sets_tofu_pk(self, alice: Dev) -> None:
-        lmsg = load(series_msgs(alice, 'emb', count=1, cover=False)[0])
+        lmsg = load(signed_series(alice, 'emb', count=1, cover=False)[0])
         (att,) = lmsg.attestors
         assert att.tofu_pk == alice.pk
         # Code that does not know about TOFU still sees "no key"
         assert not att.passing
         assert not att.have_key
 
-    def test_tampered_body_is_badsig(self, alice: Dev) -> None:
-        msg = series_msgs(alice, 'emb', count=1, cover=False)[0]
-        raw = msg.as_bytes(policy=b4.emlpolicy).replace(b'bar1_emb', b'evil_emb')
-        (att,) = b4.LoreMessage(parse(raw)).attestors
-        assert att.tofu_pk is None
-        assert att.have_key and not att.passing
-
-    def test_wrong_embedded_key_is_badsig(self, alice: Dev, alice2: Dev) -> None:
-        msg = series_msgs(alice, 'emb', count=1, cover=False)[0]
-        raw = msg.as_bytes(policy=b4.emlpolicy).replace(
-            alice.pk.encode(), alice2.pk.encode()
-        )
+    @pytest.mark.parametrize(
+        'tamper',
+        [
+            pytest.param('body', id='tampered-body'),
+            pytest.param('key', id='wrong-embedded-key'),
+        ],
+    )
+    def test_broken_signature_is_badsig(
+        self, alice: Dev, alice2: Dev, tamper: str
+    ) -> None:
+        """A changed body, or a different key in X-Developer-Key, fails
+        the embedded-key check: it is a bad signature, never a TOFU key."""
+        msg = signed_series(alice, 'emb', count=1, cover=False)[0]
+        raw = msg.as_bytes(policy=b4.emlpolicy)
+        if tamper == 'body':
+            raw = raw.replace(b'bar1_emb', b'evil_emb')
+        else:
+            raw = raw.replace(alice.pk.encode(), alice2.pk.encode())
         (att,) = b4.LoreMessage(parse(raw)).attestors
         assert att.tofu_pk is None
         assert att.have_key and not att.passing
 
     def test_missing_key_header_stays_nokey(self, alice: Dev) -> None:
-        msg = series_msgs(alice, 'emb', count=1, cover=False)[0]
+        msg = signed_series(alice, 'emb', count=1, cover=False)[0]
         del msg['X-Developer-Key']
         lmsg = load(msg)
         (att,) = lmsg.attestors
@@ -270,7 +276,7 @@ class TestEmbeddedKey:
         self, alice: Dev, mallory: Dev
     ) -> None:
         # Mallory signs as Alice, but sends from her own address
-        msgs = series_msgs(mallory, 'mis', count=1, cover=False, unsigned=[1])
+        msgs = signed_series(mallory, 'mis', count=1, cover=False, unsigned=[1])
         msgs = [mallory.sign(msgs[0], identity=alice.email)]
         lser = get_series(msgs)
         assert series_statuses(lser) == ['nokey']
@@ -280,13 +286,13 @@ class TestEmbeddedKey:
         self, monkeypatch: pytest.MonkeyPatch, alice: Dev
     ) -> None:
         monkeypatch.setitem(b4.MAIN_CONFIG, 'attestation-tofu', 'no')
-        lser = get_series(series_msgs(alice, 'off'))
+        lser = get_series(signed_series(alice, 'off'))
         assert series_statuses(lser) == ['nokey', 'nokey']
         assert key_rows(alice.email) == {}
 
     def test_status_without_tofu_flag_is_nokey(self, alice: Dev) -> None:
         """Readers that did not ask for TOFU, like the review TUI, see "no key"."""
-        lser = get_series(series_msgs(alice, 'flag'))
+        lser = get_series(signed_series(alice, 'flag'))
         tofu.record_series(lser)
         lmsg = lser.patches[1]
         assert lmsg is not None
@@ -294,7 +300,7 @@ class TestEmbeddedKey:
         assert [att['status'] for att in atts] == ['nokey']
 
     def test_trimmed_signature_trims_body(self, alice: Dev) -> None:
-        msg = series_msgs(alice, 'trim', count=1, cover=False)[0]
+        msg = signed_series(alice, 'trim', count=1, cover=False)[0]
         raw = msg.as_bytes(policy=b4.emlpolicy) + b'\nAppended junk\n'
         lmsg = b4.LoreMessage(parse(raw))
         (att,) = lmsg.attestors
@@ -313,7 +319,7 @@ class TestEmbeddedKey:
             return real_validate(self, *args, **kwargs)
 
         monkeypatch.setattr(patatt.PatattMessage, 'validate', counting)
-        msg = series_msgs(alice, 'mem', count=1, cover=False)[0]
+        msg = signed_series(alice, 'mem', count=1, cover=False)[0]
         assert load(msg).attestors[0].tofu_pk == alice.pk
         first = calls
         assert load(msg).attestors[0].tofu_pk == alice.pk
@@ -323,99 +329,101 @@ class TestEmbeddedKey:
 
 class TestPinAndCount:
     def test_first_series_pins(self, alice: Dev) -> None:
-        lser = get_series(series_msgs(alice, 's1'))
+        lser = get_series(signed_series(alice, 's1'))
         assert series_statuses(lser) == ['tofu-new', 'tofu-new']
         assert key_rows(alice.email) == {alice.pk: 'trusted'}
 
-    def test_second_revision_counts(self, alice: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
-        lser = get_series(series_msgs(alice, 's2', revision=2))
-        assert series_statuses(lser) == ['tofu', 'tofu']
-        lmsg = lser.patches[1]
-        assert lmsg is not None
-        assert tofu_info(lmsg)['tofu']['count'] == 1
-
     def test_same_revision_twice_counts_once(self, alice: Dev) -> None:
         for _ in range(3):
-            lser = get_series(series_msgs(alice, 's1'))
+            lser = get_series(signed_series(alice, 's1'))
             assert series_statuses(lser) == ['tofu-new', 'tofu-new']
-        lser = get_series(series_msgs(alice, 's2', revision=2))
+        lser = get_series(signed_series(alice, 's2', revision=2))
         series_statuses(lser)
         lmsg = lser.patches[1]
         assert lmsg is not None
         assert tofu_info(lmsg)['tofu']['count'] == 1
 
-    def test_series_without_cover_letter(self, alice: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1', cover=False)))
-        lser = get_series(series_msgs(alice, 's2', cover=False, revision=2))
-        assert series_statuses(lser) == ['tofu', 'tofu']
-
     @pytest.mark.parametrize(
-        'kwargs',
+        'first,second,expected',
         [
-            pytest.param({'skip': [2]}, id='incomplete'),
-            pytest.param({'unsigned': [2]}, id='unsigned-patch'),
+            pytest.param({}, {}, 'tofu', id='second-revision-counts'),
+            pytest.param(
+                {'cover': False}, {'cover': False}, 'tofu', id='without-cover-letter'
+            ),
+            # The cover letter carries no code, so leaving it unsigned is fine
+            pytest.param({'unsigned': [0]}, {}, 'tofu', id='unsigned-cover-letter'),
+            # A series that is incomplete or not signed throughout pins the
+            # key, but adds no trust
+            pytest.param({'skip': [2]}, {}, 'tofu-new', id='incomplete'),
+            pytest.param({'unsigned': [2]}, {}, 'tofu-new', id='unsigned-patch'),
         ],
     )
-    def test_series_pins_but_does_not_count(
-        self, alice: Dev, kwargs: Dict[str, Any]
+    def test_first_revision_counts_for_the_next(
+        self,
+        alice: Dev,
+        first: Dict[str, Any],
+        second: Dict[str, Any],
+        expected: str,
     ) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1', **kwargs)))
+        """A whole, fully signed series earns its key one series of trust,
+        which the next revision shows; anything less only pins the key."""
+        first_statuses = series_statuses(
+            get_series(signed_series(alice, 's1', **first))
+        )
+        assert set(first_statuses) == {'tofu-new'}
         assert key_rows(alice.email) == {alice.pk: 'trusted'}
-        lser = get_series(series_msgs(alice, 's2', revision=2))
-        # The first series added no trust
-        assert series_statuses(lser) == ['tofu-new', 'tofu-new']
-
-    def test_unsigned_cover_letter_still_counts(self, alice: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1', unsigned=[0])))
-        lser = get_series(series_msgs(alice, 's2', revision=2))
-        assert series_statuses(lser) == ['tofu', 'tofu']
+        lser = get_series(signed_series(alice, 's2', revision=2, **second))
+        assert series_statuses(lser) == [expected, expected]
+        if expected == 'tofu':
+            lmsg = lser.patches[1]
+            assert lmsg is not None
+            assert tofu_info(lmsg)['tofu']['count'] == 1
 
     def test_cover_letter_with_other_key_does_not_count(
         self, alice: Dev, alice2: Dev
     ) -> None:
-        lser = get_series(series_msgs(alice, 's1', signers={0: alice2}))
+        lser = get_series(signed_series(alice, 's1', signers={0: alice2}))
         tofu.record_series(lser)
         # The cover letter came first, so its key was pinned
         assert key_rows(alice.email) == {alice2.pk: 'trusted', alice.pk: 'pending'}
         assert series_statuses(lser) == ['tofu-changed', 'tofu-changed']
-        lser = get_series(series_msgs(alice2, 's2', revision=2))
+        lser = get_series(signed_series(alice2, 's2', revision=2))
         assert series_statuses(lser) == ['tofu-new', 'tofu-new']
 
     def test_same_key_new_address_is_new_identity(
         self, tmp_path: pathlib.Path, alice: Dev
     ) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
+        series_statuses(get_series(signed_series(alice, 's1')))
         work = Dev(tmp_path, 'alice@corp.example.com', 'alice')
         work.keyfile = alice.keyfile
         work.pk = alice.pk
-        lser = get_series(series_msgs(work, 's2'))
+        lser = get_series(signed_series(work, 's2'))
         assert series_statuses(lser) == ['tofu-new', 'tofu-new']
         assert tofu.print_warnings([m for m in lser.patches if m]) == []
 
 
 class TestKeyChange:
     def test_new_key_is_changed_and_pending(self, alice: Dev, alice2: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
-        lser = get_series(series_msgs(alice2, 's2', revision=2))
+        series_statuses(get_series(signed_series(alice, 's1')))
+        lser = get_series(signed_series(alice2, 's2', revision=2))
         assert series_statuses(lser) == ['tofu-changed', 'tofu-changed']
         assert key_rows(alice.email) == {alice.pk: 'trusted', alice2.pk: 'pending'}
         # The pending key keeps collecting evidence, but no trust
-        lser = get_series(series_msgs(alice2, 's3', revision=3))
+        lser = get_series(signed_series(alice2, 's3', revision=3))
         assert series_statuses(lser) == ['tofu-changed', 'tofu-changed']
 
     def test_two_keys_in_one_series(self, alice: Dev, alice2: Dev) -> None:
-        lser = get_series(series_msgs(alice, 's1', signers={2: alice2}))
+        lser = get_series(signed_series(alice, 's1', signers={2: alice2}))
         assert series_statuses(lser) == ['tofu-new', 'tofu-changed']
-        lser = get_series(series_msgs(alice, 's2', revision=2))
+        lser = get_series(signed_series(alice, 's2', revision=2))
         # The mixed series did not count
         assert series_statuses(lser) == ['tofu-new', 'tofu-new']
 
     def test_warning_is_printed_once(
         self, caplog: pytest.LogCaptureFixture, alice: Dev, alice2: Dev
     ) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
-        lser = get_series(series_msgs(alice2, 's2', revision=2))
+        series_statuses(get_series(signed_series(alice, 's1')))
+        lser = get_series(signed_series(alice2, 's2', revision=2))
         tofu.record_series(lser)
         members = [m for m in lser.patches if m]
         with caplog.at_level(logging.CRITICAL, logger='b4'):
@@ -431,8 +439,8 @@ class TestKeyChange:
         self, alice: Dev, alice2: Dev
     ) -> None:
         sers = [
-            get_series(series_msgs(alice, 's1')),
-            get_series(series_msgs(alice2, 's2')),
+            get_series(signed_series(alice, 's1')),
+            get_series(signed_series(alice2, 's2')),
         ]
         # Check the signatures first, so the threads only race on the store
         for lser in sers:
@@ -459,19 +467,19 @@ class TestFollowups:
         assert lmsg.reply
         assert statuses(lmsg) == ['nokey']
         # Even next to an unsigned series, a follow-up is not a series member
-        msgs = series_msgs(alice, 's1', unsigned=[0, 1, 2])
+        msgs = signed_series(alice, 's1', unsigned=[0, 1, 2])
         msgs.append(followup_msg(alice, 'fu2', 's1-1@example.com'))
         tofu.record_series(get_series(msgs))
         assert key_rows(alice.email) == {}
 
     def test_followup_with_trusted_key(self, alice: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
+        series_statuses(get_series(signed_series(alice, 's1')))
         lmsg = load(followup_msg(alice, 'fu', 's1-1@example.com'))
         assert statuses(lmsg) == ['tofu']
         assert tofu_info(lmsg)['tofu']['count'] == 1
 
     def test_followups_do_not_count(self, alice: Dev) -> None:
-        msgs = series_msgs(alice, 's1')
+        msgs = signed_series(alice, 's1')
         msgs.append(followup_msg(alice, 'fu', 's1-1@example.com'))
         lser = get_series(msgs)
         series_statuses(lser)
@@ -487,7 +495,7 @@ class TestFollowups:
         ]
 
     def test_followup_with_other_key_is_changed(self, alice: Dev, alice2: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
+        series_statuses(get_series(signed_series(alice, 's1')))
         lmsg = load(followup_msg(alice2, 'fu', 's1-1@example.com'))
         assert statuses(lmsg) == ['tofu-changed']
         # Checking it changed nothing
@@ -495,19 +503,21 @@ class TestFollowups:
 
 
 class TestKeyring:
+    @pytest.mark.parametrize(
+        'selector',
+        [
+            pytest.param('default', id='same-selector'),
+            # patatt looks up keys by selector, but the key is what counts
+            pytest.param('20211009', id='other-selector'),
+        ],
+    )
     def test_keyring_key_is_never_tofu(
-        self, tofu_env: pathlib.Path, alice: Dev
+        self, tofu_env: pathlib.Path, alice: Dev, selector: str
     ) -> None:
-        install_key(tofu_env, alice)
-        lser = get_series(series_msgs(alice, 's1'))
-        assert series_statuses(lser) == ['signed', 'signed']
-        assert key_rows(alice.email) == {}
-
-    def test_same_key_under_other_selector_is_signed(
-        self, tofu_env: pathlib.Path, alice: Dev
-    ) -> None:
-        install_key(tofu_env, alice, selector='20211009')
-        lser = get_series(series_msgs(alice, 's1'))
+        """A key the keyring already has is a plain good signature, under
+        any selector, and nothing is pinned for it."""
+        install_key(tofu_env, alice, selector=selector)
+        lser = get_series(signed_series(alice, 's1'))
         assert series_statuses(lser) == ['signed', 'signed']
         assert key_rows(alice.email) == {}
 
@@ -519,7 +529,7 @@ class TestKeyring:
         alice2: Dev,
     ) -> None:
         install_key(tofu_env, alice, selector='20211009')
-        lser = get_series(series_msgs(alice2, 's1'))
+        lser = get_series(signed_series(alice2, 's1'))
         assert series_statuses(lser) == ['tofu-changed', 'tofu-changed']
         # Nothing is pinned for an identity the keyring covers
         assert key_rows(alice.email) == {}
@@ -544,7 +554,7 @@ class TestKeyring:
         # Keep only the committed copy
         (keyring / 'ed25519' / 'example.org' / 'alice' / '20211009').unlink()
         monkeypatch.setitem(b4.MAIN_CONFIG, 'keyringsrc', [f'ref:{gitdir}::.keys'])
-        lser = get_series(series_msgs(alice2, 's1'))
+        lser = get_series(signed_series(alice2, 's1'))
         assert series_statuses(lser) == ['tofu-changed', 'tofu-changed']
         assert tofu.keyring_keys(alice.email, [f'ref:{gitdir}::.keys']) == [alice.pk]
 
@@ -556,8 +566,8 @@ class TestStatusesAndPolicies:
     def test_changed_key(
         self, alice: Dev, alice2: Dev, policy: str, critical: bool
     ) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
-        lmsg = load(series_msgs(alice2, 's2', count=1, cover=False)[0])
+        series_statuses(get_series(signed_series(alice, 's1')))
+        lmsg = load(signed_series(alice2, 's2', count=1, cover=False)[0])
         atts, passing, crit = lmsg.get_attestation_status(policy, tofu=True)
         assert [a['status'] for a in atts] == ['tofu-changed']
         assert not passing
@@ -565,7 +575,7 @@ class TestStatusesAndPolicies:
 
     @pytest.mark.parametrize('policy', ['softfail', 'hardfail'])
     def test_new_key_is_never_critical(self, alice: Dev, policy: str) -> None:
-        lmsg = load(series_msgs(alice, 's1', count=1, cover=False)[0])
+        lmsg = load(signed_series(alice, 's1', count=1, cover=False)[0])
         atts, passing, crit = lmsg.get_attestation_status(policy, tofu=True)
         assert [a['status'] for a in atts] == ['tofu-new']
         # Anyone can make up a key, so a first sighting is neutral like
@@ -574,7 +584,7 @@ class TestStatusesAndPolicies:
         assert not passing and not crit
 
     def test_new_key_does_not_rescue_failing_dkim(self, alice: Dev) -> None:
-        lmsg = load(series_msgs(alice, 's1', count=1, cover=False)[0])
+        lmsg = load(signed_series(alice, 's1', count=1, cover=False)[0])
         # A DKIM signature that failed, next to the first-seen key
         dkim = b4.LoreAttestorDKIM(False, 'example.org', None, ['bad dkim'])
         lmsg.attestors.append(dkim)
@@ -588,7 +598,7 @@ class TestStatusesAndPolicies:
     def test_rejected_key_takes_effect_at_once(
         self, alice: Dev, policy: str, critical: bool
     ) -> None:
-        lser = get_series(series_msgs(alice, 's1'))
+        lser = get_series(signed_series(alice, 's1'))
         assert series_statuses(lser) == ['tofu-new', 'tofu-new']
         set_key_status(alice.email, alice.pk, 'rejected')
         lmsg = lser.patches[1]
@@ -600,7 +610,7 @@ class TestStatusesAndPolicies:
     def test_retired_key_history(
         self, monkeypatch: pytest.MonkeyPatch, alice: Dev
     ) -> None:
-        old = get_series(series_msgs(alice, 's1'))
+        old = get_series(signed_series(alice, 's1'))
         series_statuses(old)
         set_key_status(alice.email, alice.pk, 'retired')
         # A message we saw before the key was retired is known history
@@ -611,7 +621,7 @@ class TestStatusesAndPolicies:
         # A new message with the old key is not, even when its t= says
         # it was signed long ago
         monkeypatch.setattr('patatt.time.time', lambda: 1_000_000_000.0)
-        new = load(series_msgs(alice, 's2', count=1, cover=False)[0])
+        new = load(signed_series(alice, 's2', count=1, cover=False)[0])
         atts, passing, crit = new.get_attestation_status('hardfail', tofu=True)
         assert [a['status'] for a in atts] == ['tofu-retired']
         assert not passing and not crit
@@ -621,24 +631,24 @@ class TestStatusesAndPolicies:
     ) -> None:
         # Signed a year after the Date: header
         monkeypatch.setattr('patatt.time.time', lambda: 1_806_000_000.0)
-        lmsg = load(series_msgs(alice, 's1', count=1, cover=False)[0])
+        lmsg = load(signed_series(alice, 's1', count=1, cover=False)[0])
         atts, _passing, _crit = lmsg.get_attestation_status(
             'softfail', maxdays=30, tofu=True
         )
         assert [a['status'] for a in atts] == ['badsig']
 
     def test_trailers(self, alice: Dev, alice2: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
-        lmsg = load(series_msgs(alice, 's1', count=1, cover=False)[0])
+        series_statuses(get_series(signed_series(alice, 's1')))
+        lmsg = load(signed_series(alice, 's1', count=1, cover=False)[0])
         _mark, trailers, _crit = lmsg.get_attestation_trailers('softfail')
         assert trailers == [f'? Signed: ed25519/{alice.email} (TOFU: new key)']
-        series_statuses(get_series(series_msgs(alice, 's2', revision=2)))
-        series_statuses(get_series(series_msgs(alice, 's3', revision=3)))
-        lmsg = load(series_msgs(alice, 's4', count=1, cover=False)[0])
+        series_statuses(get_series(signed_series(alice, 's2', revision=2)))
+        series_statuses(get_series(signed_series(alice, 's3', revision=3)))
+        lmsg = load(signed_series(alice, 's4', count=1, cover=False)[0])
         mark, trailers, _crit = lmsg.get_attestation_trailers('softfail')
         assert mark == 'v'
         assert trailers == [f'v Signed: ed25519/{alice.email} (TOFU: 3 series)']
-        lmsg = load(series_msgs(alice2, 's5', count=1, cover=False)[0])
+        lmsg = load(signed_series(alice2, 's5', count=1, cover=False)[0])
         mark, trailers, _crit = lmsg.get_attestation_trailers('softfail')
         assert mark == 'x'
         assert trailers == [f'x KEY CHANGED: ed25519/{alice.email}']
@@ -648,7 +658,7 @@ class TestAmReady:
     """b4 am / b4 shazam: record, warn, and stop under hardfail."""
 
     def test_first_series(self, caplog: pytest.LogCaptureFixture, alice: Dev) -> None:
-        lser = get_series(series_msgs(alice, 's1'))
+        lser = get_series(signed_series(alice, 's1'))
         with caplog.at_level(logging.INFO, logger='b4'):
             assert len(lser.get_am_ready()) == 2
         assert f'? Signed: ed25519/{alice.email} (TOFU: new key)' in caplog.text
@@ -657,8 +667,8 @@ class TestAmReady:
     def test_changed_key_softfail_warns(
         self, caplog: pytest.LogCaptureFixture, alice: Dev, alice2: Dev
     ) -> None:
-        get_series(series_msgs(alice, 's1')).get_am_ready()
-        lser = get_series(series_msgs(alice2, 's2', revision=2))
+        get_series(signed_series(alice, 's1')).get_am_ready()
+        lser = get_series(signed_series(alice2, 's2', revision=2))
         with caplog.at_level(logging.INFO, logger='b4'):
             assert len(lser.get_am_ready()) == 2
         assert f'KEY CHANGED: {alice.email}' in caplog.text
@@ -667,18 +677,18 @@ class TestAmReady:
     def test_changed_key_hardfail_exits(
         self, monkeypatch: pytest.MonkeyPatch, alice: Dev, alice2: Dev
     ) -> None:
-        get_series(series_msgs(alice, 's1')).get_am_ready()
+        get_series(signed_series(alice, 's1')).get_am_ready()
         monkeypatch.setitem(b4.MAIN_CONFIG, 'attestation-policy', 'hardfail')
-        lser = get_series(series_msgs(alice2, 's2', revision=2))
+        lser = get_series(signed_series(alice2, 's2', revision=2))
         with pytest.raises(SystemExit):
             lser.get_am_ready()
 
     def test_followup_with_changed_key_hardfail_exits(
         self, monkeypatch: pytest.MonkeyPatch, alice: Dev, alice2: Dev, mallory: Dev
     ) -> None:
-        get_series(series_msgs(alice, 's0')).get_am_ready()
+        get_series(signed_series(alice, 's0')).get_am_ready()
         monkeypatch.setitem(b4.MAIN_CONFIG, 'attestation-policy', 'hardfail')
-        msgs = series_msgs(mallory, 's1', unsigned=[0, 1, 2])
+        msgs = signed_series(mallory, 's1', unsigned=[0, 1, 2])
         msgs.append(followup_msg(alice2, 'fu', 's1-1@example.com'))
         with pytest.raises(SystemExit):
             get_series(msgs).get_am_ready()
@@ -686,9 +696,9 @@ class TestAmReady:
     def test_followup_with_trusted_key_hardfail_passes(
         self, monkeypatch: pytest.MonkeyPatch, alice: Dev, mallory: Dev
     ) -> None:
-        get_series(series_msgs(alice, 's0')).get_am_ready()
+        get_series(signed_series(alice, 's0')).get_am_ready()
         monkeypatch.setitem(b4.MAIN_CONFIG, 'attestation-policy', 'hardfail')
-        msgs = series_msgs(mallory, 's1', unsigned=[0, 1, 2])
+        msgs = signed_series(mallory, 's1', unsigned=[0, 1, 2])
         msgs.append(followup_msg(alice, 'fu', 's1-1@example.com'))
         lser = get_series(msgs)
         # Unsigned patches are "no key", which hardfail tolerates
@@ -698,7 +708,7 @@ class TestAmReady:
 
 def latest_status(dev: Dev, tag: str) -> str:
     """The status of a new single patch from *dev*, not recorded."""
-    (status,) = statuses(load(series_msgs(dev, tag, count=1, cover=False)[0]))
+    (status,) = statuses(load(signed_series(dev, tag, count=1, cover=False)[0]))
     return status
 
 
@@ -706,20 +716,20 @@ class TestReconcile:
     """The tofu.py helpers behind the b4 kr subcommands."""
 
     def test_accept_add_trusts_both(self, alice: Dev, alice2: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
-        series_statuses(get_series(series_msgs(alice2, 's2', revision=2)))
+        series_statuses(get_series(signed_series(alice, 's1')))
+        series_statuses(get_series(signed_series(alice2, 's2', revision=2)))
         assert key_rows(alice.email) == {alice.pk: 'trusted', alice2.pk: 'pending'}
         assert tofu.accept_key(alice.email, alice2.pk, replace=False) == []
         assert key_rows(alice.email) == {alice.pk: 'trusted', alice2.pk: 'trusted'}
         assert latest_status(alice, 's3') == 'tofu'
         # The series signed while the key was pending counts now
-        info = tofu_info(load(series_msgs(alice2, 's4', count=1, cover=False)[0]))
+        info = tofu_info(load(signed_series(alice2, 's4', count=1, cover=False)[0]))
         assert info['status'] == 'tofu' and info['tofu']['count'] == 1
 
     def test_accept_replace_retires_old_key(self, alice: Dev, alice2: Dev) -> None:
-        old = get_series(series_msgs(alice, 's1'))
+        old = get_series(signed_series(alice, 's1'))
         series_statuses(old)
-        series_statuses(get_series(series_msgs(alice2, 's2', revision=2)))
+        series_statuses(get_series(signed_series(alice2, 's2', revision=2)))
         assert tofu.accept_key(alice.email, alice2.pk, replace=True) == [alice.pk]
         assert key_rows(alice.email) == {alice.pk: 'retired', alice2.pk: 'trusted'}
         # What we saw before the change is still history
@@ -730,8 +740,8 @@ class TestReconcile:
         assert latest_status(alice, 's3') == 'tofu-retired'
 
     def test_reject_pending_key(self, alice: Dev, alice2: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
-        series_statuses(get_series(series_msgs(alice2, 's2', revision=2)))
+        series_statuses(get_series(signed_series(alice, 's1')))
+        series_statuses(get_series(signed_series(alice2, 's2', revision=2)))
         tofu.reject_key(alice.email, alice2.pk)
         assert key_rows(alice.email) == {alice.pk: 'trusted', alice2.pk: 'rejected'}
         assert latest_status(alice2, 's3') == 'tofu-rejected'
@@ -740,7 +750,7 @@ class TestReconcile:
     def test_accept_key_never_seen_pins_by_hand(self, alice: Dev) -> None:
         tofu.accept_key(alice.email.upper(), alice.pk, replace=False)
         assert tofu.key_history(alice.email)[0]['origin'] == 'manual'
-        lser = get_series(series_msgs(alice, 's1'))
+        lser = get_series(signed_series(alice, 's1'))
         assert series_statuses(lser) == ['tofu-new', 'tofu-new']
         assert key_rows(alice.email) == {alice.pk: 'trusted'}
 
@@ -749,20 +759,20 @@ class TestReconcile:
         assert latest_status(alice, 's1') == 'tofu-rejected'
 
     def test_forget_pins_again(self, alice: Dev, alice2: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
+        series_statuses(get_series(signed_series(alice, 's1')))
         assert tofu.forget_identity(alice.email) == (1, 3)
         assert tofu.identities() == []
-        series_statuses(get_series(series_msgs(alice2, 's2')))
+        series_statuses(get_series(signed_series(alice2, 's2')))
         assert key_rows(alice.email) == {alice2.pk: 'trusted'}
 
     def test_forget_leaves_other_identities(self, alice: Dev, mallory: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
-        series_statuses(get_series(series_msgs(mallory, 's2')))
+        series_statuses(get_series(signed_series(alice, 's1')))
+        series_statuses(get_series(signed_series(mallory, 's2')))
         tofu.forget_identity(alice.email)
         assert tofu.identities() == [mallory.email]
 
     def test_promote_moves_key_to_keyring(self, alice: Dev, alice2: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
+        series_statuses(get_series(signed_series(alice, 's1')))
         path = tofu.promote_key(alice.email, alice.pk)
         assert path == tofu.promote_path(alice.email)
         assert path.read_text() == alice.pk + '\n'
@@ -793,7 +803,7 @@ class TestReconcile:
         assert key_rows(alice.email) == {}
 
     def test_resolve_pk(self, alice: Dev, alice2: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
+        series_statuses(get_series(signed_series(alice, 's1')))
         assert tofu.resolve_pk(alice.email, alice.pk[:10]) == alice.pk
         assert tofu.resolve_pk(alice.email, tofu.short_key(alice.pk)[:13]) == alice.pk
         # A full key we have never seen is taken as it is
@@ -815,9 +825,9 @@ class TestReconcile:
             tofu.resolve_pk(alice.email, 'AAAA')
 
     def test_recent_series(self, alice: Dev) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
-        series_statuses(get_series(series_msgs(alice, 's2', revision=2)))
-        series_statuses(get_series(series_msgs(alice, 's3', cover=False)))
+        series_statuses(get_series(signed_series(alice, 's1')))
+        series_statuses(get_series(signed_series(alice, 's2', revision=2)))
+        series_statuses(get_series(signed_series(alice, 's3', cover=False)))
         recent = tofu.recent_series(alice.email, limit=2)
         assert list(recent) == [alice.pk]
         assert [s['series_key'] for s in recent[alice.pk]] == [
@@ -893,8 +903,8 @@ class TestKrCli:
     ) -> None:
         assert kr('list') == 0
         assert 'No keys trusted on first use yet.' in caplog.text
-        series_statuses(get_series(series_msgs(alice, 's1')))
-        series_statuses(get_series(series_msgs(alice2, 's2', revision=2)))
+        series_statuses(get_series(signed_series(alice, 's1')))
+        series_statuses(get_series(signed_series(alice2, 's2', revision=2)))
         caplog.clear()
         assert kr('list') == 0
         assert alice.email in caplog.text
@@ -912,9 +922,9 @@ class TestKrCli:
     def test_show(
         self, caplog: pytest.LogCaptureFixture, alice: Dev, alice2: Dev
     ) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
+        series_statuses(get_series(signed_series(alice, 's1')))
         # Patch 2/2 is missing, so this revision does not count
-        series_statuses(get_series(series_msgs(alice2, 's2', revision=2, skip=[2])))
+        series_statuses(get_series(signed_series(alice2, 's2', revision=2, skip=[2])))
         assert kr('show', alice.email.upper()) == 0
         assert f'Key: {alice.pk}' in caplog.text
         assert 'Status: pending (tofu)' in caplog.text
@@ -930,8 +940,8 @@ class TestKrCli:
     def test_accept_needs_mode(
         self, caplog: pytest.LogCaptureFixture, alice: Dev, alice2: Dev
     ) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
-        series_statuses(get_series(series_msgs(alice2, 's2', revision=2)))
+        series_statuses(get_series(signed_series(alice, 's1')))
+        series_statuses(get_series(signed_series(alice2, 's2', revision=2)))
         assert kr('accept', alice.email, alice2.pk[:10]) == 1
         assert 'Use --add to trust both' in caplog.text
         assert key_rows(alice.email)[alice2.pk] == 'pending'
@@ -963,7 +973,7 @@ class TestKrCli:
     def test_reject_last_trusted_key(
         self, caplog: pytest.LogCaptureFixture, alice: Dev
     ) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
+        series_statuses(get_series(signed_series(alice, 's1')))
         assert kr('reject', alice.email, alice.pk[:10]) == 0
         assert 'No trusted key is left' in caplog.text
         assert key_rows(alice.email) == {alice.pk: 'rejected'}
@@ -977,7 +987,7 @@ class TestKrCli:
         answer: str,
         forgotten: bool,
     ) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
+        series_statuses(get_series(signed_series(alice, 's1')))
         monkeypatch.setattr('builtins.input', lambda _prompt: answer)
         assert kr('forget', alice.email) == 0
         assert (key_rows(alice.email) == {}) is forgotten
@@ -987,7 +997,7 @@ class TestKrCli:
     def test_promote_default_key(
         self, caplog: pytest.LogCaptureFixture, alice: Dev, alice2: Dev
     ) -> None:
-        series_statuses(get_series(series_msgs(alice, 's1')))
+        series_statuses(get_series(signed_series(alice, 's1')))
         assert kr('promote', alice.email) == 0
         assert tofu.promote_path(alice.email).read_text() == alice.pk + '\n'
         tofu.accept_key(alice.email, alice2.pk, replace=False)
@@ -1011,8 +1021,8 @@ class TestKrCli:
         mallory: Dev,
         legacy: bool,
     ) -> None:
-        series_statuses(get_series(series_msgs(alice, 's0')))
-        msgs = series_msgs(alice, 's1', count=1)
+        series_statuses(get_series(signed_series(alice, 's0')))
+        msgs = signed_series(alice, 's1', count=1)
         msgs.append(followup_msg(mallory, 'fu', 's1-1@example.com'))
         mbox = tmp_path / 'thread.mbox'
         mbox.write_bytes(
@@ -1055,7 +1065,7 @@ class TestStoredResults:
     """The review database keeps "nokey", the TOFU status is worked out live."""
 
     def test_check_records_and_stores_nokey(self, alice: Dev) -> None:
-        row = stored(get_series(series_msgs(alice, 's1')))
+        row = stored(get_series(signed_series(alice, 's1')))
         assert row[0] == f'nokey:{ALICE}'
         # Checking a series records it, there is no separate step
         assert key_rows(alice.email) == {alice.pk: 'trusted'}
@@ -1064,8 +1074,8 @@ class TestStoredResults:
         assert details[ALICE]['pk'] == alice.pk
 
     def test_next_revision_makes_both_trusted(self, alice: Dev) -> None:
-        v1 = stored(get_series(series_msgs(alice, 's1')))
-        v2 = stored(get_series(series_msgs(alice, 's2', revision=2)))
+        v1 = stored(get_series(signed_series(alice, 's1')))
+        v2 = stored(get_series(signed_series(alice, 's2', revision=2)))
         # Each revision counts the other one
         assert [live(row)[0] for row in (v1, v2)] == [f'tofu:{ALICE}'] * 2
         assert live(v1)[1][ALICE]['count'] == 1
@@ -1082,8 +1092,8 @@ class TestStoredResults:
     def test_decision_takes_effect_without_a_check(
         self, alice: Dev, alice2: Dev, decision: str, expected: str
     ) -> None:
-        stored(get_series(series_msgs(alice, 's1')))
-        row = stored(get_series(series_msgs(alice2, 's2', revision=2)))
+        stored(get_series(signed_series(alice, 's1')))
+        row = stored(get_series(signed_series(alice2, 's2', revision=2)))
         assert row[0] == f'nokey:{ALICE}'
         att, details = live(row)
         assert att == f'tofu-changed:{ALICE}'
@@ -1095,20 +1105,20 @@ class TestStoredResults:
         assert live(row)[0] == f'{expected}:{ALICE}'
 
     def test_replaced_key_keeps_its_history(self, alice: Dev, alice2: Dev) -> None:
-        old = stored(get_series(series_msgs(alice, 's1')))
-        stored(get_series(series_msgs(alice2, 's2', revision=2)))
+        old = stored(get_series(signed_series(alice, 's1')))
+        stored(get_series(signed_series(alice2, 's2', revision=2)))
         tofu.accept_key(alice.email, alice2.pk, replace=True)
         att, details = live(old)
         assert att == f'tofu:{ALICE}'
         assert details[ALICE]['retired']
 
     def test_worst_key_wins(self, alice: Dev, alice2: Dev) -> None:
-        stored(get_series(series_msgs(alice, 's0')))
-        row = stored(get_series(series_msgs(alice, 's1', signers={2: alice2})))
+        stored(get_series(signed_series(alice, 's0')))
+        row = stored(get_series(signed_series(alice, 's1', signers={2: alice2})))
         assert live(row)[0] == f'tofu-changed:{ALICE}'
 
     def test_other_entries_are_kept(self, alice: Dev) -> None:
-        att, msgids = stored(get_series(series_msgs(alice, 's1')))
+        att, msgids = stored(get_series(signed_series(alice, 's1')))
         row = (f'{att};signed:DKIM/example.org;nokey:openpgp/bob@example.com', msgids)
         assert live(row)[0] == (
             f'nokey:openpgp/bob@example.com;signed:DKIM/example.org;tofu-new:{ALICE}'
@@ -1118,7 +1128,7 @@ class TestStoredResults:
         self, tofu_env: pathlib.Path, alice: Dev, alice2: Dev
     ) -> None:
         install_key(tofu_env, alice, selector='20211009')
-        row = stored(get_series(series_msgs(alice2, 's1')))
+        row = stored(get_series(signed_series(alice2, 's1')))
         assert row[0] == f'tofu-changed:{ALICE}'
         assert live(row) == (row[0], {})
 
@@ -1128,7 +1138,7 @@ class TestStoredResults:
     def test_stays_nokey(
         self, monkeypatch: pytest.MonkeyPatch, alice: Dev, case: str
     ) -> None:
-        att, msgids = stored(get_series(series_msgs(alice, 's1')))
+        att, msgids = stored(get_series(signed_series(alice, 's1')))
         if case == 'unknown-messages':
             msgids = ['other@example.com']
         elif case == 'disabled':
@@ -1143,7 +1153,7 @@ class TestStoredResults:
         self, monkeypatch: pytest.MonkeyPatch, alice: Dev
     ) -> None:
         rows = [
-            stored(get_series(series_msgs(alice, f's{num}', revision=num)))
+            stored(get_series(signed_series(alice, f's{num}', revision=num)))
             for num in range(1, 4)
         ]
         calls: List[int] = list()
@@ -1190,8 +1200,8 @@ class TestTrackedSeries:
     def test_get_all_tracked_series(self, alice: Dev, alice2: Dev) -> None:
         from b4.review import tracking
 
-        track('proj', 'old', get_series(series_msgs(alice, 's1')))
-        track('proj', 'new', get_series(series_msgs(alice2, 's2', revision=2)))
+        track('proj', 'old', get_series(signed_series(alice, 's1')))
+        track('proj', 'new', get_series(signed_series(alice2, 's2', revision=2)))
         rows = {s['change_id']: s for s in tracking.get_all_tracked_series('proj')}
         assert rows['old']['attestation'] == f'tofu-new:{ALICE}'
         assert rows['new']['attestation'] == f'tofu-changed:{ALICE}'
@@ -1220,7 +1230,7 @@ class TestTrackedSeries:
     ) -> None:
         from b4.review import tracking
 
-        track('proj', 'old', get_series(series_msgs(alice, 's1')))
+        track('proj', 'old', get_series(signed_series(alice, 's1')))
 
         def broken(rows: Any) -> Any:
             raise RuntimeError('boom')
@@ -1237,9 +1247,9 @@ class TestTrackedSeries:
         from b4.review_tui._modals import KeyDecisionScreen
         from b4.review_tui._tracking_app import TrackedSeriesItem, TrackingApp
 
-        track('proj', 'old', get_series(series_msgs(alice, 's1')))
-        track('proj', 'v2', get_series(series_msgs(alice, 's2', revision=2)))
-        track('proj', 'new', get_series(series_msgs(alice2, 's3', revision=3)))
+        track('proj', 'old', get_series(signed_series(alice, 's1')))
+        track('proj', 'v2', get_series(signed_series(alice, 's2', revision=2)))
+        track('proj', 'new', get_series(signed_series(alice2, 's3', revision=3)))
 
         def marks(app: TrackingApp) -> Dict[str, str]:
             lv = app.query_one('#tracking-list', ListView)
