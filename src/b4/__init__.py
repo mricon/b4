@@ -8818,18 +8818,23 @@ def get_git_bool(gitbool: str) -> bool:
     raise ValueError('Invalid git boolean value: %s' % gitbool)
 
 
-def mailbox_email_factory(fh: BinaryIO) -> EmailMessage:
-    """Factory function to create EmailMessage objects"""
-    return email.parser.BytesParser(policy=emlpolicy, _class=EmailMessage).parse(fh)
+def get_mailbox_message(
+    box: Union[mailbox.Maildir, mailbox.mbox], key: str
+) -> EmailMessage:
+    """Parse the message stored under *key* in *box* with our policy.
+
+    The mailbox classes build their own compat32 message classes, so the
+    message is parsed from its bytes instead.
+    """
+    return email.parser.BytesParser(policy=emlpolicy, _class=EmailMessage).parsebytes(
+        box.get_bytes(key)
+    )
 
 
 def get_msgs_from_mailbox_or_maildir(mbmd: str) -> List[EmailMessage]:
-    if is_maildir(mbmd):
-        in_mdr = mailbox.Maildir(mbmd, factory=mailbox_email_factory)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
-        return [x[1] for x in in_mdr.items()]  # type: ignore[misc]  # ty: ignore[invalid-explicit-return]
-
-    in_mbx = mailbox.mbox(mbmd, factory=mailbox_email_factory)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
-    return [x[1] for x in in_mbx.items()]  # type: ignore[misc]  # ty: ignore[invalid-explicit-return]
+    box: Union[mailbox.Maildir, mailbox.mbox]
+    box = mailbox.Maildir(mbmd) if is_maildir(mbmd) else mailbox.mbox(mbmd)
+    return [get_mailbox_message(box, key) for key in box.iterkeys()]
 
 
 def get_mailfrom() -> Tuple[str, str]:

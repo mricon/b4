@@ -920,3 +920,68 @@ def test_thanks_record_am_cherrypick(
     (amfile,) = [f for f in os.listdir(datadir) if f.endswith('.am')]
     with open(os.path.join(datadir, amfile), encoding='utf-8') as fh:
         assert json.load(fh)['cherrypick'] is expected
+
+
+def _write_box(path: Path, kind: str, msgs: List[EmailMessage]) -> str:
+    """Save *msgs* to a new Maildir or mbox at *path*."""
+    box = mailbox.Maildir(path) if kind == 'maildir' else mailbox.mbox(path)
+    for msg in msgs:
+        box.add(msg)
+    box.close()
+    return str(path)
+
+
+def _box_bodies(path: str) -> dict[Optional[str], str]:
+    return {
+        b4.LoreMessage.get_clean_msgid(msg): b4.LoreMessage.get_payload(msg)[0]
+        for msg in b4.get_msgs_from_mailbox_or_maildir(path)
+    }
+
+
+@pytest.mark.parametrize('kind', ['maildir', 'mbox'])
+def test_get_msgs_from_mailbox_or_maildir(tmp_path: Path, kind: str) -> None:
+    """Messages come back parsed with b4's policy from either kind of box,
+    because the rest of b4 relies on the policy's header handling."""
+    path = _write_box(
+        tmp_path / 'box', kind, [make_msg('a@x', 'one'), make_msg('b@x', 'two')]
+    )
+
+    msgs = b4.get_msgs_from_mailbox_or_maildir(path)
+
+    assert all(msg.policy is b4.emlpolicy for msg in msgs)
+    assert _box_bodies(path) == {'a@x': 'Hello\n', 'b@x': 'Hello\n'}
+
+
+def test_save_msgs_as_mbox_skips_msgids_already_in_maildir(tmp_path: Path) -> None:
+    """With filterdupes, a message already in the Maildir is not saved twice."""
+    path = _write_box(tmp_path / 'md', 'maildir', [make_msg('a@x', 'one')])
+
+    added = b4.mbox.save_msgs_as_mbox(
+        path, [make_msg('a@x', 'one'), make_msg('b@x', 'two')], filterdupes=True
+    )
+
+    assert added == 1
+    assert set(_box_bodies(path)) == {'a@x', 'b@x'}
+
+
+@pytest.mark.parametrize('kind', ['maildir', 'mbox'])
+def test_refetch_replaces_messages_with_lore_copies(tmp_path: Path, kind: str) -> None:
+    """refetch swaps each saved message for lore's copy of it, and keeps
+    the ones lore does not know."""
+    path = _write_box(
+        tmp_path / 'box',
+        kind,
+        [
+            make_msg('a@x', 'one', body='stale\n'),
+            make_msg('gone@x', 'two', body='kept\n'),
+        ],
+    )
+    fresh = make_msg('a@x', 'one', body='fresh\n')
+
+    def _thread(msgid: str, **_kw: object) -> Optional[List[EmailMessage]]:
+        return [fresh] if msgid == 'a@x' else None
+
+    with mock_patch('b4.get_pi_thread_by_msgid', side_effect=_thread):
+        b4.mbox.refetch(path)
+
+    assert _box_bodies(path) == {'a@x': 'fresh\n', 'gone@x': 'kept\n'}

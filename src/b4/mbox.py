@@ -50,8 +50,9 @@ def save_msgs_as_mbox(
         have_msgids = set()
         added = 0
         if filterdupes:
-            for emsg in mdr:
-                have_msgids.add(b4.LoreMessage.get_clean_msgid(emsg))  # type: ignore[arg-type] # ty:ignore[invalid-argument-type] # this will go away when we update liblore
+            for key in mdr.iterkeys():
+                emsg = b4.get_mailbox_message(mdr, key)
+                have_msgids.add(b4.LoreMessage.get_clean_msgid(emsg))
         for msg in msgs:
             if b4.LoreMessage.get_clean_msgid(msg) not in have_msgids:
                 added += 1
@@ -1014,8 +1015,10 @@ def refetch(dest: str) -> None:
         mbox = mailbox.mbox(dest)
 
     by_msgid: Dict[str, EmailMessage] = dict()
-    for key, msg in mbox.items():
-        msgid = b4.LoreMessage.get_clean_msgid(msg)  # type: ignore[arg-type] # ty:ignore[invalid-argument-type] # this will go away when we update liblore
+    # A snapshot, because the loop rewrites the box as it goes
+    for key in list(mbox.iterkeys()):
+        msg = b4.get_mailbox_message(mbox, key)
+        msgid = b4.LoreMessage.get_clean_msgid(msg)
         if not msgid:
             continue
         if msgid not in by_msgid:
