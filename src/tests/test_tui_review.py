@@ -256,22 +256,47 @@ class TestReplyVerbatim:
                 assert 'Reviewed-by: Me <me@example.com>' in seen[-1]
 
     @pytest.mark.asyncio
-    async def test_trailer_menu_keeps_unmanaged_trailers(self, gitdir: str) -> None:
-        """Toggling a menu trailer must not delete a hand-typed Fixes: line.
-
-        Regression test for the report in
-        https://lore.kernel.org/tools/b2c44799-85a9-4576-9aae-b43eb1092315@kernel.org/
-        """
+    @pytest.mark.parametrize(
+        'buffer,expected_reply,expected_trailers',
+        [
+            # Toggling a menu trailer must not delete a hand-typed Fixes:
+            # line.  Regression test for the report in
+            # https://lore.kernel.org/tools/b2c44799-85a9-4576-9aae-b43eb1092315@kernel.org/
+            pytest.param(
+                'Please add a Fixes tag. Here I guess it should be:\n'
+                '\n'
+                'Fixes: 1234567890ab ("some patch")\n',
+                'Please add a Fixes tag. Here I guess it should be:\n'
+                '\n'
+                'Fixes: 1234567890ab ("some patch")\n'
+                'Reviewed-by: {me}',
+                ['Fixes: 1234567890ab ("some patch")', 'Reviewed-by: {me}'],
+                id='keeps-unmanaged-trailers',
+            ),
+            # A stored buffer with legacy CRLF endings comes out LF-only,
+            # instead of gaining mixed line endings.
+            pytest.param(
+                'Thanks, looks good!\r\n',
+                'Thanks, looks good!\n\nReviewed-by: {me}',
+                ['Reviewed-by: {me}'],
+                id='heals-crlf-buffer',
+            ),
+        ],
+    )
+    async def test_trailer_menu_edits_buffer_in_place(
+        self,
+        gitdir: str,
+        buffer: str,
+        expected_reply: str,
+        expected_trailers: List[str],
+    ) -> None:
+        """The trailer menu adds its trailer to the stored reply buffer and
+        leaves everything else the maintainer wrote as it was."""
         branch, _shas = _create_review_branch_with_patches(
-            gitdir, 'trailer-menu-fixes', ['patch 1']
+            gitdir, 'trailer-menu-buffer', ['patch 1']
         )
         session = _build_session(gitdir, branch)
         my_email = str(session['usercfg']['email'])
-        buffer = (
-            'Please add a Fixes tag. Here I guess it should be:\n'
-            '\n'
-            'Fixes: 1234567890ab ("some patch")\n'
-        )
         session['patches'][0]['reviews'] = {
             my_email: {
                 'name': str(session['usercfg']['name']),
@@ -289,45 +314,10 @@ class TestReplyVerbatim:
             await pilot.press('q')
             await pilot.pause()
 
+            me = app._default_identity
             review = app._patches[0]['reviews'][my_email]
-            assert 'Fixes: 1234567890ab ("some patch")' in review['reply']
-            assert f'Reviewed-by: {app._default_identity}' in review['reply']
-            assert review['trailers'] == [
-                'Fixes: 1234567890ab ("some patch")',
-                f'Reviewed-by: {app._default_identity}',
-            ]
-
-    @pytest.mark.asyncio
-    async def test_trailer_menu_heals_crlf_buffer(self, gitdir: str) -> None:
-        """A stored buffer with legacy CRLF endings comes out LF-only after a
-        trailer toggle, instead of gaining mixed line endings."""
-        branch, _shas = _create_review_branch_with_patches(
-            gitdir, 'trailer-menu-crlf', ['patch 1']
-        )
-        session = _build_session(gitdir, branch)
-        my_email = str(session['usercfg']['email'])
-        session['patches'][0]['reviews'] = {
-            my_email: {
-                'name': str(session['usercfg']['name']),
-                'reply': 'Thanks, looks good!\r\n',
-            }
-        }
-
-        app = ReviewApp(session)
-        async with app.run_test(size=(120, 30)) as pilot:
-            await pilot.pause()
-            app._selected_idx = 1
-            await pilot.press('t')
-            await pilot.pause()
-            await pilot.press('r')
-            await pilot.press('q')
-            await pilot.pause()
-
-            review = app._patches[0]['reviews'][my_email]
-            assert '\r' not in review['reply']
-            assert review['reply'] == (
-                f'Thanks, looks good!\n\nReviewed-by: {app._default_identity}'
-            )
+            assert review['reply'] == expected_reply.format(me=me)
+            assert review['trailers'] == [t.format(me=me) for t in expected_trailers]
 
 
 class TestTrailerMenuAfterSend:
@@ -443,10 +433,9 @@ class TestTrailerMenuAfterSend:
         async with app.run_test(size=(120, 30)) as pilot:
             await pilot.pause()
             app._selected_idx = 1
-            overlay = app.query_one('#trailer-overlay')
-            with mock.patch.object(overlay, 'update') as update:
-                app._refresh_trailer_overlay()
-            assert 'Reviewed-by' in update.call_args.args[0].plain
+            assert _overlay_text(app) == (
+                ' Your review \n    1 non-quoted reply lines\n    Reviewed-by'
+            )
 
 
 class TestFollowupSelection:
@@ -766,7 +755,10 @@ class TestReconcileAfterShell:
             # Subjects should reflect the reword
             assert app._commit_subjects == ['reworded subject 1', 'reworded subject 2']
             # sha_map should be updated
-            assert len(app._sha_map) == 2
+            assert app._sha_map == {
+                sha[: app._abbrev_len]: (sha, idx)
+                for idx, sha in enumerate(app._commit_shas)
+            }
             # The on-disk tracking commit was amended with the new
             # first-patch-commit too.
             _cover_text, tracking = b4.review.load_tracking(gitdir, branch)
@@ -787,19 +779,9 @@ class TestReconcileAfterShell:
             await pilot.pause()
             old_shas = list(app._commit_shas)
 
-            # Reword only the second commit: reset to after first patch,
-            # then recreate second + tracking
+            # Reword only the second commit: rebuild on top of the first
             trk_msg = _save_tracking_msg(gitdir)
-            ecode, _ = b4.git_run_command(gitdir, ['reset', '--hard', old_shas[0]])
-            assert ecode == 0
-            ecode, _ = b4.git_run_command(
-                gitdir, ['commit', '--allow-empty', '-m', 'changed subject 2']
-            )
-            assert ecode == 0
-            ecode, _ = b4.git_run_command(
-                gitdir, ['commit', '--allow-empty', '-m', trk_msg]
-            )
-            assert ecode == 0
+            _rewrite_patches(gitdir, old_shas[0], ['changed subject 2'], trk_msg)
 
             app._reconcile_after_shell(old_shas)
 
@@ -1237,35 +1219,44 @@ class TestSendBookkeeping:
             return texts, app.is_running, app._patches
 
     @pytest.mark.asyncio
-    async def test_unwritable_tracking_is_reported_but_not_as_a_send_failure(
-        self, gitdir: str
+    @pytest.mark.parametrize(
+        'change_id,patches,notice',
+        [
+            # save_tracking_ref() returns False rather than raising, so this
+            # used to pass unnoticed -- and the next session would offer the
+            # same reviews as unsent, inviting the maintainer to send them
+            # twice.
+            pytest.param(
+                'send-notracking',
+                {'_save_tracking': {'return_value': False}},
+                'Sent, but could not record it on b4/review/send-notracking',
+                id='unwritable-tracking',
+            ),
+            pytest.param(
+                'send-bookkeeping-boom',
+                {
+                    '_mark_patches_answered': {
+                        'side_effect': OSError(28, 'No space left on device')
+                    }
+                },
+                'Sent, but recording it failed: [Errno 28] No space left on device',
+                id='raising-bookkeeping',
+            ),
+        ],
+    )
+    async def test_bookkeeping_failure_is_not_a_send_failure(
+        self,
+        gitdir: str,
+        change_id: str,
+        patches: Dict[str, Any],
+        notice: str,
     ) -> None:
-        """save_tracking_ref() returns False rather than raising, so this used
-        to pass unnoticed -- and the next session would offer the same reviews
-        as unsent, inviting the maintainer to send them twice."""
-        texts, running, _ = await self._send(
-            gitdir, 'send-notracking', _save_tracking={'return_value': False}
-        )
-        assert running
-        assert any('Sent 1 review email' in t for t in texts)
-        assert not any('Send failed' in t for t in texts)
-        assert any('could not record it' in t for t in texts)
-
-    @pytest.mark.asyncio
-    async def test_raising_bookkeeping_is_not_a_send_failure(self, gitdir: str) -> None:
         """The mail is on the list by then; reporting 'Send failed' would tell
-        the maintainer to send it again."""
-        texts, running, _ = await self._send(
-            gitdir,
-            'send-bookkeeping-boom',
-            _mark_patches_answered={
-                'side_effect': OSError(28, 'No space left on device')
-            },
-        )
+        the maintainer to send it again.  The failure is reported as what it
+        is, after the send itself."""
+        texts, running, _ = await self._send(gitdir, change_id, **patches)
         assert running
-        assert any('Sent 1 review email' in t for t in texts)
-        assert not any('Send failed' in t for t in texts)
-        assert any('No space left on device' in t for t in texts)
+        assert texts == ['Sent 1 review email(s).', notice]
 
     @pytest.mark.asyncio
     async def test_skipped_reply_is_sent(self, gitdir: str) -> None:
@@ -1282,7 +1273,7 @@ class TestSendBookkeeping:
                     {'patch-state': 'skip'},
                 ],
             )
-        assert any('Sent 1 review email' in t for t in texts)
+        assert texts == ['Sent 1 review email(s).']
         (skipped_msgids,) = [
             call.kwargs['skipped_msgids'] for call in screen.call_args_list
         ]
@@ -1416,17 +1407,19 @@ class TestSendBookkeeping:
         texts, _running, _patches = await self._send(
             gitdir, 'send-preview-answer', answer='preview', check=_check
         )
-        assert not any('Sent' in t for t in texts)
+        assert texts == []
 
     @pytest.mark.asyncio
     async def test_a_dry_run_is_not_recorded_as_sent(self, gitdir: str) -> None:
         """--email-dry-run logs the mail and stops there.  Stamping
         sent-revision on it would make the next real session treat these
         reviews as already sent and offer none of them."""
-        texts, running, _ = await self._send(gitdir, 'send-dryrun', dryrun=True)
+        texts, running, patches = await self._send(gitdir, 'send-dryrun', dryrun=True)
         assert running
-        assert any('Dry-run' in t for t in texts)
-        assert not any('Sent 0 review email' in t for t in texts)
+        assert texts == ['Dry-run: 1 review email(s) logged, not sent']
+        my_review = next(iter(patches[0]['reviews'].values()))
+        assert 'sent' not in my_review
+        assert 'sent-revision' not in my_review
 
     @pytest.mark.asyncio
     async def test_a_review_that_did_not_go_out_is_not_recorded_as_sent(
@@ -1454,7 +1447,7 @@ class TestSendBookkeeping:
                 gitdir, 'send-not-built', reviews=[stuck, fresh]
             )
         assert running
-        assert any('Sent 1 review email' in t for t in texts)
+        assert texts == ['Sent 1 review email(s).']
         my_reviews = [next(iter(p['reviews'].values())) for p in patches]
         assert 'sent' in my_reviews[1]
         assert 'sent' not in my_reviews[0]
@@ -1559,69 +1552,75 @@ _RANGE_DIFF_SAMPLE = (
 )
 
 
+_RANGE_DIFF_COLOURED = (
+    '\x1b[33m1:  aaaa1111 = 1:  bbbb1111\x1b[m first patch\n'
+    '\x1b[33m2:  aaaa2222 ! 2:  bbbb2222\x1b[m second patch\n'
+    '    \x1b[36m@@ Commit message\x1b[m\n'
+    '    \x1b[31m-old text\x1b[m\n'
+    '    \x1b[32m+new text\x1b[m\n'
+)
+
+_RANGE_DIFF_WIDE = (
+    ' 9:  aaaa9999 =  9:  bbbb9999 ninth patch\n'
+    '10:  aaaa0000 ! 10:  bbbb0000 tenth patch\n'
+    '    @@ Commit message\n'
+    '    +more\n'
+)
+
+
 class TestFilterRangeDiffForCommit:
-    def test_matches_right_side_block(self) -> None:
-        """Reviewing the newest revision: the current commit is on the right
-        side of the range-diff, and only its block should be returned."""
-        block = filter_range_diff_for_commit(_RANGE_DIFF_SAMPLE, 'bbbb2222' + 'f' * 32)
-        assert block == (
-            '2:  aaaa2222 ! 2:  bbbb2222 second patch\n'
-            '    @@ Commit message\n'
-            '    -old text\n'
-            '    +new text\n'
-        )
-
-    def test_matches_left_side_block(self) -> None:
-        """Comparing against a newer revision puts the current commit on the
-        left side; the block must still be found."""
-        block = filter_range_diff_for_commit(_RANGE_DIFF_SAMPLE, 'aaaa3333' + '0' * 32)
-        assert block == '3:  aaaa3333 < -:  -------- third patch (dropped)\n'
-
     @pytest.mark.parametrize(
-        'sha',
+        'output,sha,expected',
         [
-            pytest.param('--------', id='placeholder-dashes'),
-            pytest.param('cccc9999', id='unknown'),
+            # Reviewing the newest revision: the current commit is on the
+            # right side of the range-diff.
+            pytest.param(
+                _RANGE_DIFF_SAMPLE,
+                'bbbb2222' + 'f' * 32,
+                '2:  aaaa2222 ! 2:  bbbb2222 second patch\n'
+                '    @@ Commit message\n'
+                '    -old text\n'
+                '    +new text\n',
+                id='right-side',
+            ),
+            # Comparing against a newer revision puts the current commit on
+            # the left side.
+            pytest.param(
+                _RANGE_DIFF_SAMPLE,
+                'aaaa3333' + '0' * 32,
+                '3:  aaaa3333 < -:  -------- third patch (dropped)\n',
+                id='left-side',
+            ),
+            # Placeholder dashes on either side are not commits.
+            pytest.param(_RANGE_DIFF_SAMPLE, '--------', None, id='placeholder-dashes'),
+            pytest.param(_RANGE_DIFF_SAMPLE, 'cccc9999', None, id='unknown'),
+            # git range-diff --color wraps the headers in ANSI sequences; they
+            # must not confuse matching, and the block keeps its colours.
+            pytest.param(
+                _RANGE_DIFF_COLOURED,
+                'bbbb2222' + 'f' * 32,
+                '\x1b[33m2:  aaaa2222 ! 2:  bbbb2222\x1b[m second patch\n'
+                '    \x1b[36m@@ Commit message\x1b[m\n'
+                '    \x1b[31m-old text\x1b[m\n'
+                '    \x1b[32m+new text\x1b[m\n',
+                id='ansi-colours',
+            ),
+            # Counters are right-aligned in series with 10+ patches; padded
+            # headers must still be recognized as block boundaries.
+            pytest.param(
+                _RANGE_DIFF_WIDE,
+                'bbbb0000' + '0' * 32,
+                '10:  aaaa0000 ! 10:  bbbb0000 tenth patch\n'
+                '    @@ Commit message\n'
+                '    +more\n',
+                id='wide-series-padding',
+            ),
         ],
     )
-    def test_no_match_returns_none(self, sha: str) -> None:
-        """Placeholder dashes on either side must not be treated as commits,
-        and an unknown sha finds nothing."""
-        assert filter_range_diff_for_commit(_RANGE_DIFF_SAMPLE, sha) is None
-
-    def test_ansi_colours_ignored_for_matching_but_preserved(self) -> None:
-        """git range-diff --color wraps the headers in ANSI sequences; they
-        must not confuse matching, and the block keeps its colours."""
-        coloured = (
-            '\x1b[33m1:  aaaa1111 = 1:  bbbb1111\x1b[m first patch\n'
-            '\x1b[33m2:  aaaa2222 ! 2:  bbbb2222\x1b[m second patch\n'
-            '    \x1b[36m@@ Commit message\x1b[m\n'
-            '    \x1b[31m-old text\x1b[m\n'
-            '    \x1b[32m+new text\x1b[m\n'
-        )
-        block = filter_range_diff_for_commit(coloured, 'bbbb2222' + 'f' * 32)
-        assert block == (
-            '\x1b[33m2:  aaaa2222 ! 2:  bbbb2222\x1b[m second patch\n'
-            '    \x1b[36m@@ Commit message\x1b[m\n'
-            '    \x1b[31m-old text\x1b[m\n'
-            '    \x1b[32m+new text\x1b[m\n'
-        )
-
-    def test_wide_series_padding(self) -> None:
-        """Counters are right-aligned in series with 10+ patches; padded
-        headers must still be recognized as block boundaries."""
-        output = (
-            ' 9:  aaaa9999 =  9:  bbbb9999 ninth patch\n'
-            '10:  aaaa0000 ! 10:  bbbb0000 tenth patch\n'
-            '    @@ Commit message\n'
-            '    +more\n'
-        )
-        block = filter_range_diff_for_commit(output, 'bbbb0000' + '0' * 32)
-        assert block == (
-            '10:  aaaa0000 ! 10:  bbbb0000 tenth patch\n'
-            '    @@ Commit message\n'
-            '    +more\n'
-        )
+    def test_filter(self, output: str, sha: str, expected: Optional[str]) -> None:
+        """Only the range-diff block of the commit being reviewed is shown,
+        whichever side of the range-diff it is on; no block means None."""
+        assert filter_range_diff_for_commit(output, sha) == expected
 
 
 def test_fetch_fake_am_range_falls_back_to_lore(
@@ -1728,6 +1727,8 @@ class TestPatchListItemPreMountStyling:
             ('skip', 'dim'),
             ('unchanged', 'dim'),
             ('done', 'bold'),
+            # Textual stringifies an unset text_style as 'none', not ''.
+            ('', 'none'),
         ],
     )
     def test_styles_apply_before_mount(self, state: str, expected: str) -> None:
@@ -1736,12 +1737,6 @@ class TestPatchListItemPreMountStyling:
         # query. This is exactly what old Textual did at on_mount() time.
         item._apply_state_style()
         assert str(item._label.styles.text_style) == expected
-
-    def test_plain_state_leaves_style_unset(self) -> None:
-        item = PatchListItem('a patch', 0)
-        item._apply_state_style()
-        # Textual stringifies an unset text_style as 'none', not ''.
-        assert str(item._label.styles.text_style) == 'none'
 
     def test_label_is_composed(self) -> None:
         """The held reference must be what compose() yields, not a copy."""
@@ -2117,8 +2112,7 @@ class TestSaveAfterLatePatchAppend:
         assert len(app._commit_shas) == len(app._patches) == 3
         assert [idx for _sha, idx in app._sha_map.values()] == [0, 1, 2]
         populate.assert_called_once()
-        notify.assert_called_once()
-        assert 'patch' in notify.call_args.args[0]
+        notify.assert_called_once_with('1 late patch(es) were added to this series')
 
     def test_selection_stays_on_its_patch_after_a_gap_is_filled(
         self, gitdir: str
