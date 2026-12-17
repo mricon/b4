@@ -78,7 +78,7 @@ for py in $PYTHONS; do
 done
 
 # Floor lane: install the project + runtime extras at the minimum versions our
-# metadata allows, then run the suite. Dependency groups (pytest, mypy, ...)
+# metadata allows, then run the suite. Dependency groups (pytest, ty, ...)
 # carry no lower bounds, so `uv sync --resolution lowest-direct` would drag
 # them to unbuildable ancient releases; installing just the project with
 # `uv pip install` keeps the flooring to b4's own runtime dependencies, and a

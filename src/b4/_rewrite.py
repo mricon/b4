@@ -63,8 +63,8 @@ def _collect_notes(
         try:
             # The C impl accepts an optional ref positional arg (see
             # pygit2/src/repository.c Repository_notes), but the type stub
-            # omits it. Ignore the call-arg mypy complaint here.
-            for note in repo.notes(nref):  # type: ignore[call-arg] # ty: ignore[too-many-positional-arguments]
+            # omits it.
+            for note in repo.notes(nref):  # ty: ignore[too-many-positional-arguments]  # pyright: ignore[reportCallIssue]
                 ahex = str(note.annotated_id)
                 if ahex not in in_range_set:
                     continue

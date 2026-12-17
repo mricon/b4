@@ -68,7 +68,7 @@ def _create_review_branch_with_patches(
 
 
 def _selected_followup(app: ReviewApp) -> Optional[str]:
-    """Read the selection fresh, past mypy narrowing it to what we set."""
+    """Read the selection fresh, past type checkers narrowing it to what we set."""
     return app._selected_followup_msgid
 
 

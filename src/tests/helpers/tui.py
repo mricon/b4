@@ -24,11 +24,11 @@ def static_text(widget: Any) -> str:
 def current_screen(app: Any) -> Any:
     """Return the app's active screen, read fresh.
 
-    After ``assert isinstance(app.screen, X)`` mypy narrows ``app.screen``
-    for the rest of the test and does not know that a key press can swap
-    the screen. A later ``assert not isinstance(app.screen, X)`` then makes
-    every following line "unreachable". Reading the screen through a
-    function call avoids that narrowing.
+    After ``assert isinstance(app.screen, X)`` type checkers narrow
+    ``app.screen`` for the rest of the test and do not know that a key
+    press can swap the screen. A later ``assert not isinstance(app.screen,
+    X)`` then makes every following line "unreachable". Reading the screen
+    through a function call avoids that narrowing.
     """
     return app.screen
 

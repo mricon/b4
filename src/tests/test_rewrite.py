@@ -17,7 +17,7 @@ import b4._rewrite
 
 
 def _commit(repo: pygit2.Repository, oid: Union[pygit2.Oid, str]) -> pygit2.Commit:
-    """Helper: look up a commit and return it typed as Commit for mypy."""
+    """Helper: look up a commit and return it typed as Commit."""
     return cast(pygit2.Commit, repo[oid])
 
 

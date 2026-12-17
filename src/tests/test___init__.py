@@ -15,8 +15,8 @@ import sys
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Union
 from unittest import mock
 
-import dkim  # type: ignore[import-untyped]
-import dkim.dnsplug  # type: ignore[import-untyped]
+import dkim  # pyright: ignore[reportMissingTypeStubs]
+import dkim.dnsplug  # pyright: ignore[reportMissingTypeStubs]
 import dns.message
 import dns.query
 import dns.resolver
@@ -2509,7 +2509,7 @@ class TestDnsCache:
         assert system.cache is b4._DNS_CACHE
 
 
-class _ExpiringDKIM(dkim.DKIM):  # type: ignore[misc]
+class _ExpiringDKIM(dkim.DKIM):
     """Signs with an expiry time (x=), like Gmail does.
 
     dkimpy can verify x= but has no option to sign with it.

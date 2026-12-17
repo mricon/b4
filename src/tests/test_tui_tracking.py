@@ -19,7 +19,7 @@ import pathlib
 import sqlite3
 import time
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, cast
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -1617,9 +1617,7 @@ class TestTrackingSnooze:
             assert not isinstance(app.screen, SnoozeScreen)
 
             # Verify DB was updated
-            # https://github.com/python/mypy/issues/9457:
-            # app.screen is stale-narrowed across await.
-            conn = tracking.get_db(identifier)  # type: ignore[unreachable]
+            conn = tracking.get_db(identifier)
             cursor = conn.execute(
                 'SELECT status, snoozed_until FROM series WHERE change_id = ?',
                 ('snooze-test-1',),
@@ -3582,11 +3580,9 @@ class TestMergeTakeSkipRouting:
         app = TrackingApp.__new__(TrackingApp)
         pushed: list[Any] = []
         confirmed: list[Any] = []
-        app.push_screen = lambda screen, callback=None: pushed.append(screen)  # type: ignore[method-assign, assignment]  # ty: ignore[invalid-assignment]
-        app._show_take_confirm = (  # type: ignore[method-assign]
-            lambda *a, **k: confirmed.append((a, k))
-        )
-        app.notify = lambda *a, **k: None  # type: ignore[method-assign]
+        app.push_screen = cast(Any, lambda screen, callback=None: pushed.append(screen))
+        app._show_take_confirm = lambda *a, **k: confirmed.append((a, k))
+        app.notify = lambda *a, **k: None
         take_screen: Any = SimpleNamespace(method_result=method, target_result='master')
         app._on_take_confirmed(
             True,
@@ -3635,9 +3631,7 @@ class TestMergeTakeSkipRouting:
         branch = self._setup_branch(gitdir, 'merge-keep-1', skip_indices=[2])
         app = TrackingApp.__new__(TrackingApp)
         confirmed: list[Any] = []
-        app._show_take_confirm = (  # type: ignore[method-assign]
-            lambda *a, **k: confirmed.append((a, k))
-        )
+        app._show_take_confirm = lambda *a, **k: confirmed.append((a, k))
         take_screen: Any = SimpleNamespace(
             method_result='merge', target_result='master'
         )
@@ -3770,9 +3764,7 @@ class TestTargetBranch:
             assert not isinstance(app.screen, TargetBranchScreen)
 
             # Verify DB cleared
-            # https://github.com/python/mypy/issues/9457:
-            # app.screen is stale-narrowed across await.
-            conn = tracking.get_db(identifier)  # type: ignore[unreachable]
+            conn = tracking.get_db(identifier)
             target = tracking.get_target_branch(conn, change_id)
             conn.close()
             assert target is None
@@ -4862,9 +4854,7 @@ class TestLoadSeriesCaching:
             assert app._cached_branch_tips is not None
             app._invalidate_caches()
             assert app._cached_branch_tips is None
-            # https://github.com/python/mypy/issues/9457:
-            # app._cached_branch_tips is stale-narrowed across a method call.
-            assert app._cached_newest_revisions is None  # type: ignore[unreachable]
+            assert app._cached_newest_revisions is None
             assert app._cached_revision_counts is None
             assert app._cached_art_counts is None
 
@@ -4979,9 +4969,9 @@ class TestAmTakeWorktree:
         change_id = 'am-wt-1'
         review_branch = create_review_branch(gitdir, change_id, status='reviewing')
         app = TrackingApp.__new__(TrackingApp)
-        app._identifier = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        app._identifier = ''
         app._selected_series = {}
-        app._prepare_am_messages = lambda *a, **k: ambytes  # type: ignore[method-assign]
+        app._prepare_am_messages = lambda *a, **k: ambytes
         take_screen: Any = SimpleNamespace(
             target_result=target_branch,
             add_signoff=False,
@@ -5555,9 +5545,9 @@ class TestDoTakeMergeConflict:
         change_id = 'merge-conflict-e2e'
         review_branch = create_review_branch(gitdir, change_id, status='reviewing')
         app = TrackingApp.__new__(TrackingApp)
-        app._identifier = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        app._identifier = ''
         app._selected_series = {}
-        app._prepare_am_messages = lambda *a, **k: ambytes  # type: ignore[method-assign]
+        app._prepare_am_messages = lambda *a, **k: ambytes
         ecode, head = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
         assert ecode == 0
         take_screen: Any = SimpleNamespace(
@@ -5806,9 +5796,9 @@ class TestTakeMergeUsesPinnedBase:
         assert ecode == 0
         pinned = out.strip()
         app = TrackingApp.__new__(TrackingApp)
-        app._identifier = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        app._identifier = ''
         app._selected_series = {}
-        app._prepare_am_messages = lambda *a, **k: ambytes  # type: ignore[method-assign]
+        app._prepare_am_messages = lambda *a, **k: ambytes
         take_screen: Any = SimpleNamespace(
             target_result='master',
             add_signoff=False,

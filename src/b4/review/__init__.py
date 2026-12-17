@@ -48,7 +48,7 @@ from b4.review._review import (
     retrieve_series_messages,
 )
 
-# Tell mypy these private symbols are intentionally re-exported
+# These private symbols are re-exported on purpose
 __all__ = [
     '_retrieve_messages',
     'retrieve_series_messages',

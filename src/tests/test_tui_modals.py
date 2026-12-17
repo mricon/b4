@@ -207,9 +207,7 @@ class TestHelpScreen:
             await pilot.pause()
             # Should be back on the host screen
             assert not isinstance(app.screen, HelpScreen)
-            # https://github.com/python/mypy/issues/9457:
-            # app.screen is stale-narrowed across await.
-            assert dismissed == [None]  # type: ignore[unreachable]
+            assert dismissed == [None]
 
     @pytest.mark.asyncio
     async def test_scroll_bindings_do_not_dismiss(self) -> None:
@@ -269,9 +267,7 @@ class TestConfirmScreen:
             await pilot.press(key)
             await pilot.pause()
             assert not isinstance(app.screen, ConfirmScreen)
-            # https://github.com/python/mypy/issues/9457:
-            # app.screen is stale-narrowed across await.
-            assert results == [expected]  # type: ignore[unreachable]
+            assert results == [expected]
 
     @pytest.mark.asyncio
     async def test_subject_shown(self) -> None:
@@ -433,9 +429,7 @@ class TestPriorReviewScreen:
             await pilot.press('escape')
             await pilot.pause()
             assert not isinstance(app.screen, PriorReviewScreen)
-            # https://github.com/python/mypy/issues/9457:
-            # app.screen is stale-narrowed across await.
-            assert results == [None]  # type: ignore[unreachable]
+            assert results == [None]
 
     @pytest.mark.asyncio
     async def test_content_rendered(self) -> None:

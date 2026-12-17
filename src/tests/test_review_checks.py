@@ -1462,7 +1462,7 @@ class TestCheckLoadingScreenCancel:
 
         screen = CheckLoadingScreen()
         worker = _FakeWorker()
-        screen.worker = worker  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        screen.worker = cast(Any, worker)
         with mock.patch.object(screen, 'dismiss') as dismiss:
             screen.action_cancel()
         assert worker.is_cancelled is True

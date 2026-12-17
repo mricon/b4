@@ -58,7 +58,7 @@ from typing import (
     overload,
 )
 
-import dkim  # type: ignore[import-untyped]
+import dkim  # pyright: ignore[reportMissingTypeStubs]
 import dns.exception
 import dns.resolver
 import liblore.utils
@@ -2012,6 +2012,15 @@ class LoreTrailer:
         return '\n'.join(out)
 
 
+def _raw_headers(msg: EmailMessage) -> List[Tuple[str, str]]:
+    """The live list of the headers of *msg*, exactly as they were parsed.
+
+    DKIM verification needs the headers byte for byte, and the public API
+    passes every header it sets through the policy, which can refold it.
+    """
+    return msg._headers  # ty: ignore[missing-attribute]  # pyright: ignore[reportAttributeAccessIssue]
+
+
 class LoreMessage:
     msg: EmailMessage
     msgid: str
@@ -2320,10 +2329,10 @@ class LoreMessage:
         # Identify all DKIM-Signature headers and try them in reverse order
         # until we come to a passing one
         dkhdrs = list()
-        for header in list(self.msg._headers):  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        for header in list(_raw_headers(self.msg)):
             if header[0].lower() == 'dkim-signature':
                 dkhdrs.append(header)
-                self.msg._headers.remove(header)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+                _raw_headers(self.msg).remove(header)
         dkhdrs.reverse()
 
         seenatts = list()
@@ -2357,11 +2366,11 @@ class LoreMessage:
                 if isinstance(sh, str) and 'date' in sh.lower().split(':'):
                     signtime = self.date
 
-            self.msg._headers.append((hn, hval))  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            _raw_headers(self.msg).append((hn, hval))
             res = _dkim_verify(self.msg.as_bytes(policy=emlpolicy), errors)
             if res is None:
                 # Offline, and not verified before: nothing to report
-                self.msg._headers.pop(-1)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+                _raw_headers(self.msg).pop(-1)
                 continue
             logger.debug('DKIM verify results: %s=%s', identity, res)
 
@@ -2371,7 +2380,7 @@ class LoreMessage:
                 self._attestors.append(attestor)
                 return
 
-            self.msg._headers.pop(-1)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            _raw_headers(self.msg).pop(-1)
             seenatts.append(attestor)
 
         # No exact domain matches, so return everything we have
@@ -2778,12 +2787,12 @@ class LoreMessage:
                             self.fromname = xpair[0]
                             self.fromemail = xpair[1]
                             # Drop the reply-to header if it's exactly the same
-                            for header in list(self.msg._headers):  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+                            for header in list(_raw_headers(self.msg)):
                                 if (
                                     header[0].lower() == 'reply-to'
                                     and header[1].find(xpair[1]) > 0
                                 ):
-                                    self.msg._headers.remove(header)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+                                    _raw_headers(self.msg).remove(header)
 
                 has_passing = True
                 att_info: Dict[str, Any] = {
