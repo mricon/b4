@@ -10,7 +10,7 @@ import pytest
 import b4
 import liblore
 
-from .helpers.mail import make_msg
+from .helpers.mail import make_msg, pos_diff
 
 
 # ---------------------------------------------------------------------------
@@ -54,9 +54,21 @@ class TestParseMsgid:
                 '20260323.abc@example.com',
                 id='generic-url',
             ),
+            pytest.param(
+                f'https://patch.msgid.link/{MSGID}', MSGID, id='patch-msgid-link'
+            ),
+            # Not a message-id at all: handed back as-is, for the lookup to
+            # find nothing, rather than mangled into something that looks
+            # like a message-id.
+            pytest.param('not-a-msgid', 'not-a-msgid', id='not-a-msgid'),
         ],
     )
     def test_extracts_msgid(self, raw: str, expected: str) -> None:
+        """Every form a user pastes (id, URL, search term) yields the bare id.
+
+        This covers the CLI commands and the TUI import prompts alike, since
+        they all go through parse_msgid().
+        """
         assert b4.parse_msgid(raw) == expected
 
     def test_url_does_not_change_midmask(self) -> None:
@@ -167,21 +179,19 @@ class TestPastedUrlThread:
         assert mirror.asked == 1
         assert b4.MAIN_CONFIG['midmask'] == self.MIRROR
 
+    @pytest.mark.parametrize(
+        'upstream',
+        [
+            pytest.param('https://lore.kernel.org/all', id='lore'),
+            # Any *.lore.kernel.org host serves the same archive.
+            pytest.param('https://sea.lore.kernel.org/all', id='lore-subdomain'),
+        ],
+    )
     def test_lore_not_asked_again_after_upstream_miss(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, upstream: str
     ) -> None:
         """The mirror already went upstream to lore, so lore isn't asked twice."""
-        mirror = _FakeNode(self.MIRROR, False, 'https://lore.kernel.org/all')
-        self._use_mirror(monkeypatch, mirror)
-        msgid = b4.parse_msgid(self.LORE_URL, switch_server=True)
-        assert b4.get_pi_thread_by_msgid(msgid) is None
-        assert self.url_nodes == {}
-
-    def test_lore_subdomain_upstream_counts_as_lore(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """After another lore.kernel.org host, lore proper isn't asked."""
-        mirror = _FakeNode(self.MIRROR, False, 'https://sea.lore.kernel.org/all')
+        mirror = _FakeNode(self.MIRROR, False, upstream)
         self._use_mirror(monkeypatch, mirror)
         msgid = b4.parse_msgid(self.LORE_URL, switch_server=True)
         assert b4.get_pi_thread_by_msgid(msgid) is None
@@ -335,149 +345,168 @@ class TestRewriteSubjectCounter:
 # LoreSeries.identify_cover_letter tests
 # ===========================================================================
 class TestIdentifyCoverLetter:
-    def test_cover_detected(self) -> None:
-        cover = _make_msg('cover@x', '[PATCH 0/2] Series title')
-        p1 = _make_msg('p1@x', '[PATCH 1/2] First')
-        p2 = _make_msg('p2@x', '[PATCH 2/2] Second')
-        all_msgs = [cover, p1, p2]
-        msgids = ['cover@x', 'p1@x', 'p2@x']
+    @pytest.mark.parametrize(
+        'messages,msgids,cover,patches',
+        [
+            pytest.param(
+                [
+                    ('cover@x', '[PATCH 0/2] Series title'),
+                    ('p1@x', '[PATCH 1/2] First'),
+                    ('p2@x', '[PATCH 2/2] Second'),
+                ],
+                ['cover@x', 'p1@x', 'p2@x'],
+                'cover@x',
+                ['p1@x', 'p2@x'],
+                id='cover-detected',
+            ),
+            pytest.param(
+                [('p1@x', '[PATCH 1/2] First'), ('p2@x', '[PATCH 2/2] Second')],
+                ['p1@x', 'p2@x'],
+                None,
+                ['p1@x', 'p2@x'],
+                id='no-cover',
+            ),
+            # The order given on the command line wins over the counters.
+            pytest.param(
+                [
+                    ('p1@x', '[PATCH 1/3] First'),
+                    ('p2@x', '[PATCH 2/3] Second'),
+                    ('p3@x', '[PATCH 3/3] Third'),
+                ],
+                ['p3@x', 'p1@x', 'p2@x'],
+                None,
+                ['p3@x', 'p1@x', 'p2@x'],
+                id='preserves-cli-order',
+            ),
+            # Messages fetched along with the thread but not named are left out.
+            pytest.param(
+                [
+                    ('p1@x', '[PATCH 1/2] First'),
+                    ('reply@x', 'Re: [PATCH 1/2] First'),
+                    ('p2@x', '[PATCH 2/2] Second'),
+                ],
+                ['p1@x', 'p2@x'],
+                None,
+                ['p1@x', 'p2@x'],
+                id='child-messages-ignored',
+            ),
+            # Only an explicit 0/N counter marks a cover letter; subjects
+            # without counters are all patches, however many there are.
+            pytest.param(
+                [('p1@x', '[PATCH] Single patch fix'), ('p2@x', '[PATCH] Another fix')],
+                ['p1@x', 'p2@x'],
+                None,
+                ['p1@x', 'p2@x'],
+                id='inferred-counters-never-make-a-cover',
+            ),
+        ],
+    )
+    def test_identify_cover_letter(
+        self,
+        messages: List[Tuple[str, str]],
+        msgids: List[str],
+        cover: Optional[str],
+        patches: List[str],
+    ) -> None:
+        """The cover is split off and the patches come back in the order given.
 
-        cover_msgid, patch_msgs = b4.LoreSeries.identify_cover_letter(all_msgs, msgids)
-        assert cover_msgid == 'cover@x'
-        assert len(patch_msgs) == 2
-        assert b4.LoreMessage.get_clean_msgid(patch_msgs[0]) == 'p1@x'
-        assert b4.LoreMessage.get_clean_msgid(patch_msgs[1]) == 'p2@x'
-
-    def test_no_cover(self) -> None:
-        p1 = _make_msg('p1@x', '[PATCH 1/2] First')
-        p2 = _make_msg('p2@x', '[PATCH 2/2] Second')
-        all_msgs = [p1, p2]
-        msgids = ['p1@x', 'p2@x']
-
-        cover_msgid, patch_msgs = b4.LoreSeries.identify_cover_letter(all_msgs, msgids)
-        assert cover_msgid is None
-        assert len(patch_msgs) == 2
-
-    def test_preserves_cli_order(self) -> None:
-        p1 = _make_msg('p1@x', '[PATCH 1/3] First')
-        p2 = _make_msg('p2@x', '[PATCH 2/3] Second')
-        p3 = _make_msg('p3@x', '[PATCH 3/3] Third')
-        all_msgs = [p1, p2, p3]
-        # Pass in reverse order
-        msgids = ['p3@x', 'p1@x', 'p2@x']
-
-        _, patch_msgs = b4.LoreSeries.identify_cover_letter(all_msgs, msgids)
-        result_ids = [b4.LoreMessage.get_clean_msgid(m) for m in patch_msgs]
-        assert result_ids == ['p3@x', 'p1@x', 'p2@x']
-
-    def test_child_messages_ignored(self) -> None:
-        """Messages present in all_msgs but not in msgids should not appear in patch_msgs."""
-        p1 = _make_msg('p1@x', '[PATCH 1/2] First')
-        reply = _make_msg('reply@x', 'Re: [PATCH 1/2] First', in_reply_to='p1@x')
-        p2 = _make_msg('p2@x', '[PATCH 2/2] Second')
-        all_msgs = [p1, reply, p2]
-        msgids = ['p1@x', 'p2@x']
-
-        cover_msgid, patch_msgs = b4.LoreSeries.identify_cover_letter(all_msgs, msgids)
-        assert cover_msgid is None
-        assert len(patch_msgs) == 2
-
-    def test_inferred_counters_never_make_a_cover(self) -> None:
-        """Bare ``[PATCH]`` subjects (inferred counters) never yield a cover.
-
-        Only an *explicit* ``0/N`` counter marks a cover letter; subjects
-        without counters are all patches, however many there are.
+        The rest of the rethread pipeline threads the patches under whatever
+        this returns, so a wrong pick would scramble the series.
         """
-        p1 = _make_msg('p1@x', '[PATCH] Single patch fix')
-        p2 = _make_msg('p2@x', '[PATCH] Another fix')
-        all_msgs = [p1, p2]
-        msgids = ['p1@x', 'p2@x']
-
+        all_msgs = [_make_msg(msgid, subject) for msgid, subject in messages]
         cover_msgid, patch_msgs = b4.LoreSeries.identify_cover_letter(all_msgs, msgids)
-        assert cover_msgid is None
-        assert len(patch_msgs) == 2
+        assert cover_msgid == cover
+        assert [b4.LoreMessage.get_clean_msgid(m) for m in patch_msgs] == patches
 
 
 # ===========================================================================
 # LoreSeries.renumber_patches tests
 # ===========================================================================
 class TestRenumberPatches:
-    def test_all_explicit_correct_expected(self) -> None:
-        """When all counters are explicit and expected is correct, nothing changes."""
-        msgs = [
-            _make_msg('a@x', '[PATCH 1/2] First'),
-            _make_msg('b@x', '[PATCH 2/2] Second'),
-        ]
-        b4.LoreSeries.renumber_patches(msgs)
-        assert b4.LoreSubject(msgs[0]['Subject']).counter == 1
-        assert b4.LoreSubject(msgs[0]['Subject']).expected == 2
-        assert b4.LoreSubject(msgs[1]['Subject']).counter == 2
-        assert b4.LoreSubject(msgs[1]['Subject']).expected == 2
+    @pytest.mark.parametrize(
+        'subjects,expected',
+        [
+            pytest.param(
+                ['[PATCH 1/2] First', '[PATCH 2/2] Second'],
+                [(1, 2, 1), (2, 2, 1)],
+                id='all-explicit-correct-expected-unchanged',
+            ),
+            # All counters explicit, but expected is wrong: fix expected only.
+            pytest.param(
+                ['[PATCH 1/1] First', '[PATCH 2/2] Second', '[PATCH 3/3] Third'],
+                [(1, 3, 1), (2, 3, 1), (3, 3, 1)],
+                id='all-explicit-wrong-expected',
+            ),
+            # Inferred counters are renumbered from the list order.
+            pytest.param(
+                ['[PATCH] Alpha fix', '[PATCH] Beta fix', '[PATCH] Gamma fix'],
+                [(1, 3, 1), (2, 3, 1), (3, 3, 1)],
+                id='inferred-counters-renumbered',
+            ),
+            # One inferred counter is enough to renumber everything by order.
+            pytest.param(
+                ['[PATCH 1/2] Has counter', '[PATCH] No counter'],
+                [(1, 2, 1), (2, 2, 1)],
+                id='mixed-explicit-and-inferred',
+            ),
+            pytest.param(
+                ['[PATCH v2] First fix', '[PATCH v2] Second fix'],
+                [(1, 2, 2), (2, 2, 2)],
+                id='preserves-version',
+            ),
+            pytest.param([], [], id='empty-list'),
+        ],
+    )
+    def test_renumber_patches(
+        self, subjects: List[str], expected: List[Tuple[int, int, int]]
+    ) -> None:
+        """Counters end up as 1..N of N, keeping explicit ones when they fit.
 
-    def test_all_explicit_wrong_expected(self) -> None:
-        """When all counters are explicit but expected is wrong, fix expected only."""
-        msgs = [
-            _make_msg('a@x', '[PATCH 1/1] First'),
-            _make_msg('b@x', '[PATCH 2/2] Second'),
-            _make_msg('c@x', '[PATCH 3/3] Third'),
-        ]
+        Patches pulled together by --rethread often each claim 1/1 or carry
+        no counter at all, and LoreMailbox needs real counters to assemble a
+        series.  Each expected entry is (counter, expected, revision).
+        """
+        msgs = [_make_msg(f'{i}@x', subject) for i, subject in enumerate(subjects)]
         b4.LoreSeries.renumber_patches(msgs)
+        got = []
         for msg in msgs:
-            assert b4.LoreSubject(msg['Subject']).expected == 3
-        # Counters preserved
-        assert b4.LoreSubject(msgs[0]['Subject']).counter == 1
-        assert b4.LoreSubject(msgs[1]['Subject']).counter == 2
-        assert b4.LoreSubject(msgs[2]['Subject']).counter == 3
-
-    def test_inferred_counters_renumbered(self) -> None:
-        """When counters are inferred, renumber based on list order."""
-        msgs = [
-            _make_msg('a@x', '[PATCH] Alpha fix'),
-            _make_msg('b@x', '[PATCH] Beta fix'),
-            _make_msg('c@x', '[PATCH] Gamma fix'),
-        ]
-        b4.LoreSeries.renumber_patches(msgs)
-        for i, msg in enumerate(msgs, 1):
-            subj = b4.LoreSubject(msg['Subject'])
-            assert subj.counter == i
-            assert subj.expected == 3
-
-    def test_mixed_explicit_and_inferred(self) -> None:
-        """When some counters are inferred, renumber everything based on order."""
-        msgs = [
-            _make_msg('a@x', '[PATCH 1/2] Has counter'),
-            _make_msg('b@x', '[PATCH] No counter'),
-        ]
-        b4.LoreSeries.renumber_patches(msgs)
-        assert b4.LoreSubject(msgs[0]['Subject']).counter == 1
-        assert b4.LoreSubject(msgs[0]['Subject']).expected == 2
-        assert b4.LoreSubject(msgs[1]['Subject']).counter == 2
-        assert b4.LoreSubject(msgs[1]['Subject']).expected == 2
-
-    def test_empty_list(self) -> None:
-        """Empty list should be a no-op."""
-        b4.LoreSeries.renumber_patches([])
-
-    def test_preserves_version_during_renumber(self) -> None:
-        msgs = [
-            _make_msg('a@x', '[PATCH v2] First fix'),
-            _make_msg('b@x', '[PATCH v2] Second fix'),
-        ]
-        b4.LoreSeries.renumber_patches(msgs)
-        for msg in msgs:
-            subj = b4.LoreSubject(msg['Subject'])
-            assert subj.revision == 2
-            assert subj.expected == 2
+            lsubj = b4.LoreSubject(msg['Subject'])
+            got.append((lsubj.counter, lsubj.expected, lsubj.revision))
+        assert got == expected
 
 
 # ===========================================================================
 # LoreSeries.rethread_messages tests
 # ===========================================================================
 class TestRethreadMessages:
-    def test_patches_threaded_to_cover(self) -> None:
-        cover = _make_msg('cover@x', '[PATCH 0/2] Cover')
+    @pytest.mark.parametrize(
+        'stale',
+        [
+            pytest.param(False, id='unthreaded'),
+            # Old threading is stripped from the cover and replaced on patches.
+            pytest.param(True, id='replaces-stale-threading'),
+        ],
+    )
+    def test_patches_threaded_to_cover(self, stale: bool) -> None:
+        """The cover becomes the thread root and every patch replies to it.
+
+        Whatever threading the messages arrived with is thrown away, since
+        it is exactly what --rethread is there to fix.
+        """
+        old: Dict[str, Any] = {}
+        if stale:
+            old = {'in_reply_to': 'old-parent@x', 'references': '<old-parent@x>'}
+        cover = _make_msg('cover@x', '[PATCH 0/2] Cover', **old)
         p1 = _make_msg('p1@x', '[PATCH 1/2] First')
-        p2 = _make_msg('p2@x', '[PATCH 2/2] Second')
+        p2 = _make_msg(
+            'p2@x',
+            '[PATCH 2/2] Second',
+            **(
+                {'in_reply_to': 'unrelated@x', 'references': '<unrelated@x> <other@x>'}
+                if stale
+                else {}
+            ),
+        )
         all_msgs = [cover, p1, p2]
 
         b4.LoreSeries.rethread_messages(all_msgs, 'cover@x', {'p1@x', 'p2@x'})
@@ -504,38 +533,6 @@ class TestRethreadMessages:
         # Reply should keep its original threading
         assert reply['In-Reply-To'] == '<p1@x>'
         assert reply['References'] == '<p1@x>'
-
-    def test_strips_old_threading_from_cover(self) -> None:
-        """If the cover had pre-existing threading, it should be stripped."""
-        cover = _make_msg(
-            'cover@x',
-            '[PATCH 0/2] Cover',
-            in_reply_to='old-parent@x',
-            references='<old-parent@x>',
-        )
-        p1 = _make_msg('p1@x', '[PATCH 1/2] First')
-        all_msgs = [cover, p1]
-
-        b4.LoreSeries.rethread_messages(all_msgs, 'cover@x', {'p1@x'})
-
-        assert cover.get('In-Reply-To') is None
-        assert cover.get('References') is None
-
-    def test_replaces_old_threading_on_patches(self) -> None:
-        """Patches should lose their old threading and get cover as parent."""
-        cover = _make_msg('cover@x', '[PATCH 0/1] Cover')
-        p1 = _make_msg(
-            'p1@x',
-            '[PATCH 1/1] Fix',
-            in_reply_to='unrelated@x',
-            references='<unrelated@x> <other@x>',
-        )
-        all_msgs = [cover, p1]
-
-        b4.LoreSeries.rethread_messages(all_msgs, 'cover@x', {'p1@x'})
-
-        assert p1['In-Reply-To'] == '<cover@x>'
-        assert p1['References'] == '<cover@x>'
 
     def test_threads_under_first_patch_when_no_cover(self) -> None:
         """Without a cover, patches 2+ should thread under patch 1."""
@@ -582,12 +579,12 @@ class TestRethreadIntegration:
         p1 = _make_msg(
             'p1@x',
             '[PATCH 1/2] Refactor widget core',
-            body='---\n widget.c | 10 +\n 1 file changed\n\ndiff --git a/widget.c b/widget.c\n--- a/widget.c\n+++ b/widget.c\n@@ -1 +1 @@\n-old\n+new\n',
+            body=pos_diff(1),
         )
         p2 = _make_msg(
             'p2@x',
             '[PATCH 2/2] Add widget tests',
-            body='---\n test.c | 5 +\n 1 file changed\n\ndiff --git a/test.c b/test.c\n--- a/test.c\n+++ b/test.c\n@@ -1 +1 @@\n-old\n+new\n',
+            body=pos_diff(2),
         )
         all_msgs = [cover, p1, p2]
         msgids = ['cover@x', 'p1@x', 'p2@x']
@@ -603,12 +600,12 @@ class TestRethreadIntegration:
         p1 = _make_msg(
             'p1@x',
             '[PATCH] Add alpha feature',
-            body='---\n a.c | 1 +\n 1 file changed\n\ndiff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1 +1 @@\n-old\n+new\n',
+            body=pos_diff(1),
         )
         p2 = _make_msg(
             'p2@x',
             '[PATCH] Add beta feature',
-            body='---\n b.c | 1 +\n 1 file changed\n\ndiff --git a/b.c b/b.c\n--- a/b.c\n+++ b/b.c\n@@ -1 +1 @@\n-old\n+new\n',
+            body=pos_diff(2),
         )
         all_msgs = [p1, p2]
         msgids = ['p1@x', 'p2@x']
@@ -624,7 +621,7 @@ class TestRethreadIntegration:
         p1 = _make_msg(
             'p1@x',
             '[PATCH 1/2] First patch',
-            body='---\n a.c | 1 +\n 1 file changed\n\ndiff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1 +1 @@\n-old\n+new\n',
+            body=pos_diff(1),
         )
         review = _make_msg(
             'rev@x',
@@ -637,7 +634,7 @@ class TestRethreadIntegration:
         p2 = _make_msg(
             'p2@x',
             '[PATCH 2/2] Second patch',
-            body='---\n b.c | 1 +\n 1 file changed\n\ndiff --git a/b.c b/b.c\n--- a/b.c\n+++ b/b.c\n@@ -1 +1 @@\n-old\n+new\n',
+            body=pos_diff(2),
         )
         all_msgs = [p1, review, p2]
         msgids = ['p1@x', 'p2@x']
@@ -650,29 +647,6 @@ class TestRethreadIntegration:
             t.name == 'Reviewed-by' for t in lser.patches[1].followup_trailers
         )
         assert has_reviewed_by
-
-    def test_wrong_expected_fixed(self) -> None:
-        """Patches claiming 1/1 each should have expected fixed to match actual count."""
-        p1 = _make_msg(
-            'p1@x',
-            '[PATCH 1/1] First',
-            body='---\n a.c | 1 +\n 1 file changed\n\ndiff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1 +1 @@\n-old\n+new\n',
-        )
-        p2 = _make_msg(
-            'p2@x',
-            '[PATCH 1/1] Second',
-            body='---\n b.c | 1 +\n 1 file changed\n\ndiff --git a/b.c b/b.c\n--- a/b.c\n+++ b/b.c\n@@ -1 +1 @@\n-old\n+new\n',
-        )
-        all_msgs = [p1, p2]
-        msgids = ['p1@x', 'p2@x']
-
-        # Both say 1/1 but there are 2 patches. After renumber_series,
-        # expected should be 2 for both.
-        _, patch_msgs = b4.LoreSeries.identify_cover_letter(all_msgs, msgids)
-        b4.LoreSeries.renumber_patches(patch_msgs)
-        for msg in patch_msgs:
-            subj = b4.LoreSubject(msg['Subject'])
-            assert subj.expected == 2
 
 
 # ===========================================================================
@@ -718,7 +692,6 @@ class TestDiscoverRethreadSeries:
         other = _make_msg('o@x', '[PATCH 1/5] Unrelated series')
 
         result = self._mock_discover(seed, [seed, match, other])
-        assert 'o@x' not in result
         assert result == ['p1@x', 'p2@x']
 
     def test_filters_different_revision(self) -> None:
@@ -728,7 +701,6 @@ class TestDiscoverRethreadSeries:
         v1 = _make_msg('old@x', '[PATCH v1 1/2] Fix widget')
 
         result = self._mock_discover(seed, [seed, match, v1])
-        assert 'old@x' not in result
         assert result == ['p1@x', 'p2@x']
 
     def test_filters_replies(self) -> None:
@@ -738,7 +710,6 @@ class TestDiscoverRethreadSeries:
         reply = _make_msg('r@x', 'Re: [PATCH 1/2] First fix')
 
         result = self._mock_discover(seed, [seed, p2, reply])
-        assert 'r@x' not in result
         assert result == ['p1@x', 'p2@x']
 
     def test_bare_patch_discovery(self) -> None:
@@ -748,8 +719,7 @@ class TestDiscoverRethreadSeries:
         numbered = _make_msg('n@x', '[PATCH 1/3] Numbered patch')
 
         result = self._mock_discover(seed, [seed, p2, numbered])
-        assert 'n@x' not in result
-        assert set(result) == {'p1@x', 'p2@x'}
+        assert result == ['p1@x', 'p2@x']
 
     def test_no_results_returns_seed_only(self) -> None:
         """If search returns nothing, return only the seed msgid."""
@@ -810,25 +780,6 @@ class TestFetchRethreadMessagesProgress:
 # ===========================================================================
 
 
-def _diff_body(n: int) -> str:
-    """A self-contained one-file diff, distinct per patch position."""
-    return (
-        f'Change part {n}.\n\n'
-        'Signed-off-by: Ajay <ajay@oss.qualcomm.com>\n'
-        '---\n'
-        f' f{n}.c | 1 +\n'
-        ' 1 file changed, 1 insertion(+)\n\n'
-        f'diff --git a/f{n}.c b/f{n}.c\n'
-        'index aaa..bbb 100644\n'
-        f'--- a/f{n}.c\n'
-        f'+++ b/f{n}.c\n'
-        '@@ -1,3 +1,4 @@\n'
-        f' void f{n}(void) {{\n'
-        f'+    bar{n}();\n'
-        ' }\n'
-    )
-
-
 def _make_patch(
     msgid: str,
     n: int,
@@ -847,7 +798,7 @@ def _make_patch(
         body = 'Cover letter blurb.\n'
     else:
         subj = f'[PATCH v{rev} {n}/{m}] thing: part {n}'
-        body = _diff_body(n)
+        body = pos_diff(n)
     return _make_msg(
         msgid,
         subj,
@@ -902,6 +853,30 @@ def _fake_lore(
     )
 
 
+def _threads(
+    *groups: List[email.message.EmailMessage],
+) -> Dict[str, List[email.message.EmailMessage]]:
+    """The thread lore returns for each msgid, given each send's messages.
+
+    A properly threaded send (every message after the first replies to it)
+    comes back whole for any of its msgids; every message of a broken send
+    is a thread of its own.
+    """
+    threads: Dict[str, List[email.message.EmailMessage]] = {}
+    for group in groups:
+        threaded = all(m.get('In-Reply-To') for m in group[1:])
+        for m in group:
+            threads[str(b4.LoreMessage.get_clean_msgid(m))] = group if threaded else [m]
+    return threads
+
+
+def _msgids(msgs: List[email.message.EmailMessage]) -> List[str]:
+    return sorted(str(b4.LoreMessage.get_clean_msgid(m)) for m in msgs)
+
+
+RESEND_IDS = ['r1@q', 'r2@q', 'r3@q', 'r4@q']
+
+
 class TestFindThreadedCopy:
     """b4.find_threaded_copy() detects a self-contained properly-threaded copy."""
 
@@ -909,23 +884,20 @@ class TestFindThreadedCopy:
         """A correctly-threaded resend in lore is returned over the broken set."""
         broken = _broken_send()
         resend = _threaded_resend()
-        threads = {str(b4.LoreMessage.get_clean_msgid(m)): [m] for m in broken}
-        for m in resend:
-            threads[str(b4.LoreMessage.get_clean_msgid(m))] = resend
+        threads = _threads(broken, resend)
         t_patch, s_patch = _fake_lore(threads, resend)
         with t_patch, s_patch:
             result = b4.find_threaded_copy(broken)
         assert result is not None
         root, msgs = result
-        got = {b4.LoreMessage.get_clean_msgid(m) for m in msgs}
-        assert root in {'r1@q', 'r2@q', 'r3@q', 'r4@q'}
+        assert root in RESEND_IDS
         # The full resend came back, not the broken stitch.
-        assert {'r1@q', 'r2@q', 'r3@q', 'r4@q'} <= got
+        assert _msgids(msgs) == RESEND_IDS
 
     def test_no_copy_returns_none(self) -> None:
         """With no properly-threaded resend, nothing is preferred."""
         broken = _broken_send()
-        threads = {str(b4.LoreMessage.get_clean_msgid(m)): [m] for m in broken}
+        threads = _threads(broken)
         t_patch, s_patch = _fake_lore(threads, broken)
         with t_patch, s_patch:
             assert b4.find_threaded_copy(broken) is None
@@ -933,15 +905,15 @@ class TestFindThreadedCopy:
     def test_already_threaded_input_needs_no_network(self) -> None:
         """If the input is itself a complete thread, return it without searching."""
         resend = _threaded_resend()
-        threads = {str(b4.LoreMessage.get_clean_msgid(m)): resend for m in resend}
+        threads = _threads(resend)
         # Search returns nothing — proves we don't rely on it for this case.
         t_patch, s_patch = _fake_lore(threads, [])
         with t_patch, s_patch:
             result = b4.find_threaded_copy(resend)
         assert result is not None
-        _root, msgs = result
-        got = {b4.LoreMessage.get_clean_msgid(m) for m in msgs}
-        assert {'r1@q', 'r2@q', 'r3@q', 'r4@q'} <= got
+        root, msgs = result
+        assert root in RESEND_IDS
+        assert _msgids(msgs) == RESEND_IDS
 
     def test_single_patch_series_returns_none(self) -> None:
         """A one-patch series has nothing a resend would fix."""
@@ -972,37 +944,33 @@ class TestRetrieveRethreadedResendPreference:
         """A properly-threaded resend is used as-is (was_rethreaded == False)."""
         broken = _broken_send()
         resend = _threaded_resend()
-        threads = {str(b4.LoreMessage.get_clean_msgid(m)): [m] for m in broken}
-        for m in resend:
-            threads[str(b4.LoreMessage.get_clean_msgid(m))] = resend
+        threads = _threads(broken, resend)
         t_patch, s_patch = _fake_lore(threads, resend)
         with t_patch, s_patch:
             _cover, msgs, was_rethreaded = b4.retrieve_rethreaded_messages(
                 self._cmdargs(['c1@q', 'c2@q', 'c3@q', 'c4@q'])
             )
         assert was_rethreaded is False
-        got = {b4.LoreMessage.get_clean_msgid(m) for m in msgs}
-        assert {'r2@q', 'r3@q', 'r4@q'} <= got
+        assert _msgids(msgs) == RESEND_IDS
 
     def test_stitches_when_no_resend(self) -> None:
         """With no resend, the broken patches are stitched (was_rethreaded True)."""
         broken = _broken_send()
-        threads = {str(b4.LoreMessage.get_clean_msgid(m)): [m] for m in broken}
+        threads = _threads(broken)
         t_patch, s_patch = _fake_lore(threads, broken)
         with t_patch, s_patch:
             _cover, msgs, was_rethreaded = b4.retrieve_rethreaded_messages(
                 self._cmdargs(['c1@q', 'c2@q', 'c3@q', 'c4@q'])
             )
         assert was_rethreaded is True
-        got = {b4.LoreMessage.get_clean_msgid(m) for m in msgs}
-        assert {'c2@q', 'c3@q', 'c4@q'} <= got
+        assert _msgids(msgs) == ['c1@q', 'c2@q', 'c3@q', 'c4@q']
 
 
 class TestFindThreadedCopyTargetedRevision:
-    """Option 2: find_threaded_copy can target a specific (older) revision."""
+    """find_threaded_copy can target a specific (older) revision."""
 
     def test_targets_named_revision(self) -> None:
-        # all_msgs holds a broken v6 plus an unrelated v7; target v6's resend.
+        """With a broken v6 and an unrelated v7 in hand, v6's resend is found."""
         broken_v6 = _broken_send()
         v7 = [
             _make_patch('s1@q', 0, 2, 7),
@@ -1011,20 +979,19 @@ class TestFindThreadedCopyTargetedRevision:
         ]
         resend_v6 = _threaded_resend()
         all_in = broken_v6 + v7
-        threads = {str(b4.LoreMessage.get_clean_msgid(m)): [m] for m in all_in}
-        for m in resend_v6:
-            threads[str(b4.LoreMessage.get_clean_msgid(m))] = resend_v6
+        threads = _threads(broken_v6, v7, resend_v6)
         t_patch, s_patch = _fake_lore(threads, resend_v6)
         with t_patch, s_patch:
             result = b4.find_threaded_copy(all_in, revision=6)
         assert result is not None
-        _root, msgs = result
-        got = {b4.LoreMessage.get_clean_msgid(m) for m in msgs}
-        assert {'r2@q', 'r3@q', 'r4@q'} <= got
+        root, msgs = result
+        assert root in RESEND_IDS
+        assert _msgids(msgs) == RESEND_IDS
 
     def test_missing_revision_returns_none(self) -> None:
+        """Asking for a revision that is not in the messages finds nothing."""
         broken_v6 = _broken_send()
-        threads = {str(b4.LoreMessage.get_clean_msgid(m)): [m] for m in broken_v6}
+        threads = _threads(broken_v6)
         t_patch, s_patch = _fake_lore(threads, broken_v6)
         with t_patch, s_patch:
             assert b4.find_threaded_copy(broken_v6, revision=99) is None
