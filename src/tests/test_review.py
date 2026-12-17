@@ -1694,10 +1694,11 @@ class TestAddrsToLines:
         assert lines[0] == 'Alice <alice@example.com>'
         assert lines[1] == 'bob@example.com'
 
-    def test_quoted_name(self) -> None:
+    def test_name_with_specials_stays_quoted(self) -> None:
+        """A comma in a display name must keep its quotes, or the line the
+        user edits would parse back as two addresses."""
         header = '"O\'Brien, Alice" <alice@example.com>'
-        result = review_tui._addrs_to_lines(header)
-        assert 'alice@example.com' in result
+        assert review_tui._addrs_to_lines(header) == header
 
 
 @requires_textual
@@ -1774,22 +1775,25 @@ class TestValidateAddrs:
 class TestAddrsRoundTrip:
     """Round-trip: _addrs_to_lines → _lines_to_header preserves addresses."""
 
-    def test_single_named(self) -> None:
-        header = 'Alice <alice@example.com>'
+    @pytest.mark.parametrize(
+        'header',
+        [
+            pytest.param('Alice <alice@example.com>', id='single-named'),
+            pytest.param(
+                'Alice <alice@example.com>, Bob <bob@example.com>', id='multiple'
+            ),
+            pytest.param(
+                '"O\'Brien, Alice" <alice@example.com>, bob@example.com',
+                id='comma-in-name',
+            ),
+        ],
+    )
+    def test_untouched_header_survives(self, header: str) -> None:
+        """Recipients the user leaves alone in the editor must validate and
+        come back exactly as they went in."""
         lines = review_tui._addrs_to_lines(header)
-        result = review_tui._lines_to_header(lines)
-        assert 'alice@example.com' in result
-        assert 'Alice' in result
-
-    def test_multiple(self) -> None:
-        header = 'Alice <alice@example.com>, Bob <bob@example.com>'
-        lines = review_tui._addrs_to_lines(header)
-        result = review_tui._lines_to_header(lines)
-        assert 'alice@example.com' in result
-        assert 'bob@example.com' in result
-
-    def test_empty(self) -> None:
-        assert review_tui._lines_to_header(review_tui._addrs_to_lines('')) == ''
+        assert review_tui._validate_addrs(lines) is None
+        assert review_tui._lines_to_header(lines) == header
 
 
 # -- Tests for make_review_magic_json() --------------------------------------

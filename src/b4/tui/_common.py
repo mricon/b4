@@ -518,6 +518,12 @@ def _addrs_to_lines(header_str: str) -> str:
         if not addr:
             continue
         if name and name != addr:
+            # Quote names with specials (usually "Last, First"), or the
+            # edited line parses back as two addresses.  formataddr is not
+            # used because it would RFC 2047-encode non-ASCII names in a
+            # field meant for humans to edit.
+            if b4.qspecials.search(name):
+                name = f'"{email.utils.quote(name)}"'
             lines.append(f'{name} <{addr}>')
         else:
             lines.append(addr)
