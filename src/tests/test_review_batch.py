@@ -159,23 +159,38 @@ class TestNeedsAgentReview:
     @pytest.mark.parametrize(
         'entry,expected',
         [
-            (_agent_review(), True),
-            ({'name': 'x', 'source': 'other', 'note': 'n'}, False),
+            pytest.param(_agent_review(), True, id='agent'),
+            pytest.param(
+                {'name': 'x', 'source': 'other', 'note': 'n'}, False, id='other-source'
+            ),
             # Without a recorded source nothing is guessed, so a series is
             # never quietly left out over a review that may be someone else's
-            ({'name': AGENT_NAME, 'note': 'Looks fine'}, False),
-            ({'name': AGENT_NAME, 'comments': [{'text': 'x'}]}, False),
+            pytest.param(
+                {'name': AGENT_NAME, 'note': 'Looks fine'}, False, id='no-source-note'
+            ),
+            pytest.param(
+                {'name': AGENT_NAME, 'comments': [{'text': 'x'}]},
+                False,
+                id='no-source-comments',
+            ),
         ],
     )
     def test_is_agent_review(self, entry: Dict[str, Any], expected: bool) -> None:
         assert batch._is_agent_review(entry, 1) is expected
 
-    def test_series_without_reviews_needs_one(self) -> None:
-        assert batch._needs_agent_review(_tracking(), None)
-
-    @pytest.mark.parametrize('status', ['new', 'replied', 'snoozed', 'waiting'])
-    def test_only_reviewing_series(self, status: str) -> None:
-        assert not batch._needs_agent_review(_tracking(status), None)
+    @pytest.mark.parametrize(
+        'status,expected',
+        [
+            ('reviewing', True),
+            ('new', False),
+            ('replied', False),
+            ('snoozed', False),
+            ('waiting', False),
+        ],
+    )
+    def test_only_reviewing_series(self, status: str, expected: bool) -> None:
+        """A series without reviews needs one only while it is under review."""
+        assert batch._needs_agent_review(_tracking(status), None) is expected
 
     def test_review_on_series_or_any_patch_counts(self) -> None:
         reviews = {AGENT_EMAIL: _agent_review()}
@@ -294,6 +309,9 @@ class TestCmdAgent:
     def test_reviews_only_series_that_need_it(
         self, gitdir: str, agent_log: pathlib.Path
     ) -> None:
+        """Only series under review without an agent review are handed to
+        the agent, in a worktree of their own, and the review lands in the
+        tracking data with nothing left behind."""
         needs = create_review_branch(gitdir, 'needs', with_patch=True)
         create_review_branch(
             gitdir,
@@ -312,6 +330,10 @@ class TestCmdAgent:
         # The series is checked out for the agent away from the main tree,
         # with no review files waiting for it
         assert runs[0]['toplevel'] == self._worktree(gitdir)
+        # While the agent works, the rest of b4 and git must see the branch
+        # as checked out, so that nothing rewrites or deletes it underneath
+        # the agent (b4.git_branch_checked_out() asks `git worktree list`)
+        assert f'refs/heads/{needs}' in runs[0]['worktree_branches']
         assert runs[0]['status'] == ''
         assert runs[0]['pending'] == []
         # ...but is told that is where its review goes
@@ -390,21 +412,6 @@ class TestCmdAgent:
             entry = self._agent_note(gitdir, branch)
             assert entry is not None
             assert entry['note'] == 'No issues found'
-        self._assert_no_worktree(gitdir)
-
-    def test_branch_under_review_is_checked_out(
-        self, gitdir: str, agent_log: pathlib.Path
-    ) -> None:
-        """While the agent works on a branch, the rest of b4 and git must see
-        it as checked out, so that nothing rewrites or deletes it underneath
-        the agent (b4.git_branch_checked_out() asks `git worktree list`)."""
-        needs = create_review_branch(gitdir, 'needs', with_patch=True)
-
-        self._run()
-
-        runs = self._invocations(agent_log)
-        assert [run['branch'] for run in runs] == [needs]
-        assert f'refs/heads/{needs}' in runs[0]['worktree_branches']
         self._assert_no_worktree(gitdir)
 
     def test_dry_run_lists_without_running(
@@ -693,17 +700,27 @@ class TestCmdAgent:
         assert 'will select it again' in caplog.text
 
     def test_rejects_empty_agent_name(
-        self, gitdir: str, agent_log: pathlib.Path
+        self,
+        gitdir: str,
+        agent_log: pathlib.Path,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
+        """An empty --agent-name would match no review and select every
+        series on every run, so it is refused up front."""
         create_review_branch(gitdir, 'needs', with_patch=True)
 
         with pytest.raises(SystemExit) as exc:
             self._run(agent_name='')
 
         assert exc.value.code == 1
+        assert '--agent-name needs a reviewer name' in caplog.text
         assert self._invocations(agent_log) == []
 
-    def test_requires_agent_configuration(self, gitdir: str) -> None:
+    def test_requires_agent_configuration(
+        self, gitdir: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Without an agent configured the batch stops before touching any
+        series, and says which settings are missing."""
         needs = create_review_branch(gitdir, 'needs', with_patch=True)
         tip = self._tip(gitdir, needs)
 
@@ -711,6 +728,10 @@ class TestCmdAgent:
             self._run()
 
         assert exc.value.code == 1
+        assert (
+            'Review agent not configured (set b4.review-agent-batch-command or '
+            'b4.review-agent-command and b4.review-agent-prompt-path)'
+        ) in caplog.text
         assert self._tip(gitdir, needs) == tip
 
     @pytest.mark.parametrize('interactive_configured', [False, True])
@@ -898,7 +919,10 @@ class TestCmdAgent:
         # An agent that gives up half way has reviewed nothing, and what it
         # did write is gone by the time the next one starts
         assert exc.value.code == 1
-        assert caplog.text.count('agent exited with code 3') >= 2
+        for branch in (first, second):
+            assert f'Agent review failed for {branch}: agent exited with code 3' in (
+                caplog.text
+            )
         runs = self._invocations(log)
         assert [run['branch'] for run in runs] == [first, second]
         assert [run['pending'] for run in runs] == [[], []]
@@ -1102,23 +1126,27 @@ class TestCmdAgent:
         assert b4.git_get_current_branch(gitdir) == mine
         self._assert_no_worktree(gitdir)
 
-    @pytest.mark.parametrize('linked', [False, True])
-    def test_replaces_worktree_left_by_interrupted_batch(
-        self, gitdir: str, agent_log: pathlib.Path, linked: bool
+    @pytest.mark.parametrize('state', ['registered', 'unregistered', 'deleted-by-hand'])
+    def test_replaces_stale_worktree(
+        self, gitdir: str, agent_log: pathlib.Path, state: str
     ) -> None:
+        """A batch that was killed leaves its worktree behind, complete with
+        whatever the agent did there, still registered with git or as a
+        plain directory git has no record of; or the user deleted the
+        directory while git still has it down as holding the branch.  The
+        next batch must start from a clean checkout in every case."""
         needs = create_review_branch(gitdir, 'needs', with_patch=True)
-        # A batch that was killed leaves its worktree behind, complete with
-        # whatever the agent did there...
         stale = self._worktree(gitdir)
-        if linked:
-            # ...still registered with git
+        if state == 'unregistered':
+            os.makedirs(stale)
+        else:
             ecode, _out = b4.git_run_command(gitdir, ['worktree', 'add', stale, needs])
             assert ecode == 0
+        if state == 'deleted-by-hand':
+            shutil.rmtree(stale)
         else:
-            # ...or a plain directory git has no record of
-            os.makedirs(stale)
-        with open(os.path.join(stale, 'leftover.txt'), 'w') as fh:
-            fh.write('leftover\n')
+            with open(os.path.join(stale, 'leftover.txt'), 'w') as fh:
+                fh.write('leftover\n')
 
         self._run()
 
@@ -1129,22 +1157,6 @@ class TestCmdAgent:
         entry = self._agent_note(gitdir, needs)
         assert entry is not None
         assert entry['note'] == 'No issues found'
-        self._assert_no_worktree(gitdir)
-
-    def test_replaces_worktree_that_was_deleted_by_hand(
-        self, gitdir: str, agent_log: pathlib.Path
-    ) -> None:
-        needs = create_review_branch(gitdir, 'needs', with_patch=True)
-        # Git still has the worktree down as holding the branch
-        stale = self._worktree(gitdir)
-        ecode, _out = b4.git_run_command(gitdir, ['worktree', 'add', stale, needs])
-        assert ecode == 0
-        shutil.rmtree(stale)
-
-        self._run()
-
-        assert self._branches(agent_log) == [needs]
-        assert self._agent_note(gitdir, needs) is not None
         self._assert_no_worktree(gitdir)
 
     def test_only_one_batch_at_a_time(
