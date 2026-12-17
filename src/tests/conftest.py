@@ -128,14 +128,7 @@ def add_unpopulated_submodule() -> Callable[..., str]:
 def gitdir(
     request: pytest.FixtureRequest, tmp_path: pathlib.Path
 ) -> Generator[str, None, None]:
-    sampledir = os.path.join(request.path.parent, 'samples')
-    # look for bundle file specific to the calling fspath
-    bname = request.path.name[5:-3]
-    bfile = os.path.join(sampledir, f'{bname}-gitdir.bundle')
-    if not os.path.exists(bfile):
-        # Fall back to the default
-        bfile = os.path.join(sampledir, 'gitdir.bundle')
-    assert os.path.exists(bfile)
+    bfile = os.path.join(request.path.parent, 'samples', 'gitdir.bundle')
     dest = os.path.join(tmp_path, 'repo')
     args = ['clone', '--branch', 'master', bfile, dest]
     out, _logstr = b4.git_run_command(None, args)
