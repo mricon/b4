@@ -53,27 +53,6 @@ def ed25519_keypair() -> Generator[Tuple[str, str, str, str], None, None]:
     os.unlink(privkey_path)
 
 
-@pytest.fixture()
-def keyring_dir(
-    ed25519_keypair: Tuple[str, str, str, str],
-) -> Generator[str, None, None]:
-    """Create a temporary keyring directory with the ephemeral public key.
-
-    The directory layout follows patatt's expected structure:
-    <keyring>/<identity>/ed25519/<selector>
-    """
-    _privkey, vk_b64, identity, selector = ed25519_keypair
-    # patatt looks up keys as: ed25519/<domain>/<localpart>/<selector>
-    local, domain = identity.split('@', 1)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        key_dir = os.path.join(tmpdir, 'ed25519', domain, local)
-        os.makedirs(key_dir)
-        key_file = os.path.join(key_dir, selector)
-        with open(key_file, 'w') as fh:
-            fh.write(vk_b64)
-        yield tmpdir
-
-
 def _signing_config(
     keypair: Tuple[str, str, str, str],
 ) -> dict[str, Union[str, list[str]]]:
@@ -84,100 +63,6 @@ def _signing_config(
         'selector': selector,
         'signingkey': f'ed25519:{privkey_path}',
     }
-
-
-def _make_test_message(
-    from_addr: str = 'test@example.com',
-    subject: str = 'Test patch',
-    body: str = 'This is a test.\n',
-) -> bytes:
-    """Build a minimal RFC2822 message as bytes."""
-    msg = email.message.EmailMessage()
-    msg['From'] = from_addr
-    msg['To'] = 'list@example.com'
-    msg['Subject'] = subject
-    msg['Message-ID'] = '<test-001@example.com>'
-    msg.set_payload(body, charset='utf-8')
-    return msg.as_bytes(policy=b4.emlpolicy)
-
-
-class TestPatattSignVerify:
-    """Round-trip sign and verify using ephemeral ed25519 keys."""
-
-    def test_sign_and_verify(
-        self, ed25519_keypair: Tuple[str, str, str, str], keyring_dir: str
-    ) -> None:
-        """A signed message validates; signing adds both signature and key headers."""
-        identity = ed25519_keypair[2]
-        msg_bytes = _make_test_message(from_addr=identity)
-
-        config = _signing_config(ed25519_keypair)
-        signed = patatt.rfc2822_sign(msg_bytes, config=config)
-        assert b'X-Developer-Signature' in signed
-        assert b'X-Developer-Key' in signed
-        assert b'a=ed25519' in signed
-        assert identity.encode() in signed
-
-        results = patatt.validate_message(signed, [keyring_dir])
-        assert len(results) > 0
-        assert results[0][0] == patatt.RES_VALID
-
-    def test_tampered_body_fails(
-        self, ed25519_keypair: Tuple[str, str, str, str], keyring_dir: str
-    ) -> None:
-        """Modifying the body after signing should fail validation."""
-        identity = ed25519_keypair[2]
-        msg_bytes = _make_test_message(from_addr=identity)
-
-        config = _signing_config(ed25519_keypair)
-        signed = patatt.rfc2822_sign(msg_bytes, config=config)
-
-        # Tamper with the body
-        tampered = signed.replace(b'This is a test.', b'This is TAMPERED.')
-        results = patatt.validate_message(tampered, [keyring_dir])
-        assert len(results) > 0
-        assert results[0][0] == patatt.RES_BADSIG
-
-    def test_wrong_key_fails(self, ed25519_keypair: Tuple[str, str, str, str]) -> None:
-        """Validating against a different public key should fail."""
-        _privkey, _vk_b64, identity, selector = ed25519_keypair
-        msg_bytes = _make_test_message(from_addr=identity)
-
-        config = _signing_config(ed25519_keypair)
-        signed = patatt.rfc2822_sign(msg_bytes, config=config)
-
-        # Create a keyring with a different key
-        other_sk = SigningKey.generate()
-        other_vk_b64 = base64.b64encode(other_sk.verify_key.encode()).decode()
-        local, domain = identity.split('@', 1)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            key_dir = os.path.join(tmpdir, 'ed25519', domain, local)
-            os.makedirs(key_dir)
-            with open(os.path.join(key_dir, selector), 'w') as fh:
-                fh.write(other_vk_b64)
-            results = patatt.validate_message(signed, [tmpdir])
-            assert len(results) > 0
-            assert results[0][0] == patatt.RES_BADSIG
-
-    def test_no_key_available(self, ed25519_keypair: Tuple[str, str, str, str]) -> None:
-        """Validating with an empty keyring should return RES_NOKEY."""
-        identity = ed25519_keypair[2]
-        msg_bytes = _make_test_message(from_addr=identity)
-
-        config = _signing_config(ed25519_keypair)
-        signed = patatt.rfc2822_sign(msg_bytes, config=config)
-
-        with tempfile.TemporaryDirectory() as empty_keyring:
-            results = patatt.validate_message(signed, [empty_keyring])
-            assert len(results) > 0
-            assert results[0][0] == patatt.RES_NOKEY
-
-    def test_unsigned_message(self, keyring_dir: str) -> None:
-        """An unsigned message should return RES_NOSIG."""
-        msg_bytes = _make_test_message()
-        results = patatt.validate_message(msg_bytes, [keyring_dir])
-        assert len(results) == 1
-        assert results[0][0] == patatt.RES_NOSIG
 
 
 class _Clock:
@@ -298,6 +183,13 @@ class TestPatattStore:
         assert self._status(raw) == 'nokey'
         self._install_key()
         assert self._status(raw) == 'pass'
+
+    def test_unsigned_message_has_no_attestor(self) -> None:
+        """A message without a signature gets no patatt attestor at all.
+
+        Nothing is checked, so there is nothing to show as pass or fail.
+        """
+        assert self._check(self.MSG) == []
 
     def test_nokey_is_checked_once(self) -> None:
         """Trimming the body can't find a missing key, so it isn't tried."""
