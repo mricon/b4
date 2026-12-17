@@ -5,7 +5,10 @@
 #
 """Tests for ``b4 review show-info``."""
 
+import contextlib
 import json
+import logging
+from typing import Any, Dict, Optional
 from unittest.mock import patch as mock_patch
 
 import pytest
@@ -51,17 +54,15 @@ class TestGetReviewInfo:
         assert info['sender'] == 'Alice Author <alice@example.com>'
 
     def test_commit_keys(self, gitdir: str) -> None:
+        """Scripts get the subject of every patch commit, keyed by commit."""
         branch = create_review_branch(gitdir, 'commit-keys-test', num_real_commits=3)
         info = get_review_info(gitdir, branch)
 
         assert info['num-patches'] == 3
-        commit_keys = [k for k in info if k.startswith('commit-')]
-        assert len(commit_keys) == 3
-        # Each commit key should have a subject value
-        for k in commit_keys:
-            val = info[k]
-            assert isinstance(val, str)
-            assert len(val) > 0
+        # One commit-<short sha> key per patch, in series order
+        assert [v for k, v in info.items() if k.startswith('commit-')] == [
+            f'patch {i}: do thing {i}' for i in (1, 2, 3)
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -70,33 +71,39 @@ class TestGetReviewInfo:
 
 
 class TestShowReviewInfo:
-    def test_all_keys(self, gitdir: str, capsys: pytest.CaptureFixture[str]) -> None:
-        create_review_branch(gitdir, 'show-all-test', subject='All keys test')
-        show_review_info('b4/review/show-all-test:_all')
-        out = capsys.readouterr().out
-        assert 'branch: b4/review/show-all-test' in out
-        assert 'change-id: show-all-test' in out
-        assert 'subject: All keys test' in out
-
-    def test_single_key(self, gitdir: str, capsys: pytest.CaptureFixture[str]) -> None:
-        create_review_branch(gitdir, 'single-key-test', status='applied')
-        show_review_info('b4/review/single-key-test:status')
-        out = capsys.readouterr().out
-        assert out.strip() == 'applied'
-
-    def test_named_branch(
-        self, gitdir: str, capsys: pytest.CaptureFixture[str]
+    @pytest.mark.parametrize(
+        'spec',
+        [
+            pytest.param('b4/review/show-all-test:_all', id='explicit-all'),
+            pytest.param('b4/review/show-all-test', id='branch-alone-means-all'),
+        ],
+    )
+    def test_all_keys(
+        self, gitdir: str, capsys: pytest.CaptureFixture[str], spec: str
     ) -> None:
-        branch = create_review_branch(gitdir, 'named-branch-test')
-        show_review_info(branch)
-        out = capsys.readouterr().out
-        assert 'branch: b4/review/named-branch-test' in out
+        """Asking for _all, or naming just the branch, prints every key."""
+        create_review_branch(gitdir, 'show-all-test', subject='All keys test')
+        show_review_info(spec)
+        lines = capsys.readouterr().out.splitlines()
+        assert 'branch: b4/review/show-all-test' in lines
+        assert 'change-id: show-all-test' in lines
+        assert 'subject: All keys test' in lines
 
-    def test_shorthand(self, gitdir: str, capsys: pytest.CaptureFixture[str]) -> None:
-        create_review_branch(gitdir, 'shorthand-test')
-        show_review_info('shorthand-test:status')
-        out = capsys.readouterr().out
-        assert out.strip() == 'reviewing'
+    @pytest.mark.parametrize(
+        'spec',
+        [
+            pytest.param('b4/review/single-key-test:status', id='full-branch'),
+            pytest.param('single-key-test:status', id='shorthand'),
+        ],
+    )
+    def test_single_key(
+        self, gitdir: str, capsys: pytest.CaptureFixture[str], spec: str
+    ) -> None:
+        """A single key prints only its value, and the b4/review/ prefix
+        may be left out of the branch name."""
+        create_review_branch(gitdir, 'single-key-test', status='applied')
+        show_review_info(spec)
+        assert capsys.readouterr().out == 'applied\n'
 
     @pytest.mark.parametrize(
         'spec',
@@ -106,8 +113,10 @@ class TestShowReviewInfo:
         ],
     )
     def test_bad_branch_exits(self, gitdir: str, spec: str) -> None:
-        with pytest.raises(SystemExit):
+        """Only an existing review branch can be described."""
+        with pytest.raises(SystemExit) as exc:
             show_review_info(spec)
+        assert exc.value.code == 1
 
     def test_json_output(self, gitdir: str, capsys: pytest.CaptureFixture[str]) -> None:
         create_review_branch(gitdir, 'json-test', subject='JSON output test')
@@ -134,11 +143,18 @@ class TestListReviewBranches:
         assert 'list-alpha' in out
         assert 'list-bravo' in out
 
-    def test_list_empty(self, gitdir: str, capsys: pytest.CaptureFixture[str]) -> None:
-        list_review_branches()
-        # Should not crash; logger.info prints the message
-        out = capsys.readouterr().out
-        assert out == ''  # message goes to logger, not stdout
+    def test_list_empty(
+        self,
+        gitdir: str,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """With no review branches the user is told so on the log, and
+        stdout stays empty for scripts."""
+        with caplog.at_level(logging.INFO, logger='b4'):
+            list_review_branches()
+        assert capsys.readouterr().out == ''
+        assert 'No review branches found' in caplog.messages
 
     def test_list_json(self, gitdir: str, capsys: pytest.CaptureFixture[str]) -> None:
         create_review_branch(gitdir, 'json-alpha', subject='Alpha JSON')
@@ -159,32 +175,46 @@ class TestListReviewBranches:
 
 
 class TestTargetBranchInInfo:
-    def test_target_branch_in_info(self, gitdir: str) -> None:
-        """Branch with target-branch in tracking data includes it in info."""
-        branch_name = create_review_branch(
+    @pytest.mark.parametrize(
+        'series_extra,default,expected',
+        [
+            # The per-series target wins
+            pytest.param(
+                {'target-branch': 'sound/for-next'},
+                None,
+                'sound/for-next',
+                id='per-series',
+            ),
+            # No per-series target + single config value = fallback shown
+            pytest.param(
+                None, 'regulator/for-next', 'regulator/for-next', id='fallback'
+            ),
+            pytest.param(None, None, None, id='none'),
+        ],
+    )
+    def test_target_branch_in_info(
+        self,
+        gitdir: str,
+        series_extra: Optional[Dict[str, Any]],
+        default: Optional[str],
+        expected: Optional[str],
+    ) -> None:
+        """show-info reports where the series is meant to go."""
+        branch = create_review_branch(
             gitdir,
             'target-info-test',
             subject='Target info test',
-            sender_name='Test',
-            series_extra={'target-branch': 'sound/for-next'},
+            series_extra=series_extra,
         )
-        info = get_review_info(gitdir, branch_name)
-        assert info['target-branch'] == 'sound/for-next'
-
-    def test_target_branch_fallback(self, gitdir: str) -> None:
-        """No per-series target + single config value = fallback shown."""
-        branch = create_review_branch(
-            gitdir, 'target-fallback-test', subject='Fallback test'
+        # Without a default the real config lookup runs, which has none
+        fallback = (
+            mock_patch(
+                'b4.review.tracking.get_review_target_branch_default',
+                return_value=default,
+            )
+            if default
+            else contextlib.nullcontext()
         )
-        with mock_patch(
-            'b4.review.tracking.get_review_target_branch_default',
-            return_value='regulator/for-next',
-        ):
+        with fallback:
             info = get_review_info(gitdir, branch)
-        assert info['target-branch'] == 'regulator/for-next'
-
-    def test_target_branch_none(self, gitdir: str) -> None:
-        """No per-series target + no config = None."""
-        branch = create_review_branch(gitdir, 'target-none-test', subject='None test')
-        info = get_review_info(gitdir, branch)
-        assert info['target-branch'] is None
+        assert info['target-branch'] == expected
