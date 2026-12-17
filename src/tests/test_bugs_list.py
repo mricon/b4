@@ -13,7 +13,7 @@ has the ``[bugs]`` extra installed.
 import argparse
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Any, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pytest
 
@@ -165,17 +165,19 @@ class TestBugToDict:
             'last_activity': (_EPOCH + timedelta(hours=5)).isoformat(),
         }
 
-    def test_closed_status(self) -> None:
-        assert bug_to_dict(_bug(status=Status.CLOSED))['status'] == 'closed'
-
-    def test_last_activity_falls_back_to_creation(self) -> None:
-        assert bug_to_dict(_bug())['last_activity'] == _EPOCH.isoformat()
-
-    def test_is_json_serialisable(self) -> None:
-        bug = _bug(labels={'lifecycle:triaged'}, comments=[_comment('root@x')])
-        assert json.loads(json.dumps(bug_to_dict(bug)))['labels'] == [
-            'lifecycle:triaged'
-        ]
+    @pytest.mark.parametrize(
+        'kwargs,key,expected',
+        [
+            pytest.param({'status': Status.CLOSED}, 'status', 'closed', id='closed'),
+            # A bug without comments has had no activity since it was filed
+            pytest.param({}, 'last_activity', _EPOCH.isoformat(), id='no-comments'),
+        ],
+    )
+    def test_field(self, kwargs: Dict[str, Any], key: str, expected: str) -> None:
+        """Fields that depend on the bug's state, beyond the open bug that
+        test_shape covers.  JSON round-tripping is covered by
+        TestCmdListJson."""
+        assert bug_to_dict(_bug(**kwargs))[key] == expected
 
 
 class TestCmdListJson:
@@ -217,26 +219,30 @@ class TestCmdListJson:
 
 
 class TestNonInteractive:
-    def test_no_repo_fails_with_a_reason(
-        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    @pytest.mark.parametrize(
+        'toplevel,slug',
+        [
+            pytest.param(None, 'no-repo', id='no-repo'),
+            pytest.param('/nope', 'no-identity', id='no-identity'),
+        ],
+    )
+    def test_fails_with_a_reason(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        toplevel: Optional[str],
+        slug: str,
     ) -> None:
-        monkeypatch.setattr(b4, 'git_get_toplevel', lambda *a, **kw: None)
-        with pytest.raises(SystemExit) as exc:
-            b4.bugs._get_repo(_args(json_output=True, no_interactive=True))
-        assert exc.value.code == 1
-        assert json.loads(capsys.readouterr().out)['error'] == 'no-repo'
-
-    def test_no_identity_fails_with_a_reason(
-        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        monkeypatch.setattr(b4, 'git_get_toplevel', lambda *a, **kw: '/nope')
+        """An agent cannot read the log, so each reason the listing cannot
+        run is reported as a JSON error slug."""
+        monkeypatch.setattr(b4, 'git_get_toplevel', lambda *a, **kw: toplevel)
         monkeypatch.setattr(
             b4.bugs, '_ensure_identity', lambda topdir, no_interactive=False: False
         )
         with pytest.raises(SystemExit) as exc:
             b4.bugs._get_repo(_args(json_output=True, no_interactive=True))
         assert exc.value.code == 1
-        assert json.loads(capsys.readouterr().out)['error'] == 'no-identity'
+        assert json.loads(capsys.readouterr().out)['error'] == slug
 
     def test_no_interactive_is_handed_to_ensure_identity(
         self, monkeypatch: pytest.MonkeyPatch
