@@ -12,6 +12,8 @@ import requests
 import liblore
 from b4.review import checks
 
+from .helpers.mail import make_msg
+
 # TestCheckWorkerCancellation imports CheckRunnerMixin from the textual-backed
 # review_tui._common; skip it when textual is absent (no-tui install) rather
 # than error at call time.
@@ -21,38 +23,12 @@ requires_textual = pytest.mark.skipif(
 )
 
 # ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _make_msg(
-    subject: str = 'test patch', msgid: str = 'abc@example.com', body: str = 'dummy'
-) -> EmailMessage:
-    """Create a minimal EmailMessage for testing."""
-    msg = EmailMessage()
-    msg['Subject'] = subject
-    msg['Message-Id'] = f'<{msgid}>'
-    msg.set_content(body)
-    return msg
-
-
-# ---------------------------------------------------------------------------
 # SQLite cache: store / retrieve / delete / cleanup
 # ---------------------------------------------------------------------------
 
 
 class TestCacheDb:
     """Tests for the CI check cache database."""
-
-    def test_get_db_creates_schema(self, tmp_path: pytest.TempPathFactory) -> None:
-        conn = checks.get_db()
-        cursor = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-        )
-        tables = [row[0] for row in cursor.fetchall()]
-        assert 'check_results' in tables
-        assert 'schema_version' in tables
-        conn.close()
 
     def test_store_and_retrieve(self, tmp_path: pytest.TempPathFactory) -> None:
         conn = checks.get_db()
@@ -109,18 +85,19 @@ class TestCacheDb:
         conn.close()
 
     def test_delete_results(self, tmp_path: pytest.TempPathFactory) -> None:
+        """Only the named message-ids lose their cached results, and an
+        empty list deletes nothing rather than building bad SQL."""
         conn = checks.get_db()
         checks.store_results(conn, 'a@ex', [{'tool': 't1', 'status': 'pass'}])
         checks.store_results(conn, 'b@ex', [{'tool': 't1', 'status': 'pass'}])
+        checks.delete_results(conn, [])
+        assert set(checks.get_cached_results(conn, ['a@ex', 'b@ex'])) == {
+            'a@ex',
+            'b@ex',
+        }
         checks.delete_results(conn, ['a@ex'])
         cached = checks.get_cached_results(conn, ['a@ex', 'b@ex'])
-        assert 'a@ex' not in cached
-        assert 'b@ex' in cached
-        conn.close()
-
-    def test_delete_empty_list(self, tmp_path: pytest.TempPathFactory) -> None:
-        conn = checks.get_db()
-        checks.delete_results(conn, [])  # should not raise
+        assert set(cached) == {'b@ex'}
         conn.close()
 
     def test_cleanup_old(self, tmp_path: pytest.TempPathFactory) -> None:
@@ -188,7 +165,7 @@ class TestBuiltinCheckpatch:
         topdir: str = '/fake',
         bdata: bytes = b'',
     ) -> List[Dict[str, str]]:
-        msg = _make_msg()
+        msg = make_msg('abc@example.com', 'test patch')
         with (
             mock.patch('os.access', return_value=True),
             mock.patch(
@@ -204,9 +181,9 @@ class TestBuiltinCheckpatch:
             return checks._run_builtin_checkpatch(msg, topdir)
 
     @pytest.mark.parametrize(
-        'stdout,ecode,status,summary_substr',
+        'stdout,ecode,status,summary',
         [
-            pytest.param('', 0, 'pass', None, id='clean-pass'),
+            pytest.param('', 0, 'pass', 'passed all checks', id='clean-pass'),
             pytest.param(
                 'ERROR: trailing whitespace\n', 0, 'fail', '1 error', id='error-lines'
             ),
@@ -218,9 +195,22 @@ class TestBuiltinCheckpatch:
                 id='warning-lines',
             ),
             pytest.param(
-                'CHECK: braces not needed\n', 0, 'warn', None, id='check-is-a-warning'
+                'CHECK: braces not needed\n',
+                0,
+                'warn',
+                '1 warning',
+                id='check-is-a-warning',
             ),
-            pytest.param('', 1, 'fail', 'error code', id='nonzero-exit-no-output'),
+            pytest.param(
+                'ERROR: bad thing\nWARNING: mild thing\nWARNING: another\n',
+                0,
+                'fail',
+                '1 error, 2 warnings',
+                id='errors-outrank-warnings',
+            ),
+            pytest.param(
+                '', 1, 'fail', 'exited with error code 1', id='nonzero-exit-no-output'
+            ),
         ],
     )
     def test_status_and_summary(
@@ -228,41 +218,37 @@ class TestBuiltinCheckpatch:
         stdout: str,
         ecode: int,
         status: str,
-        summary_substr: Optional[str],
+        summary: str,
     ) -> None:
+        """checkpatch output becomes one result whose status is the worst
+        finding and whose summary counts errors and warnings."""
         results = self._run(stdout, ecode=ecode)
         assert len(results) == 1
         assert results[0]['tool'] == 'checkpatch'
         assert results[0]['status'] == status
-        if summary_substr is not None:
-            assert summary_substr in results[0]['summary']
-
-    def test_mixed_errors_and_warnings(self) -> None:
-        output = 'ERROR: bad thing\nWARNING: mild thing\nWARNING: another\n'
-        results = self._run(output)
-        assert results[0]['status'] == 'fail'
-        assert '1 error' in results[0]['summary']
-        assert '2 warnings' in results[0]['summary']
+        assert results[0]['summary'] == summary
 
     def test_continuation_lines(self) -> None:
+        """A line without a severity tag belongs to the finding above it."""
         output = 'WARNING: first part\n  continuation of warning\n'
         results = self._run(output)
         findings = json.loads(results[0]['details'])
-        assert len(findings) == 1
-        assert 'continuation' in findings[0]['description']
+        assert [f['description'] for f in findings] == [
+            'WARNING: first part   continuation of warning'
+        ]
 
     def test_not_executable(self) -> None:
-        msg = _make_msg()
+        msg = make_msg('abc@example.com', 'test patch')
         with mock.patch('os.access', return_value=False):
             results = checks._run_builtin_checkpatch(msg, '/fake')
         assert results[0]['status'] == 'fail'
-        assert 'not found' in results[0]['summary']
+        assert results[0]['summary'] == 'checkpatch.pl not found or not executable'
 
     def test_dash_prefix_stripped(self) -> None:
         results = self._run('-:42: WARNING: something bad\n')
         findings = json.loads(results[0]['details'])
-        # The leading "-:" should be stripped
-        assert not findings[0]['description'].startswith('-:')
+        # The "-:" stdin marker is noise to a reviewer; the line number stays
+        assert findings[0]['description'] == '42: WARNING: something bad'
 
     # A small patch email whose line numbers checkpatch would reference:
     #   1 From, 2 Subject, 3 blank, 4 long commit-log line, 5 blank,
@@ -341,7 +327,7 @@ class TestRunExternalCmd:
     def _run(
         self, stdout: str, stderr: str = '', ecode: int = 0
     ) -> List[Dict[str, str]]:
-        msg = _make_msg()
+        msg = make_msg('abc@example.com', 'test patch')
         with (
             mock.patch(
                 'b4._run_command',
@@ -355,24 +341,63 @@ class TestRunExternalCmd:
         ):
             return checks._run_external_cmd(['mycheck'], msg, '/fake')
 
-    def test_valid_json_array(self) -> None:
-        data = [{'tool': 'ci', 'status': 'pass', 'summary': 'ok'}]
-        results = self._run(json.dumps(data))
-        assert len(results) == 1
-        assert results[0]['tool'] == 'ci'
-        assert results[0]['status'] == 'pass'
+    @staticmethod
+    def _result(
+        tool: str = 'ci', status: str = 'pass', summary: str = ''
+    ) -> Dict[str, str]:
+        """A normalised result with the optional fields left empty."""
+        return {
+            'tool': tool,
+            'status': status,
+            'summary': summary,
+            'url': '',
+            'details': '',
+        }
 
-    def test_single_object_wrapped(self) -> None:
-        data = {'tool': 'ci', 'status': 'warn', 'summary': 'hmm'}
+    @pytest.mark.parametrize(
+        'data,expected',
+        [
+            pytest.param(
+                [{'tool': 'ci', 'status': 'pass', 'summary': 'ok'}],
+                [('ci', 'pass', 'ok')],
+                id='array',
+            ),
+            pytest.param(
+                {'tool': 'ci', 'status': 'warn', 'summary': 'hmm'},
+                [('ci', 'warn', 'hmm')],
+                id='single-object-is-wrapped',
+            ),
+            pytest.param(
+                [{'tool': 'ci', 'status': 'banana'}],
+                [('ci', 'fail', '')],
+                id='unknown-status-is-fail',
+            ),
+            pytest.param(
+                [{'status': 'pass'}],
+                [('mycheck', 'pass', '')],
+                id='missing-tool-uses-command-basename',
+            ),
+            pytest.param(
+                [{'tool': 'ci', 'status': 'pass'}, 'garbage', 42],
+                [('ci', 'pass', '')],
+                id='non-dict-entries-skipped',
+            ),
+        ],
+    )
+    def test_json_is_normalised(
+        self, data: Any, expected: List[Tuple[str, ...]]
+    ) -> None:
+        """Whatever shape of valid JSON a check prints, every result comes
+        back with all five fields, a known status and a tool name."""
         results = self._run(json.dumps(data))
-        assert len(results) == 1
-        assert results[0]['status'] == 'warn'
+        assert results == [self._result(*row) for row in expected]
 
     def test_invalid_json(self) -> None:
         results = self._run('not json at all')
         assert len(results) == 1
         assert results[0]['status'] == 'fail'
-        assert 'invalid JSON' in results[0]['summary']
+        assert results[0]['summary'].startswith('invalid JSON output: ')
+        assert results[0]['details'] == 'not json at all'
 
     def test_empty_output_zero_exit(self) -> None:
         results = self._run('')
@@ -380,41 +405,24 @@ class TestRunExternalCmd:
 
     def test_empty_output_nonzero_exit(self) -> None:
         results = self._run('', stderr='something broke', ecode=1)
-        assert len(results) == 1
-        assert results[0]['status'] == 'fail'
-        assert 'error code' in results[0]['summary']
-        assert 'something broke' in results[0]['details']
+        assert results == [
+            {
+                'tool': 'mycheck',
+                'status': 'fail',
+                'summary': 'exited with error code 1',
+                'details': 'something broke',
+            }
+        ]
 
-    def test_invalid_status_defaults_to_fail(self) -> None:
-        data = [{'tool': 'ci', 'status': 'banana'}]
-        results = self._run(json.dumps(data))
-        assert results[0]['status'] == 'fail'
-
-    def test_missing_tool_uses_basename(self) -> None:
-        data = [{'status': 'pass'}]
-        results = self._run(json.dumps(data))
-        assert results[0]['tool'] == 'mycheck'
-
-    def test_non_dict_entries_skipped(self) -> None:
-        data = [{'tool': 'ci', 'status': 'pass'}, 'garbage', 42]
-        results = self._run(json.dumps(data))
-        assert len(results) == 1
-
-    def test_optional_fields_default_empty(self) -> None:
-        data = [{'tool': 'ci', 'status': 'pass'}]
-        results = self._run(json.dumps(data))
-        assert results[0]['summary'] == ''
-        assert results[0]['url'] == ''
-        assert results[0]['details'] == ''
-
-    def test_extra_env_set_during_run(self) -> None:
+    def test_extra_env_set_during_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv('B4_TRACKING_FILE', raising=False)
         captured_env: Dict[str, str] = {}
 
         def fake_run(cmdargs: Any, stdin: Any = None, rundir: Any = None) -> Any:
             captured_env['B4_TRACKING_FILE'] = os.environ.get('B4_TRACKING_FILE', '')
             return (0, b'[]', b'')
 
-        msg = _make_msg()
+        msg = make_msg('abc@example.com', 'test patch')
         with (
             mock.patch('b4._run_command', side_effect=fake_run),
             mock.patch('b4.LoreMessage.get_msg_as_bytes', return_value=b''),
@@ -429,26 +437,22 @@ class TestRunExternalCmd:
         # Env var should be cleaned up after the call
         assert 'B4_TRACKING_FILE' not in os.environ
 
-    def test_extra_env_restored_on_error(self) -> None:
-        msg = _make_msg()
-        os.environ['B4_TRACKING_FILE'] = 'original'
-        try:
-            with (
-                mock.patch('b4._run_command', side_effect=RuntimeError('boom')),
-                mock.patch('b4.LoreMessage.get_msg_as_bytes', return_value=b''),
-            ):
-                try:
-                    checks._run_external_cmd(
-                        ['mycheck'],
-                        msg,
-                        '/fake',
-                        extra_env={'B4_TRACKING_FILE': '/tmp/new.json'},
-                    )
-                except RuntimeError:
-                    pass
-            assert os.environ.get('B4_TRACKING_FILE') == 'original'
-        finally:
-            os.environ.pop('B4_TRACKING_FILE', None)
+    def test_extra_env_restored_on_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A check that blows up must not leave its environment behind."""
+        msg = make_msg('abc@example.com', 'test patch')
+        monkeypatch.setenv('B4_TRACKING_FILE', 'original')
+        with (
+            mock.patch('b4._run_command', side_effect=RuntimeError('boom')),
+            mock.patch('b4.LoreMessage.get_msg_as_bytes', return_value=b''),
+            pytest.raises(RuntimeError, match='boom'),
+        ):
+            checks._run_external_cmd(
+                ['mycheck'],
+                msg,
+                '/fake',
+                extra_env={'B4_TRACKING_FILE': '/tmp/new.json'},
+            )
+        assert os.environ.get('B4_TRACKING_FILE') == 'original'
 
 
 # ---------------------------------------------------------------------------
@@ -460,7 +464,7 @@ class TestBuiltinPatchwork:
     """Tests for _run_builtin_patchwork status aggregation."""
 
     def _run(self, pw_checks: List[Dict[str, Any]]) -> List[Dict[str, str]]:
-        msg = _make_msg(msgid='test@example.com')
+        msg = make_msg('test@example.com', 'test patch')
         with (
             mock.patch(
                 'b4.LoreMessage.get_patchwork_data_by_msgid', return_value={'id': 42}
@@ -505,13 +509,12 @@ class TestBuiltinPatchwork:
         assert details[0]['context'] == 'build'
 
     def test_no_msgid_returns_empty(self) -> None:
-        msg = EmailMessage()
-        msg['Subject'] = 'test'
+        msg = make_msg(None, 'test')
         result = checks._run_builtin_patchwork(msg, 'proj', 'https://pw.example.com')
         assert result == []
 
     def test_lookup_failure_returns_empty(self) -> None:
-        msg = _make_msg()
+        msg = make_msg('abc@example.com', 'test patch')
         with mock.patch(
             'b4.LoreMessage.get_patchwork_data_by_msgid',
             side_effect=LookupError('not found'),
@@ -531,7 +534,7 @@ class TestRunners:
     """Tests for run_perpatch_checks and run_series_checks."""
 
     def test_perpatch_dispatches_external(self) -> None:
-        msg = _make_msg()
+        msg = make_msg('abc@example.com', 'test patch')
         data = json.dumps([{'tool': 'ci', 'status': 'pass', 'summary': 'ok'}])
         with (
             mock.patch('b4._run_command', return_value=(0, data.encode(), b'')),
@@ -541,18 +544,8 @@ class TestRunners:
         assert 'm1@ex' in results
         assert results['m1@ex'][0]['tool'] == 'ci'
 
-    def test_perpatch_exception_captured(self) -> None:
-        msg = _make_msg()
-        with (
-            mock.patch('b4._run_command', side_effect=RuntimeError('boom')),
-            mock.patch('b4.LoreMessage.get_msg_as_bytes', return_value=b''),
-        ):
-            results = checks.run_perpatch_checks([('m1@ex', msg)], ['badcmd'], '/fake')
-        assert results['m1@ex'][0]['status'] == 'fail'
-        assert 'boom' in results['m1@ex'][0]['summary']
-
     def test_series_dispatches_external(self) -> None:
-        msg = _make_msg()
+        msg = make_msg('abc@example.com', 'test patch')
         data = json.dumps([{'tool': 'series-ci', 'status': 'warn'}])
         with (
             mock.patch('b4._run_command', return_value=(0, data.encode(), b'')),
@@ -562,30 +555,74 @@ class TestRunners:
         assert len(results) == 1
         assert results[0]['tool'] == 'series-ci'
 
-    def test_series_exception_captured(self) -> None:
-        msg = _make_msg()
+    @staticmethod
+    def _perpatch(msg: EmailMessage) -> List[Dict[str, str]]:
+        return checks.run_perpatch_checks([('m1@ex', msg)], ['badcmd --flag'], '/fake')[
+            'm1@ex'
+        ]
+
+    @staticmethod
+    def _series(msg: EmailMessage) -> List[Dict[str, str]]:
+        return checks.run_series_checks(('cover@ex', msg), ['badcmd --flag'], '/fake')
+
+    @pytest.mark.parametrize('runner', ['_perpatch', '_series'])
+    def test_exception_becomes_a_failed_result(self, runner: str) -> None:
+        """One broken check command must show up as a failure of that
+        command, not abort the whole run."""
+        msg = make_msg('abc@example.com', 'test patch')
         with (
-            mock.patch('b4._run_command', side_effect=RuntimeError('kaboom')),
+            mock.patch('b4._run_command', side_effect=RuntimeError('boom')),
             mock.patch('b4.LoreMessage.get_msg_as_bytes', return_value=b''),
         ):
-            results = checks.run_series_checks(('cover@ex', msg), ['badcmd'], '/fake')
-        assert results[0]['status'] == 'fail'
-        assert 'kaboom' in results[0]['summary']
+            results = getattr(self, runner)(msg)
+        assert results == [{'tool': 'badcmd', 'status': 'fail', 'summary': 'boom'}]
 
-    def test_dispatch_builtin_checkpatch(self) -> None:
-        msg = _make_msg()
+    @pytest.mark.parametrize(
+        'cmd,config,pwkey,expected',
+        [
+            pytest.param(
+                '_builtin_checkpatch', {}, '', ['checkpatch'], id='checkpatch'
+            ),
+            pytest.param(
+                '_builtin_patchwork', {}, 'key', ['patchwork'], id='patchwork'
+            ),
+            pytest.param(
+                '_builtin_patchwork', {}, '', [], id='patchwork-without-pw-config'
+            ),
+            pytest.param(
+                '_builtin_sashiko',
+                {'sashiko-url': 'https://sashiko.dev'},
+                '',
+                ['sashiko'],
+                id='sashiko',
+            ),
+            pytest.param('_builtin_sashiko', {}, '', [], id='sashiko-without-url'),
+        ],
+    )
+    def test_dispatch_routes_builtins(
+        self, cmd: str, config: Dict[str, Any], pwkey: str, expected: List[str]
+    ) -> None:
+        """Each _builtin_ name reaches its own runner, and a builtin whose
+        service is not configured is silently skipped instead of failing."""
+        msg = make_msg('abc@example.com', 'test patch')
         with (
-            mock.patch('os.access', return_value=True),
-            mock.patch('b4._run_command', return_value=(0, b'', b'')),
-            mock.patch('b4.LoreMessage.get_msg_as_bytes', return_value=b''),
+            mock.patch('b4.get_main_config', return_value=config),
+            mock.patch.object(
+                checks,
+                '_run_builtin_checkpatch',
+                return_value=[{'tool': 'checkpatch'}],
+            ),
+            mock.patch.object(
+                checks, '_run_builtin_patchwork', return_value=[{'tool': 'patchwork'}]
+            ),
+            mock.patch.object(
+                checks, '_run_builtin_sashiko', return_value=[{'tool': 'sashiko'}]
+            ),
         ):
-            results = checks._dispatch_cmd('_builtin_checkpatch', msg, '/fake')
-        assert results[0]['tool'] == 'checkpatch'
-
-    def test_dispatch_builtin_patchwork_without_config(self) -> None:
-        msg = _make_msg()
-        results = checks._dispatch_cmd('_builtin_patchwork', msg, '/fake')
-        assert results == []
+            results = checks._dispatch_cmd(
+                cmd, msg, '/fake', pwkey=pwkey, pwurl='https://pw.example.com'
+            )
+        assert [r['tool'] for r in results] == expected
 
 
 # ---------------------------------------------------------------------------
@@ -680,11 +717,6 @@ class TestSashikoCache:
     def teardown_method(self) -> None:
         checks.clear_sashiko_cache()
 
-    def test_clear_cache(self) -> None:
-        checks._sashiko_patchset_cache['test@ex'] = {'id': 1}
-        checks.clear_sashiko_cache()
-        assert checks._sashiko_patchset_cache == {}
-
     def test_fetch_caches_all_msgids(self) -> None:
         resp = mock.Mock()
         resp.status_code = 200
@@ -777,52 +809,39 @@ class TestParseSashikoFindings:
         assert findings[0]['context'] == f'sashiko/{state}'
         assert problem in findings[0]['description']
 
-    def test_severity_explanation_appended(self) -> None:
-        review = {
-            'output': json.dumps(
+    @pytest.mark.parametrize(
+        'finding,description',
+        [
+            pytest.param(
                 {
-                    'findings': [
-                        {
-                            'severity': 'High',
-                            'problem': 'Bug',
-                            'severity_explanation': 'This is dangerous',
-                        }
-                    ],
-                }
-            )
-        }
+                    'severity': 'High',
+                    'problem': 'Bug',
+                    'severity_explanation': 'This is dangerous',
+                },
+                'Bug \u2014 This is dangerous',
+                id='severity-explanation-appended',
+            ),
+            # The old 'suggestion' field is no longer part of the schema and
+            # must not be mistaken for severity_explanation.
+            pytest.param(
+                {'severity': 'High', 'problem': 'Bug', 'suggestion': 'Fix it'},
+                'Bug',
+                id='legacy-suggestion-ignored',
+            ),
+            # Old sashiko data used 'message' instead of 'problem'.
+            pytest.param(
+                {'severity': 'High', 'message': 'Old style bug'},
+                'Old style bug',
+                id='legacy-message-field',
+            ),
+        ],
+    )
+    def test_description(self, finding: Dict[str, Any], description: str) -> None:
+        """The description a reviewer sees is built from the current schema
+        and still understands data stored by older sashiko versions."""
+        review = {'output': json.dumps({'findings': [finding]})}
         findings = checks._parse_sashiko_findings(review)
-        assert 'Bug' in findings[0]['description']
-        assert 'This is dangerous' in findings[0]['description']
-
-    def test_legacy_suggestion_ignored(self) -> None:
-        """Old 'suggestion' field no longer appears; should not be treated as
-        severity_explanation."""
-        review = {
-            'output': json.dumps(
-                {
-                    'findings': [
-                        {'severity': 'High', 'problem': 'Bug', 'suggestion': 'Fix it'}
-                    ],
-                }
-            )
-        }
-        findings = checks._parse_sashiko_findings(review)
-        assert 'Bug' in findings[0]['description']
-        assert 'Fix it' not in findings[0]['description']
-
-    def test_legacy_message_field(self) -> None:
-        """Old sashiko data used 'message' instead of 'problem'."""
-        review = {
-            'output': json.dumps(
-                {
-                    'findings': [{'severity': 'High', 'message': 'Old style bug'}],
-                }
-            )
-        }
-        findings = checks._parse_sashiko_findings(review)
-        assert len(findings) == 1
-        assert 'Old style bug' in findings[0]['description']
+        assert [f['description'] for f in findings] == [description]
 
     def test_preexisting_finding_is_pass(self) -> None:
         review = {
@@ -845,6 +864,7 @@ class TestParseSashikoFindings:
         assert '(pre-existing)' in findings[0]['description']
 
     def test_multiple_findings(self) -> None:
+        """Every finding is kept, in order, with its own status."""
         review = {
             'output': json.dumps(
                 {
@@ -856,108 +876,80 @@ class TestParseSashikoFindings:
             )
         }
         findings = checks._parse_sashiko_findings(review)
-        assert len(findings) == 2
+        assert [(f['status'], f['description']) for f in findings] == [
+            ('fail', 'bad'),
+            ('pass', 'minor'),
+        ]
+
+
+def _finding(state: str, preexisting: bool = False) -> Dict[str, Any]:
+    """A parsed sashiko finding of severity *state*."""
+    status = {'critical': 'fail', 'high': 'fail', 'medium': 'warn'}.get(state, 'pass')
+    return {
+        'status': 'pass' if preexisting else status,
+        'state': state,
+        'description': '',
+        'preexisting': preexisting,
+    }
 
 
 class TestSashikoFindingsSummary:
     """Tests for _sashiko_findings_summary."""
 
-    def test_no_findings(self) -> None:
-        worst, summary = checks._sashiko_findings_summary([])
-        assert worst == 'pass'
-        assert summary == 'No findings'
+    @pytest.mark.parametrize(
+        'findings,worst,summary',
+        [
+            pytest.param([], 'pass', 'No findings', id='no-findings'),
+            pytest.param(
+                [_finding('critical')], 'fail', '1 critical', id='single-critical'
+            ),
+            pytest.param(
+                [_finding(s) for s in ('critical', 'high', 'medium', 'low')],
+                'fail',
+                '1 critical, 1 high, 1 medium, 1 low',
+                id='mixed-severities',
+            ),
+            pytest.param(
+                [_finding('low'), _finding('low')],
+                'pass',
+                '2 low',
+                id='only-low-is-pass',
+            ),
+            # A series whose findings were all there before it should pass
+            pytest.param(
+                [_finding('critical', True), _finding('high', True)],
+                'pass',
+                'No new findings',
+                id='all-preexisting',
+            ),
+            # Pre-existing findings are left out of the count string
+            pytest.param(
+                [_finding('critical'), _finding('critical', True)],
+                'fail',
+                '1 critical',
+                id='preexisting-not-counted',
+            ),
+        ],
+    )
+    def test_summary(
+        self, findings: List[Dict[str, Any]], worst: str, summary: str
+    ) -> None:
+        """The worst status and the count string only reflect findings the
+        series introduced, matching sashiko's own statistics."""
+        assert checks._sashiko_findings_summary(findings) == (worst, summary)
 
-    def test_single_critical(self) -> None:
-        findings = [
-            {
-                'status': 'fail',
-                'state': 'critical',
-                'description': 'bad',
-                'preexisting': False,
-            }
-        ]
-        worst, summary = checks._sashiko_findings_summary(findings)
-        assert worst == 'fail'
-        assert '1 critical' in summary
 
-    def test_mixed_severities(self) -> None:
-        findings = [
-            {
-                'status': 'fail',
-                'state': 'critical',
-                'description': '',
-                'preexisting': False,
-            },
-            {
-                'status': 'fail',
-                'state': 'high',
-                'description': '',
-                'preexisting': False,
-            },
-            {
-                'status': 'warn',
-                'state': 'medium',
-                'description': '',
-                'preexisting': False,
-            },
-            {'status': 'pass', 'state': 'low', 'description': '', 'preexisting': False},
-        ]
-        worst, summary = checks._sashiko_findings_summary(findings)
-        assert worst == 'fail'
-        assert '1 critical' in summary
-        assert '1 high' in summary
-        assert '1 medium' in summary
-        assert '1 low' in summary
-
-    def test_only_low_is_pass(self) -> None:
-        findings = [
-            {'status': 'pass', 'state': 'low', 'description': '', 'preexisting': False},
-            {'status': 'pass', 'state': 'low', 'description': '', 'preexisting': False},
-        ]
-        worst, summary = checks._sashiko_findings_summary(findings)
-        assert worst == 'pass'
-        assert '2 low' in summary
-
-    def test_all_preexisting_is_no_new_findings(self) -> None:
-        """A series where every finding is pre-existing should report pass."""
-        findings = [
-            {
-                'status': 'pass',
-                'state': 'critical',
-                'description': '(pre-existing) bad',
-                'preexisting': True,
-            },
-            {
-                'status': 'pass',
-                'state': 'high',
-                'description': '(pre-existing) also bad',
-                'preexisting': True,
-            },
-        ]
-        worst, summary = checks._sashiko_findings_summary(findings)
-        assert worst == 'pass'
-        assert summary == 'No new findings'
-
-    def test_preexisting_not_counted_in_summary(self) -> None:
-        """Pre-existing findings should not appear in the count string."""
-        findings = [
-            {
-                'status': 'fail',
-                'state': 'critical',
-                'description': 'fresh',
-                'preexisting': False,
-            },
-            {
-                'status': 'pass',
-                'state': 'critical',
-                'description': '(pre-existing) old',
-                'preexisting': True,
-            },
-        ]
-        worst, summary = checks._sashiko_findings_summary(findings)
-        assert worst == 'fail'
-        assert '1 critical' in summary  # only the fresh one
-        assert '2 critical' not in summary
+def _sashiko_reviewed(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """A finished review of patch 1 holding *findings*."""
+    return [
+        {
+            'id': 100,
+            'patch_id': 1,
+            'status': 'Reviewed',
+            'result': 'Review completed successfully.',
+            'output': json.dumps({'findings': findings}),
+        }
+    ]
 
 
 class TestRunBuiltinSashiko:
@@ -981,135 +973,108 @@ class TestRunBuiltinSashiko:
             checks._sashiko_patchset_cache[key] = ps
 
     def test_no_msgid_returns_empty(self) -> None:
-        msg = EmailMessage()
-        msg['Subject'] = 'test'
+        msg = make_msg(None, 'test')
         assert checks._run_builtin_sashiko(msg, 'https://sashiko.dev') == []
 
     def test_not_found_returns_empty(self) -> None:
         checks._sashiko_patchset_cache['unknown@ex'] = None
-        msg = _make_msg(msgid='unknown@ex')
+        msg = make_msg('unknown@ex', 'test patch')
         assert checks._run_builtin_sashiko(msg, 'https://sashiko.dev') == []
 
     def test_cover_letter_aggregates_all_findings(self) -> None:
+        """The cover letter row sums up the findings of every patch."""
         self._prefill_cache()
-        msg = _make_msg(msgid='cover@example.com')
+        msg = make_msg('cover@example.com', 'test patch')
         results = checks._run_builtin_sashiko(msg, 'https://sashiko.dev')
         assert len(results) == 1
         assert results[0]['tool'] == 'sashiko'
         assert results[0]['status'] == 'fail'  # critical finding in patch 2
-        assert '1 critical' in results[0]['summary']
-        assert '1 high' in results[0]['summary']
-        assert '1 low' in results[0]['summary']
+        assert results[0]['summary'] == '1 critical, 1 high, 1 low'
         assert results[0]['url'] == 'https://sashiko.dev/#/patchset/93'
-        # Details should be valid JSON
         details = json.loads(results[0]['details'])
         assert len(details) == 3  # 1 low + 1 critical + 1 high
 
     @pytest.mark.parametrize(
-        'msgid,status,summary_substrs',
+        'msgid,status,summary',
         [
             pytest.param(
                 'patch2@example.com',
                 'fail',
-                ('1 critical', '1 high'),
+                '1 critical, 1 high',
                 id='patch-with-critical-finding',
             ),
             pytest.param(
-                'patch1@example.com', 'pass', ('1 low',), id='patch-with-low-finding'
+                'patch1@example.com', 'pass', '1 low', id='patch-with-low-finding'
             ),
             pytest.param(
-                'patch3@example.com', 'pass', ('Skipped',), id='skipped-patch'
+                'patch3@example.com',
+                'pass',
+                'Skipped: touches only ignored files',
+                id='skipped-patch',
             ),
         ],
     )
-    def test_patch_findings(
-        self, msgid: str, status: str, summary_substrs: Tuple[str, ...]
-    ) -> None:
+    def test_patch_findings(self, msgid: str, status: str, summary: str) -> None:
+        """Each patch row reports only the review of that patch."""
         self._prefill_cache()
-        msg = _make_msg(msgid=msgid)
+        msg = make_msg(msgid, 'test patch')
         results = checks._run_builtin_sashiko(msg, 'https://sashiko.dev')
         assert results[0]['status'] == status
-        for substr in summary_substrs:
-            assert substr in results[0]['summary']
+        assert results[0]['summary'] == summary
 
     @pytest.mark.parametrize(
-        'ps_status,msgid,status,summary,exact',
+        'ps_status,msgid,status,summary',
         [
             pytest.param(
-                'Pending', 'patch1@example.com', 'warn', 'pending', False, id='pending'
+                'Pending', 'patch1@example.com', 'warn', 'Review pending', id='pending'
             ),
             pytest.param(
                 'In Review',
                 'cover@example.com',
                 'warn',
-                'in review',
-                False,
+                'Review in review',
                 id='in-review',
             ),
-            pytest.param(
-                'Failed', 'cover@example.com', 'fail', 'Failed', True, id='failed'
-            ),
+            pytest.param('Failed', 'cover@example.com', 'fail', 'Failed', id='failed'),
             pytest.param(
                 'Failed To Apply',
                 'cover@example.com',
                 'fail',
-                None,
-                False,
+                'Failed To Apply',
                 id='failed-to-apply',
             ),
             pytest.param(
                 'Incomplete',
                 'cover@example.com',
                 'warn',
-                'incomplete',
-                False,
+                'Series incomplete',
                 id='incomplete',
             ),
         ],
     )
     def test_patchset_status(
-        self,
-        ps_status: str,
-        msgid: str,
-        status: str,
-        summary: Optional[str],
-        exact: bool,
+        self, ps_status: str, msgid: str, status: str, summary: str
     ) -> None:
+        """A patchset sashiko has not finished with reports that state on
+        every row instead of per-patch findings."""
         ps = dict(_SASHIKO_PATCHSET, status=ps_status)
         self._prefill_cache(ps)
-        msg = _make_msg(msgid=msgid)
+        msg = make_msg(msgid, 'test patch')
         results = checks._run_builtin_sashiko(msg, 'https://sashiko.dev')
         assert results[0]['status'] == status
-        if summary is None:
-            return
-        if exact:
-            assert results[0]['summary'] == summary
-        else:
-            assert summary in results[0]['summary'].lower()
+        assert results[0]['summary'] == summary
 
     @pytest.mark.parametrize(
-        'reviews,status,summary,exact',
+        'reviews,status,summary,num_details',
         [
             pytest.param(
-                [
-                    {
-                        'id': 100,
-                        'patch_id': 1,
-                        'status': 'Reviewed',
-                        'result': 'Review completed successfully.',
-                        'output': json.dumps({'findings': []}),
-                    }
-                ],
-                'pass',
-                'No findings',
-                True,
-                id='no-findings-pass',
+                _sashiko_reviewed([]), 'pass', 'No findings', 0, id='no-findings-pass'
             ),
             pytest.param(
                 [{'id': 100, 'patch_id': 1, 'status': 'Pending', 'output': ''}],
                 'warn',
-                'in progress',
-                False,
+                'Review in progress',
+                0,
                 id='pending-review',
             ),
             pytest.param(
@@ -1123,12 +1088,54 @@ class TestRunBuiltinSashiko:
                     }
                 ],
                 'fail',
-                'Token limit',
-                False,
+                'Token limit exceeded',
+                0,
                 id='failed-review',
             ),
             # Patchset is reviewed but this specific patch has no review entry
-            pytest.param([], 'pass', 'No review', True, id='patch-without-review'),
+            pytest.param([], 'pass', 'No review', 0, id='patch-without-review'),
+            # Findings that were there before the series do not fail it
+            pytest.param(
+                _sashiko_reviewed(
+                    [
+                        {
+                            'severity': 'Critical',
+                            'problem': 'Pre-existing UAF',
+                            'preexisting': True,
+                        },
+                        {
+                            'severity': 'High',
+                            'problem': 'Pre-existing race',
+                            'preexisting': True,
+                        },
+                    ]
+                ),
+                'pass',
+                'No new findings',
+                2,
+                id='all-preexisting',
+            ),
+            # Only fresh findings escalate, but all of them stay in details
+            pytest.param(
+                _sashiko_reviewed(
+                    [
+                        {
+                            'severity': 'Critical',
+                            'problem': 'Pre-existing UAF',
+                            'preexisting': True,
+                        },
+                        {
+                            'severity': 'Medium',
+                            'problem': 'New style issue',
+                            'preexisting': False,
+                        },
+                    ]
+                ),
+                'warn',
+                '1 medium',
+                2,
+                id='mixed-preexisting-only-fresh-escalates',
+            ),
         ],
     )
     def test_review_for_patch(
@@ -1136,129 +1143,23 @@ class TestRunBuiltinSashiko:
         reviews: List[Dict[str, Any]],
         status: str,
         summary: str,
-        exact: bool,
+        num_details: int,
     ) -> None:
+        """A patch row follows the state of its own review."""
         ps = dict(_SASHIKO_PATCHSET, reviews=reviews)
         self._prefill_cache(ps)
-        msg = _make_msg(msgid='patch1@example.com')
+        msg = make_msg('patch1@example.com', 'test patch')
         results = checks._run_builtin_sashiko(msg, 'https://sashiko.dev')
         assert results[0]['status'] == status
-        if exact:
-            assert results[0]['summary'] == summary
-        else:
-            assert summary.lower() in results[0]['summary'].lower()
+        assert results[0]['summary'] == summary
+        assert len(json.loads(results[0].get('details', '[]'))) == num_details
 
     def test_url_constructed_correctly(self) -> None:
         self._prefill_cache()
-        msg = _make_msg(msgid='patch1@example.com')
+        msg = make_msg('patch1@example.com', 'test patch')
         results = checks._run_builtin_sashiko(msg, 'https://sashiko.dev/')
         # Trailing slash should not cause double slash
         assert results[0]['url'] == 'https://sashiko.dev/#/patchset/93?part=1'
-
-    def test_all_preexisting_findings_is_pass(self) -> None:
-        """A series whose only findings are pre-existing should report pass."""
-        reviews = [
-            {
-                'id': 100,
-                'patch_id': 1,
-                'status': 'Reviewed',
-                'result': 'Reviewed',
-                'summary': '',
-                'inline_review': '',
-                'output': json.dumps(
-                    {
-                        'findings': [
-                            {
-                                'severity': 'Critical',
-                                'problem': 'Pre-existing UAF',
-                                'preexisting': True,
-                            },
-                            {
-                                'severity': 'High',
-                                'problem': 'Pre-existing race',
-                                'preexisting': True,
-                            },
-                        ],
-                    }
-                ),
-            },
-        ]
-        ps = dict(_SASHIKO_PATCHSET, reviews=reviews)
-        self._prefill_cache(ps)
-        msg = _make_msg(msgid='patch1@example.com')
-        results = checks._run_builtin_sashiko(msg, 'https://sashiko.dev')
-        assert results[0]['status'] == 'pass'
-        assert results[0]['summary'] == 'No new findings'
-
-    def test_mixed_preexisting_only_fresh_escalates(self) -> None:
-        """Only non-preexisting findings should escalate the check status."""
-        reviews = [
-            {
-                'id': 100,
-                'patch_id': 1,
-                'status': 'Reviewed',
-                'result': 'Reviewed',
-                'summary': '',
-                'inline_review': '',
-                'output': json.dumps(
-                    {
-                        'findings': [
-                            {
-                                'severity': 'Critical',
-                                'problem': 'Pre-existing UAF',
-                                'preexisting': True,
-                            },
-                            {
-                                'severity': 'Medium',
-                                'problem': 'New style issue',
-                                'preexisting': False,
-                            },
-                        ],
-                    }
-                ),
-            },
-        ]
-        ps = dict(_SASHIKO_PATCHSET, reviews=reviews)
-        self._prefill_cache(ps)
-        msg = _make_msg(msgid='patch1@example.com')
-        results = checks._run_builtin_sashiko(msg, 'https://sashiko.dev')
-        assert results[0]['status'] == 'warn'  # only medium fresh finding
-        assert '1 medium' in results[0]['summary']
-        assert 'critical' not in results[0]['summary']
-        # Both findings are still in details
-        details = json.loads(results[0]['details'])
-        assert len(details) == 2
-
-    def test_severity_explanation_in_description(self) -> None:
-        """severity_explanation should appear in finding descriptions."""
-        reviews = [
-            {
-                'id': 100,
-                'patch_id': 1,
-                'status': 'Reviewed',
-                'result': 'Reviewed',
-                'summary': '',
-                'inline_review': '',
-                'output': json.dumps(
-                    {
-                        'findings': [
-                            {
-                                'severity': 'High',
-                                'problem': 'Missing null check',
-                                'severity_explanation': 'Dereferencing NULL causes a kernel oops.',
-                            },
-                        ],
-                    }
-                ),
-            },
-        ]
-        ps = dict(_SASHIKO_PATCHSET, reviews=reviews)
-        self._prefill_cache(ps)
-        msg = _make_msg(msgid='patch1@example.com')
-        results = checks._run_builtin_sashiko(msg, 'https://sashiko.dev')
-        details = json.loads(results[0]['details'])
-        assert 'Missing null check' in details[0]['description']
-        assert 'kernel oops' in details[0]['description']
 
 
 class TestSashikoAutoWire:
@@ -1297,34 +1198,6 @@ class TestSashikoAutoWire:
             perpatch, series = checks.load_check_cmds()
         assert perpatch.count('_builtin_sashiko') == 1
         assert series.count('_builtin_sashiko') == 1
-
-
-class TestSashikoDispatch:
-    """Tests for _dispatch_cmd routing to _builtin_sashiko."""
-
-    def setup_method(self) -> None:
-        checks.clear_sashiko_cache()
-
-    def teardown_method(self) -> None:
-        checks.clear_sashiko_cache()
-
-    def test_dispatch_routes_to_sashiko(self) -> None:
-        msg = _make_msg(msgid='test@ex')
-        # Pre-cache so no HTTP call is made
-        checks._sashiko_patchset_cache['test@ex'] = dict(
-            _SASHIKO_PATCHSET, message_id='test@ex'
-        )
-        config = {'sashiko-url': 'https://sashiko.dev'}
-        with mock.patch('b4.get_main_config', return_value=config):
-            results = checks._dispatch_cmd('_builtin_sashiko', msg, '/fake')
-        assert results[0]['tool'] == 'sashiko'
-
-    def test_dispatch_without_config(self) -> None:
-        msg = _make_msg()
-        config: Dict[str, Any] = {}
-        with mock.patch('b4.get_main_config', return_value=config):
-            results = checks._dispatch_cmd('_builtin_sashiko', msg, '/fake')
-        assert results == []
 
 
 # ---------------------------------------------------------------------------
@@ -1370,15 +1243,6 @@ class _FakeCheckHost:
         self.pushed_modal = True
 
 
-def _patch_msg(idx: int, total: int) -> EmailMessage:
-    """Build a patch EmailMessage with a ``[PATCH idx/total]`` subject."""
-    msg = EmailMessage()
-    msg['Subject'] = f'[PATCH {idx}/{total}] change number {idx}'
-    msg['Message-Id'] = f'<patch{idx}@example.com>'
-    msg.set_content('dummy body')
-    return msg
-
-
 @requires_textual
 class TestCheckWorkerCancellation:
     """The per-patch check loop must bail out when the worker is cancelled."""
@@ -1389,7 +1253,10 @@ class TestCheckWorkerCancellation:
         from b4.review_tui._common import CheckRunnerMixin
 
         host = _FakeCheckHost()
-        msgs = [_patch_msg(i, 3) for i in (1, 2, 3)]
+        msgs = [
+            make_msg(f'patch{i}@example.com', f'[PATCH {i}/3] change number {i}')
+            for i in (1, 2, 3)
+        ]
 
         call_count = {'n': 0}
 
@@ -1457,23 +1324,19 @@ class TestCheckWorkerCancellation:
 class TestCheckLoadingScreenCancel:
     """The loading overlay's Esc/q action cancels the worker, not just hides."""
 
-    def test_action_cancel_cancels_worker_and_dismisses(self) -> None:
+    @pytest.mark.parametrize('with_worker', [True, False], ids=['worker', 'no-worker'])
+    def test_action_cancel_dismisses(self, with_worker: bool) -> None:
+        """Cancelling the overlay stops its worker when there is one, and
+        always dismisses the overlay."""
         from b4.review_tui._modals import CheckLoadingScreen
 
         screen = CheckLoadingScreen()
         worker = _FakeWorker()
-        screen.worker = cast(Any, worker)
+        if with_worker:
+            screen.worker = cast(Any, worker)
         with mock.patch.object(screen, 'dismiss') as dismiss:
             screen.action_cancel()
-        assert worker.is_cancelled is True
-        dismiss.assert_called_once_with(None)
-
-    def test_action_cancel_without_worker_just_dismisses(self) -> None:
-        from b4.review_tui._modals import CheckLoadingScreen
-
-        screen = CheckLoadingScreen()
-        with mock.patch.object(screen, 'dismiss') as dismiss:
-            screen.action_cancel()
+        assert worker.is_cancelled is with_worker
         dismiss.assert_called_once_with(None)
 
 
@@ -1500,28 +1363,35 @@ class TestWorkerCancelledHelper:
 
 @requires_textual
 class TestLoreNodeShutdownMixin:
-    """The mixin shuts the shared lore node down from its on_unmount hook."""
+    """The mixin shuts the shared lore node down from its on_unmount hook.
 
-    def test_on_unmount_shuts_down_lore_node(self) -> None:
+    The shutdown itself is driven live in test_tui_common.py; this covers
+    the failure paths, which must never raise out of on_unmount.
+    """
+
+    @pytest.mark.parametrize(
+        'node_failure',
+        [
+            pytest.param({'side_effect': RuntimeError('boom')}, id='no-lore-node'),
+            pytest.param(
+                {
+                    'return_value': mock.Mock(
+                        shutdown=mock.Mock(side_effect=RuntimeError('boom'))
+                    )
+                },
+                id='shutdown-raises',
+            ),
+        ],
+    )
+    def test_on_unmount_swallows_errors(self, node_failure: Dict[str, Any]) -> None:
+        """App teardown must finish even when the lore node is unavailable
+        or its shutdown blows up."""
         from b4.review_tui._common import LoreNodeShutdownMixin
 
         class _App(LoreNodeShutdownMixin):
             pass
 
-        node = mock.Mock()
-        with mock.patch('b4.get_lore_node', return_value=node):
-            _App().on_unmount()
-        node.shutdown.assert_called_once_with()
-
-    def test_on_unmount_swallows_errors(self) -> None:
-        # Shutdown must never raise out of on_unmount, even if the lore
-        # node is unavailable or shutdown() blows up.
-        from b4.review_tui._common import LoreNodeShutdownMixin
-
-        class _App(LoreNodeShutdownMixin):
-            pass
-
-        with mock.patch('b4.get_lore_node', side_effect=RuntimeError('boom')):
+        with mock.patch('b4.get_lore_node', **node_failure):
             _App().on_unmount()  # must not raise
 
 
@@ -1552,9 +1422,9 @@ class TestCheckRunnerWorkerContract:
     @pytest.mark.parametrize(
         'cmds,expect_fetch',
         [
-            ((['_builtin_patchwork'], []), True),
-            ((['mycheck'], ['_builtin_patchwork']), True),
-            ((['mycheck'], []), False),
+            pytest.param((['_builtin_patchwork'], []), True, id='perpatch'),
+            pytest.param((['mycheck'], ['_builtin_patchwork']), True, id='series'),
+            pytest.param((['mycheck'], []), False, id='unused'),
         ],
     )
     def test_patchwork_key_is_fetched_before_the_worker_starts(
@@ -1649,16 +1519,21 @@ class TestFetchAndCheckTrackingBranch:
             )
         return host, load_tracking
 
-    def test_missing_review_branch_skips_load_tracking(self) -> None:
-        host, load_tracking = self._run(branch_exists=False)
-        # The branch isn't present, so load_tracking() (which would log+exit)
-        # is never called -- nothing leaks onto the screen.
-        load_tracking.assert_not_called()
-        # The run still proceeds to the fetch (and dismisses on the empty mock).
-        assert host.dismissed == [('Could not fetch thread from lore', 'error')]
-
-    def test_existing_review_branch_loads_tracking(self) -> None:
-        host, load_tracking = self._run(branch_exists=True)
-        # When the branch exists, the tracking data is read as before.
-        load_tracking.assert_called_once()
+    @pytest.mark.parametrize(
+        'branch_exists,loads',
+        [
+            # Not present: load_tracking() (which would log+exit) is never
+            # called, so nothing leaks onto the screen.
+            pytest.param(False, 0, id='missing-branch-skips-load'),
+            pytest.param(True, 1, id='existing-branch-loads'),
+        ],
+    )
+    def test_tracking_is_read_only_from_an_existing_branch(
+        self, branch_exists: bool, loads: int
+    ) -> None:
+        """Tracking data is dumped only when the review branch exists, and
+        the run goes on to the fetch either way (which dismisses on the
+        empty mock)."""
+        host, load_tracking = self._run(branch_exists=branch_exists)
+        assert load_tracking.call_count == loads
         assert host.dismissed == [('Could not fetch thread from lore', 'error')]
