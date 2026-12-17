@@ -1,5 +1,4 @@
 import datetime
-import email.message
 import os
 import sqlite3
 from typing import Dict, List, Optional
@@ -7,6 +6,8 @@ from typing import Dict, List, Optional
 import pytest
 
 from b4.review import messages
+
+from .helpers.mail import make_msg
 
 
 class TestGetDb:
@@ -36,21 +37,6 @@ class TestGetDb:
         conn2.close()
 
 
-class TestGetFlags:
-    """Tests for get_flags()."""
-
-    def test_unknown_msgid(self) -> None:
-        conn = messages.get_db()
-        assert messages.get_flags(conn, 'unknown@example.com') == ''
-        conn.close()
-
-    def test_returns_flags(self) -> None:
-        conn = messages.get_db()
-        messages.set_flag(conn, 'test@example.com', 'Seen')
-        assert messages.get_flags(conn, 'test@example.com') == 'Seen'
-        conn.close()
-
-
 class TestGetFlagsBulk:
     """Tests for get_flags_bulk()."""
 
@@ -66,9 +52,7 @@ class TestGetFlagsBulk:
         result = messages.get_flags_bulk(
             conn, ['a@example.com', 'b@example.com', 'c@example.com']
         )
-        assert 'a@example.com' in result
-        assert 'b@example.com' in result
-        assert 'c@example.com' not in result
+        assert result == {'a@example.com': 'Seen', 'b@example.com': 'Flagged'}
         conn.close()
 
 
@@ -107,7 +91,11 @@ class TestSetFlagsBulk:
         result = messages.get_flags_bulk(
             conn, ['a@example.com', 'b@example.com', 'c@example.com']
         )
-        assert all('Seen' in v for v in result.values())
+        assert result == {
+            'a@example.com': 'Seen',
+            'b@example.com': 'Seen',
+            'c@example.com': 'Seen',
+        }
         conn.close()
 
     def test_skips_empty_msgid(self) -> None:
@@ -118,8 +106,7 @@ class TestSetFlagsBulk:
         ]
         messages.set_flags_bulk(conn, entries, 'Seen')
         result = messages.get_flags_bulk(conn, ['', 'valid@example.com'])
-        assert '' not in result
-        assert 'valid@example.com' in result
+        assert result == {'valid@example.com': 'Seen'}
         conn.close()
 
     def test_adds_to_existing_flags(self) -> None:
@@ -127,9 +114,7 @@ class TestSetFlagsBulk:
         messages.set_flag(conn, 'exist@example.com', 'Seen')
         entries = [{'msgid': 'exist@example.com', 'msg_date': None}]
         messages.set_flags_bulk(conn, entries, 'Answered')
-        flags = messages.get_flags(conn, 'exist@example.com')
-        assert 'Seen' in flags
-        assert 'Answered' in flags
+        assert messages.get_flags(conn, 'exist@example.com') == 'Answered Seen'
         conn.close()
 
 
@@ -141,9 +126,7 @@ class TestRemoveFlag:
         messages.set_flag(conn, 'rm@example.com', 'Seen')
         messages.set_flag(conn, 'rm@example.com', 'Flagged')
         messages.remove_flag(conn, 'rm@example.com', 'Flagged')
-        flags = messages.get_flags(conn, 'rm@example.com')
-        assert 'Seen' in flags
-        assert 'Flagged' not in flags
+        assert messages.get_flags(conn, 'rm@example.com') == 'Seen'
         conn.close()
 
     def test_deletes_row_when_empty(self) -> None:
@@ -201,23 +184,13 @@ class TestCleanupOld:
 class TestMarkOutgoingSeen:
     """Tests for mark_outgoing_seen()."""
 
-    @staticmethod
-    def _make_msg(msgid: str, date: Optional[str]) -> 'email.message.EmailMessage':
-        msg = email.message.EmailMessage()
-        msg['Subject'] = 'Test'
-        if msgid:
-            msg['Message-Id'] = f'<{msgid}>'
-        if date:
-            msg['Date'] = date
-        return msg
-
     def test_marks_seen_and_sent_with_header_date(self) -> None:
-        msg = self._make_msg('out1@example.com', 'Mon, 27 Jul 2026 10:00:00 +0000')
+        msg = make_msg(
+            'out1@example.com', 'Test', date='Mon, 27 Jul 2026 10:00:00 +0000'
+        )
         messages.mark_outgoing_seen([msg])
         conn = messages.get_db()
-        flags = messages.get_flags(conn, 'out1@example.com')
-        assert 'Seen' in flags
-        assert 'Sent' in flags
+        assert messages.get_flags(conn, 'out1@example.com') == 'Seen Sent'
         row = conn.execute(
             'SELECT msg_date FROM messages WHERE msgid = ?', ('out1@example.com',)
         ).fetchone()
@@ -225,17 +198,24 @@ class TestMarkOutgoingSeen:
         conn.close()
 
     def test_stores_date_when_header_missing(self) -> None:
-        msg = self._make_msg('out3@example.com', None)
+        """Without a Date: header the send time is stored instead.
+
+        cleanup_old() prunes by msg_date, so a row without one would stay
+        in the database forever.
+        """
+        before = datetime.datetime.now(datetime.timezone.utc)
+        msg = make_msg('out3@example.com', 'Test', date=None)
         messages.mark_outgoing_seen([msg])
+        after = datetime.datetime.now(datetime.timezone.utc)
         conn = messages.get_db()
         row = conn.execute(
             'SELECT msg_date FROM messages WHERE msgid = ?', ('out3@example.com',)
         ).fetchone()
-        assert row[0]
+        assert before <= datetime.datetime.fromisoformat(row[0]) <= after
         conn.close()
 
     def test_skips_message_without_msgid(self) -> None:
-        msg = self._make_msg('', None)
+        msg = make_msg(None, 'Test', date=None)
         messages.mark_outgoing_seen([msg])
         conn = messages.get_db()
         count = conn.execute('SELECT COUNT(*) FROM messages').fetchone()[0]
@@ -250,19 +230,12 @@ class TestMarkOutgoingSeenHelper:
     def _requires_tui(self) -> None:
         pytest.importorskip('textual')
 
-    @staticmethod
-    def _make_msg(msgid: str) -> 'email.message.EmailMessage':
-        msg = email.message.EmailMessage()
-        msg['Subject'] = 'Test'
-        msg['Message-Id'] = f'<{msgid}>'
-        return msg
-
     def test_records_the_message(self) -> None:
         from b4.review_tui._common import mark_outgoing_seen
 
-        mark_outgoing_seen([self._make_msg('helper1@example.com')])
+        mark_outgoing_seen([make_msg('helper1@example.com', 'Test')])
         conn = messages.get_db()
-        assert 'Seen' in messages.get_flags(conn, 'helper1@example.com')
+        assert messages.get_flags(conn, 'helper1@example.com') == 'Seen Sent'
         conn.close()
 
     def test_dryrun_records_nothing(self) -> None:
@@ -270,7 +243,7 @@ class TestMarkOutgoingSeenHelper:
         coming back that would need to be already read."""
         from b4.review_tui._common import mark_outgoing_seen
 
-        mark_outgoing_seen([self._make_msg('helper2@example.com')], dryrun=True)
+        mark_outgoing_seen([make_msg('helper2@example.com', 'Test')], dryrun=True)
         conn = messages.get_db()
         assert messages.get_flags(conn, 'helper2@example.com') == ''
         conn.close()
@@ -284,4 +257,4 @@ class TestMarkOutgoingSeenHelper:
             raise sqlite3.OperationalError('database is locked')
 
         monkeypatch.setattr(messages, 'mark_outgoing_seen', boom)
-        mark_outgoing_seen([self._make_msg('helper3@example.com')])
+        mark_outgoing_seen([make_msg('helper3@example.com', 'Test')])
