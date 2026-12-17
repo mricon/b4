@@ -7,6 +7,14 @@
 
 set -eu
 
+# The image ships without a local signing key, which the archlinux-keyring
+# upgrade needs to sign the keys it adds. gpg is chatty, so its output is
+# only shown when the init fails.
+if ! keyinit=$(pacman-key --init 2>&1); then
+    printf '%s\n' "$keyinit" >&2
+    exit 1
+fi
+
 pacman -Syu --noconfirm --needed \
     git openssh python python-pip \
     python-textual python-pygit2 python-dkim python-requests python-shtab \
