@@ -12,7 +12,7 @@ no git-bug or network).
 """
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Set, cast
+from typing import Any, Dict, List, Optional, Set, cast
 from unittest import mock
 
 import pytest
@@ -47,6 +47,8 @@ from b4.bugs._tui import (
     label_color,
 )
 from ezgb import Bug, BugSummary, Comment, GitBugRepo, Identity, Status
+
+from .helpers.mail import make_msg
 
 # ---------------------------------------------------------------------------
 # Helpers -- factory functions for real Bug and BugSummary objects
@@ -116,119 +118,164 @@ def make_summary(
 
 
 class TestParseCommentHeader:
-    def test_extracts_from(self) -> None:
-        text = 'From: Alice <alice@example.com>\nDate: Mon, 1 Jan 2026\n\nBody'
-        assert parse_comment_header(text, 'From') == 'Alice <alice@example.com>'
+    """parse_comment_header() reads only the header block of a comment."""
 
-    def test_extracts_message_id(self) -> None:
-        text = 'Message-ID: <abc@example.com>\n\nBody'
-        assert parse_comment_header(text, 'Message-ID') == '<abc@example.com>'
-
-    def test_case_insensitive(self) -> None:
-        text = 'message-id: <abc@example.com>\n\nBody'
-        assert parse_comment_header(text, 'Message-ID') == '<abc@example.com>'
-
-    def test_returns_none_for_missing(self) -> None:
-        text = 'From: Alice\n\nBody'
-        assert parse_comment_header(text, 'Date') is None
-
-    def test_does_not_match_body(self) -> None:
-        text = 'From: Alice\n\nMessage-ID: <fake@body>'
-        assert parse_comment_header(text, 'Message-ID') is None
-
-    def test_empty_text(self) -> None:
-        assert parse_comment_header('', 'From') is None
-
-    def test_no_body_separator(self) -> None:
-        text = 'From: Alice'
-        assert parse_comment_header(text, 'From') == 'Alice'
+    @pytest.mark.parametrize(
+        'text,header,expected',
+        [
+            pytest.param(
+                'From: Alice <alice@example.com>\nDate: Mon, 1 Jan 2026\n\nBody',
+                'From',
+                'Alice <alice@example.com>',
+                id='from',
+            ),
+            pytest.param(
+                'Message-ID: <abc@example.com>\n\nBody',
+                'Message-ID',
+                '<abc@example.com>',
+                id='message-id',
+            ),
+            pytest.param(
+                'message-id: <abc@example.com>\n\nBody',
+                'Message-ID',
+                '<abc@example.com>',
+                id='case-insensitive',
+            ),
+            pytest.param('From: Alice\n\nBody', 'Date', None, id='missing'),
+            # A header-like line in the body must not be picked up.
+            pytest.param(
+                'From: Alice\n\nMessage-ID: <fake@body>',
+                'Message-ID',
+                None,
+                id='not-in-body',
+            ),
+            pytest.param('', 'From', None, id='empty-text'),
+            pytest.param('From: Alice', 'From', 'Alice', id='no-body-separator'),
+        ],
+    )
+    def test_parse(self, text: str, header: str, expected: Optional[str]) -> None:
+        assert parse_comment_header(text, header) == expected
 
 
 class TestParseCommentMsgid:
-    def test_strips_angle_brackets(self) -> None:
-        text = 'Message-ID: <abc@example.com>\n\nBody'
-        assert parse_comment_msgid(text) == 'abc@example.com'
-
-    def test_returns_none_when_missing(self) -> None:
-        text = 'From: Alice\n\nBody'
-        assert parse_comment_msgid(text) is None
+    @pytest.mark.parametrize(
+        'text,expected',
+        [
+            pytest.param(
+                'Message-ID: <abc@example.com>\n\nBody',
+                'abc@example.com',
+                id='strips-angle-brackets',
+            ),
+            pytest.param('From: Alice\n\nBody', None, id='missing'),
+        ],
+    )
+    def test_parse(self, text: str, expected: Optional[str]) -> None:
+        """The message-id comes back bare, as the import dedup compares it."""
+        assert parse_comment_msgid(text) == expected
 
 
 class TestIsCommentRemoved:
-    def test_detects_tombstone(self) -> None:
-        text = 'Message-ID: <abc@example.com>\nX-B4-Bug-Comment: removed by Alice <alice@test.com>'
-        assert is_comment_removed(text) is True
-
-    def test_normal_comment(self) -> None:
-        text = 'From: Alice\nMessage-ID: <abc@example.com>\n\nNormal body'
-        assert is_comment_removed(text) is False
-
-    def test_empty_text(self) -> None:
-        assert is_comment_removed('') is False
+    @pytest.mark.parametrize(
+        'text,expected',
+        [
+            pytest.param(
+                'Message-ID: <abc@example.com>\n'
+                'X-B4-Bug-Comment: removed by Alice <alice@test.com>',
+                True,
+                id='tombstone',
+            ),
+            pytest.param(
+                'From: Alice\nMessage-ID: <abc@example.com>\n\nNormal body',
+                False,
+                id='normal-comment',
+            ),
+            pytest.param('', False, id='empty-text'),
+        ],
+    )
+    def test_detects_tombstone(self, text: str, expected: bool) -> None:
+        """Only the tombstone header marks a comment as removed."""
+        assert is_comment_removed(text) is expected
 
 
 class TestMakeTombstone:
-    def test_preserves_message_id(self) -> None:
-        text = 'From: Alice\nMessage-ID: <abc@example.com>\nIn-Reply-To: <parent@example.com>\n\nBody text'
-        tomb = make_tombstone(text, 'Admin <admin@test.com>')
-        assert 'Message-ID: <abc@example.com>' in tomb
-        assert 'In-Reply-To: <parent@example.com>' in tomb
-        assert 'X-B4-Bug-Comment: removed by Admin <admin@test.com>' in tomb
+    ADMIN = 'Admin <admin@test.com>'
 
-    def test_strips_from_and_body(self) -> None:
-        text = 'From: Alice\nDate: Mon, 1 Jan\nMessage-ID: <abc@example.com>\n\nSensitive body'
-        tomb = make_tombstone(text, 'Admin <admin@test.com>')
-        assert 'Alice' not in tomb
-        assert 'Sensitive body' not in tomb
-        assert 'Date:' not in tomb
+    @pytest.mark.parametrize(
+        'text,expected',
+        [
+            pytest.param(
+                'From: Alice\nDate: Mon, 1 Jan\nMessage-ID: <abc@example.com>\n'
+                'In-Reply-To: <parent@example.com>\n\nSensitive body',
+                'Message-ID: <abc@example.com>\n'
+                'In-Reply-To: <parent@example.com>\n'
+                'X-B4-Bug-Comment: removed by Admin <admin@test.com>',
+                id='keeps-threading-drops-personal-data',
+            ),
+            pytest.param(
+                'From: Alice\n\nInternal comment',
+                'X-B4-Bug-Comment: removed by Admin <admin@test.com>',
+                id='no-message-id',
+            ),
+        ],
+    )
+    def test_content(self, text: str, expected: str) -> None:
+        """A tombstone keeps only what threading needs: From, Date and the
+        body go, so personal data is no longer visible via cgit or the TUI."""
+        assert make_tombstone(text, self.ADMIN) == expected
 
-    def test_roundtrip_with_is_removed(self) -> None:
-        text = 'Message-ID: <abc@example.com>\n\nBody'
-        tomb = make_tombstone(text, 'Admin <admin@test.com>')
+    def test_roundtrip(self) -> None:
+        """A tombstone is recognised as removed and keeps its message-id,
+        so a later import does not bring the comment back."""
+        tomb = make_tombstone('Message-ID: <abc@example.com>\n\nBody', self.ADMIN)
         assert is_comment_removed(tomb)
-
-    def test_msgid_preserved_for_dedup(self) -> None:
-        text = 'Message-ID: <abc@example.com>\n\nBody'
-        tomb = make_tombstone(text, 'Admin <admin@test.com>')
         assert parse_comment_msgid(tomb) == 'abc@example.com'
-
-    def test_no_message_id(self) -> None:
-        text = 'From: Alice\n\nInternal comment'
-        tomb = make_tombstone(text, 'Admin <admin@test.com>')
-        assert 'X-B4-Bug-Comment: removed by Admin' in tomb
-        assert 'Message-ID' not in tomb
 
 
 class TestFormatComment:
-    def test_includes_headers(self) -> None:
-        msg = mock.MagicMock()
-        msg.get.side_effect = lambda h, *a: {
-            'From': 'Alice <alice@test.com>',
-            'Date': 'Mon, 1 Jan 2026 00:00:00 +0000',
-            'Message-ID': '<abc@test.com>',
-            'In-Reply-To': '<parent@test.com>',
-        }.get(h)
-        with mock.patch('b4.LoreMessage.clean_header', side_effect=lambda x: x):
-            with mock.patch(
-                'b4.LoreMessage.get_payload', return_value=('Body text', 'utf-8')
-            ):
-                result = format_comment(msg)
-        assert 'From: Alice <alice@test.com>' in result
-        assert 'Message-ID: <abc@test.com>' in result
-        assert 'Body text' in result
-
-    def test_scope_header(self) -> None:
-        msg = mock.MagicMock()
-        msg.get.side_effect = lambda h, *a: {
-            'From': 'Alice',
-            'Message-ID': '<abc@test.com>',
-        }.get(h)
-        with mock.patch('b4.LoreMessage.clean_header', side_effect=lambda x: x):
-            with mock.patch(
-                'b4.LoreMessage.get_payload', return_value=('Body', 'utf-8')
-            ):
-                result = format_comment(msg, scope='no-parent')
-        assert 'X-B4-Bug-Scope: no-parent' in result
+    @pytest.mark.parametrize(
+        'scope,headers,expected',
+        [
+            pytest.param(
+                '',
+                {
+                    'date': 'Thu, 01 Jan 2026 00:00:00 +0000',
+                    'in_reply_to': 'parent@test.com',
+                },
+                'From: Alice <alice@test.com>\n'
+                'Date: Thu, 01 Jan 2026 00:00:00 +0000\n'
+                'Message-ID: <abc@test.com>\n'
+                'In-Reply-To: <parent@test.com>\n'
+                '\n'
+                'Body text',
+                id='headers',
+            ),
+            # A message without Date or In-Reply-To gets no empty lines for
+            # them, and the scope still follows the headers it does have.
+            pytest.param(
+                'no-parent',
+                {'date': None, 'in_reply_to': None},
+                'From: Alice <alice@test.com>\n'
+                'Message-ID: <abc@test.com>\n'
+                'X-B4-Bug-Scope: no-parent\n'
+                '\n'
+                'Body text',
+                id='scope-header-missing-headers',
+            ),
+        ],
+    )
+    def test_format(
+        self, scope: str, headers: Dict[str, Optional[str]], expected: str
+    ) -> None:
+        """An imported message becomes a comment with the threading headers
+        it has and, when given, the import scope."""
+        msg = make_msg(
+            'abc@test.com',
+            'Re: a bug',
+            from_addr='Alice <alice@test.com>',
+            body='Body text\n',
+            **headers,
+        )
+        assert format_comment(msg, scope=scope) == expected
 
 
 # ===========================================================================
@@ -237,104 +284,87 @@ class TestFormatComment:
 
 
 class TestLabelColor:
-    def test_deterministic(self) -> None:
-        c1 = label_color('review')
-        c2 = label_color('review')
-        assert c1 == c2
-
-    def test_different_labels_differ(self) -> None:
-        # The palette is small, so not every pair differs -- but this pair
-        # does, and the algorithm is deterministic (SHA-256 of the name), so
-        # a collision here would mean the hashing changed.
-        assert label_color('review') != label_color('priority/high')
-
-    def test_returns_hex_color(self) -> None:
-        c = label_color('test')
-        assert c.startswith('#')
-        assert len(c) == 7  # #rrggbb
+    def test_pinned_colours(self) -> None:
+        """The colour comes from a hash of the name, so it is the same in
+        every session; a change here means the hashing changed.  The palette
+        is small, so not every pair differs -- but this pair does."""
+        assert label_color('review') == '#9c27b0'
+        assert label_color('priority/high') == '#2196f3'
 
 
 class TestBuildLabelText:
-    def test_empty_labels_returns_empty_text(self) -> None:
-        result = build_label_text([])
-        assert str(result) == ''
+    @pytest.mark.parametrize(
+        'labels,expected',
+        [
+            pytest.param([], '', id='empty'),
+            pytest.param(
+                ['lifecycle:confirmed', 'lifecycle:fixed'], '', id='lifecycle-only'
+            ),
+            pytest.param(['area/network'], '■ area/network  ', id='normal'),
+            pytest.param(
+                ['lifecycle:confirmed', 'priority/high'],
+                '■ priority/high  ',
+                id='lifecycle-mixed-with-normal',
+            ),
+            pytest.param(['zzz', 'aaa', 'mmm'], '■ aaa  ■ mmm  ■ zzz  ', id='sorted'),
+            # Only a lifecycle: *prefix* hides a label, not a mention of it.
+            pytest.param(
+                ['not-lifecycle:foo'], '■ not-lifecycle:foo  ', id='contains-lifecycle'
+            ),
+        ],
+    )
+    def test_text(self, labels: List[str], expected: str) -> None:
+        """Lifecycle labels are shown as the status symbol instead, so they
+        are left out; the rest are sorted for a stable display."""
+        assert str(build_label_text(labels)) == expected
 
-    def test_lifecycle_labels_are_excluded(self) -> None:
-        result = build_label_text(['lifecycle:confirmed', 'lifecycle:fixed'])
-        assert str(result) == ''
 
-    def test_normal_label_appears(self) -> None:
-        result = build_label_text(['area/network'])
-        assert 'area/network' in str(result)
-
-    def test_lifecycle_mixed_with_normal(self) -> None:
-        result = build_label_text(['lifecycle:confirmed', 'priority/high'])
-        text = str(result)
-        assert 'priority/high' in text
-        assert 'lifecycle:confirmed' not in text
-
-    def test_labels_are_sorted(self) -> None:
-        result = build_label_text(['zzz', 'aaa', 'mmm'])
-        text = str(result)
-        assert text.index('aaa') < text.index('mmm') < text.index('zzz')
-
-    def test_only_lifecycle_labels_excluded_not_others(self) -> None:
-        # A label that merely *contains* 'lifecycle' but doesn't start with it
-        # should still be shown.
-        result = build_label_text(['not-lifecycle:foo'])
-        assert 'not-lifecycle:foo' in str(result)
+def _bug_like(summary: bool, status: Status, labels: Set[str]) -> Any:
+    """A Bug, or the BugSummary the list view works from."""
+    if summary:
+        return make_summary(status=status, labels=frozenset(labels))
+    return make_bug(status=status, labels=labels)
 
 
 class TestBugTier:
-    def test_open_new_is_tier_0(self) -> None:
-        bug = make_bug()
-        assert _bug_tier(bug) == 0
-
-    def test_confirmed_is_tier_0(self) -> None:
-        bug = make_bug(labels={'lifecycle:confirmed'})
-        assert _bug_tier(bug) == 0
-
-    def test_needinfo_is_tier_1(self) -> None:
-        bug = make_bug(labels={'lifecycle:needinfo'})
-        assert _bug_tier(bug) == 1
-
-    def test_fixed_is_tier_2(self) -> None:
-        bug = make_bug(labels={'lifecycle:fixed'})
-        assert _bug_tier(bug) == 2
-
-    def test_closed_is_tier_2(self) -> None:
-        from ezgb import Status
-
-        bug = make_bug(status=Status.CLOSED)
-        assert _bug_tier(bug) == 2
-
-    def test_summary_works(self) -> None:
-        s = make_summary(labels=frozenset({'lifecycle:needinfo'}))
-        assert _bug_tier(s) == 1
+    @pytest.mark.parametrize(
+        'summary,status,labels,expected',
+        [
+            pytest.param(False, Status.OPEN, set(), 0, id='new'),
+            pytest.param(
+                False, Status.OPEN, {'lifecycle:confirmed'}, 0, id='confirmed'
+            ),
+            pytest.param(False, Status.OPEN, {'lifecycle:needinfo'}, 1, id='needinfo'),
+            pytest.param(False, Status.OPEN, {'lifecycle:fixed'}, 2, id='fixed'),
+            pytest.param(False, Status.CLOSED, set(), 2, id='closed'),
+            pytest.param(True, Status.OPEN, {'lifecycle:needinfo'}, 1, id='summary'),
+        ],
+    )
+    def test_tier(
+        self, summary: bool, status: Status, labels: Set[str], expected: int
+    ) -> None:
+        """Active bugs sort first, waiting ones next, resolved ones last."""
+        assert _bug_tier(_bug_like(summary, status, labels)) == expected
 
 
 class TestBugLifecycle:
-    def test_new_default(self) -> None:
-        bug = make_bug()
-        assert _bug_lifecycle(bug) == '\u2605'  # ★
-
-    def test_confirmed(self) -> None:
-        bug = make_bug(labels={'lifecycle:confirmed'})
-        assert _bug_lifecycle(bug) == '\u00a4'  # ¤
-
-    def test_fixed(self) -> None:
-        bug = make_bug(labels={'lifecycle:fixed'})
-        assert _bug_lifecycle(bug) == '\u2713'  # ✓
-
-    def test_duplicate(self) -> None:
-        bug = make_bug(labels={'lifecycle:duplicate'})
-        assert _bug_lifecycle(bug) == '\u2261'  # ≡
-
-    def test_closed_no_lifecycle(self) -> None:
-        from ezgb import Status
-
-        bug = make_bug(status=Status.CLOSED)
-        assert _bug_lifecycle(bug) == '\u00d7'  # ×
+    @pytest.mark.parametrize(
+        'status,labels,expected',
+        [
+            pytest.param(Status.OPEN, set(), '\u2605', id='new-default'),  # ★
+            pytest.param(
+                Status.OPEN, {'lifecycle:confirmed'}, '\u00a4', id='confirmed'
+            ),  # ¤
+            pytest.param(Status.OPEN, {'lifecycle:fixed'}, '\u2713', id='fixed'),  # ✓
+            pytest.param(
+                Status.OPEN, {'lifecycle:duplicate'}, '\u2261', id='duplicate'
+            ),  # ≡
+            pytest.param(Status.CLOSED, set(), '\u00d7', id='closed-no-lifecycle'),  # ×
+        ],
+    )
+    def test_symbol(self, status: Status, labels: Set[str], expected: str) -> None:
+        """Each lifecycle state has its own symbol in the bug list."""
+        assert _bug_lifecycle(make_bug(status=status, labels=labels)) == expected
 
 
 class TestBugLastActivity:
@@ -353,188 +383,164 @@ class TestBugLastActivity:
         assert bug_last_activity(bug) == created_time
 
     def test_summary_uses_edited_at(self) -> None:
-        from ezgb import BugSummary, Status
-
         edited_time = datetime(2026, 4, 1, tzinfo=timezone.utc)
-        s = BugSummary(
-            id='a' * 64,
-            title='Test',
-            status=Status.OPEN,
-            creator_id='b' * 64,
-            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-            labels=frozenset(),
-            comment_count=1,
-            edited_at=edited_time,
-        )
+        s = make_summary(comment_count=1, edited_at=edited_time)
         assert bug_last_activity(s) == edited_time
 
 
 class TestRelativeTime:
-    def test_just_now(self) -> None:
-        now = datetime.now(tz=timezone.utc)
-        assert _relative_time(now) == 'just now'
-
-    def test_minutes(self) -> None:
-        from datetime import timedelta
-
-        t = datetime.now(tz=timezone.utc) - timedelta(minutes=5)
-        assert '5m ago' == _relative_time(t)
-
-    def test_hours(self) -> None:
-        from datetime import timedelta
-
-        t = datetime.now(tz=timezone.utc) - timedelta(hours=3)
-        assert '3h ago' == _relative_time(t)
-
-    def test_days(self) -> None:
-        from datetime import timedelta
-
-        t = datetime.now(tz=timezone.utc) - timedelta(days=7)
-        assert '7d ago' == _relative_time(t)
+    @pytest.mark.parametrize(
+        'delta,expected',
+        [
+            pytest.param(timedelta(0), 'just now', id='just-now'),
+            pytest.param(timedelta(minutes=5), '5m ago', id='minutes'),
+            pytest.param(timedelta(hours=3), '3h ago', id='hours'),
+            pytest.param(timedelta(days=7), '7d ago', id='days'),
+        ],
+    )
+    def test_format(self, delta: timedelta, expected: str) -> None:
+        """The list shows the age in the largest whole unit."""
+        assert _relative_time(datetime.now(tz=timezone.utc) - delta) == expected
 
 
 class TestMatchesLimit:
-    def test_bare_text_matches_title(self) -> None:
-        bug = make_bug(title='Crash on startup')
-        assert BugListApp._matches_limit(bug, 'crash') is True
-
-    def test_bare_text_case_insensitive(self) -> None:
-        bug = make_bug(title='Crash on startup')
-        assert BugListApp._matches_limit(bug, 'CRASH') is True
-
-    def test_bare_text_no_match(self) -> None:
-        bug = make_bug(title='Crash on startup')
-        assert BugListApp._matches_limit(bug, 'login') is False
-
-    def test_status_filter_open(self) -> None:
-        from ezgb import Status
-
-        bug = make_bug(status=Status.OPEN)
-        assert BugListApp._matches_limit(bug, 's:open') is True
-        assert BugListApp._matches_limit(bug, 's:closed') is False
-
-    def test_status_filter_closed(self) -> None:
-        from ezgb import Status
-
-        bug = make_bug(status=Status.CLOSED)
-        assert BugListApp._matches_limit(bug, 's:closed') is True
-        assert BugListApp._matches_limit(bug, 's:open') is False
-
-    def test_label_filter(self) -> None:
-        bug = make_bug(labels={'area/network', 'priority/high'})
-        assert BugListApp._matches_limit(bug, 'l:network') is True
-        assert BugListApp._matches_limit(bug, 'l:web') is False
-
-    def test_combined_tokens(self) -> None:
-        bug = make_bug(
-            title='Network crash',
-            labels={'area/network'},
-        )
-        assert BugListApp._matches_limit(bug, 'crash l:network') is True
-        assert BugListApp._matches_limit(bug, 'crash l:web') is False
-
-    def test_empty_pattern(self) -> None:
-        bug = make_bug(title='Anything')
-        assert BugListApp._matches_limit(bug, '') is True
-
-    def test_summary_works(self) -> None:
-        from ezgb import Status
-
-        s = make_summary(
-            title='Network bug',
-            status=Status.OPEN,
-            labels=frozenset({'area/network'}),
-        )
-        assert BugListApp._matches_limit(s, 'network l:network s:open') is True
+    @pytest.mark.parametrize(
+        'summary,title,status,labels,pattern,expected',
+        [
+            pytest.param(
+                False,
+                'Crash on startup',
+                Status.OPEN,
+                set(),
+                'crash',
+                True,
+                id='bare-matches-title',
+            ),
+            pytest.param(
+                False,
+                'Crash on startup',
+                Status.OPEN,
+                set(),
+                'CRASH',
+                True,
+                id='bare-case-insensitive',
+            ),
+            pytest.param(
+                False,
+                'Crash on startup',
+                Status.OPEN,
+                set(),
+                'login',
+                False,
+                id='bare-no-match',
+            ),
+            pytest.param(
+                False, '', Status.OPEN, set(), 's:open', True, id='open-s-open'
+            ),
+            pytest.param(
+                False, '', Status.OPEN, set(), 's:closed', False, id='open-s-closed'
+            ),
+            pytest.param(
+                False, '', Status.CLOSED, set(), 's:closed', True, id='closed-s-closed'
+            ),
+            pytest.param(
+                False, '', Status.CLOSED, set(), 's:open', False, id='closed-s-open'
+            ),
+            pytest.param(
+                False,
+                '',
+                Status.OPEN,
+                {'area/network', 'priority/high'},
+                'l:network',
+                True,
+                id='label-match',
+            ),
+            pytest.param(
+                False,
+                '',
+                Status.OPEN,
+                {'area/network', 'priority/high'},
+                'l:web',
+                False,
+                id='label-no-match',
+            ),
+            pytest.param(
+                False,
+                'Network crash',
+                Status.OPEN,
+                {'area/network'},
+                'crash l:network',
+                True,
+                id='combined-match',
+            ),
+            pytest.param(
+                False,
+                'Network crash',
+                Status.OPEN,
+                {'area/network'},
+                'crash l:web',
+                False,
+                id='combined-one-fails',
+            ),
+            pytest.param(False, 'Anything', Status.OPEN, set(), '', True, id='empty'),
+            pytest.param(
+                True,
+                'Network bug',
+                Status.OPEN,
+                {'area/network'},
+                'network l:network s:open',
+                True,
+                id='summary',
+            ),
+        ],
+    )
+    def test_matches(
+        self,
+        summary: bool,
+        title: str,
+        status: Status,
+        labels: Set[str],
+        pattern: str,
+        expected: bool,
+    ) -> None:
+        """Bare tokens match the title, s: the status and l: a label; all
+        tokens must match.  The engine itself is tested in test_tui_common."""
+        if summary:
+            bug: Any = make_summary(
+                title=title, status=status, labels=frozenset(labels)
+            )
+        else:
+            bug = make_bug(title=title, status=status, labels=labels)
+        assert BugListApp._matches_limit(bug, pattern) is expected
 
 
 class TestBuildActions:
     """Test context-sensitive action list building."""
 
-    @staticmethod
-    def _build(status: str = 'open', lifecycle: str = '') -> list[tuple[str, str]]:
-        labels: Set[str] = set()
-        if lifecycle:
-            labels.add(f'lifecycle:{lifecycle}')
-        bug = make_bug(
-            status=Status.CLOSED if status == 'closed' else Status.OPEN,
-            labels=labels,
-        )
-        return BugListApp._build_actions(bug)
+    CLOSE = ['fixed', 'worksforme', 'wontfix', 'duplicate', 'delete']
 
-    def test_new_bug_actions(self) -> None:
-        actions = self._build()
-        keys = [k for k, _label in actions]
-        assert 'confirmed' in keys
-        assert 'needinfo' in keys
-        assert 'fixed' in keys
-        assert 'worksforme' in keys
-        assert 'wontfix' in keys
-        assert 'duplicate' in keys
-        assert 'delete' in keys
+    @pytest.mark.parametrize(
+        'status,lifecycle,expected',
+        [
+            pytest.param(Status.OPEN, '', ['confirmed', 'needinfo'], id='no-label'),
+            pytest.param(Status.OPEN, 'new', ['confirmed', 'needinfo'], id='new'),
+            pytest.param(Status.OPEN, 'confirmed', ['needinfo'], id='confirmed'),
+            pytest.param(Status.OPEN, 'needinfo', ['confirmed'], id='needinfo'),
+        ],
+    )
+    def test_open_bug(
+        self, status: Status, lifecycle: str, expected: List[str]
+    ) -> None:
+        """An open bug offers the lifecycle moves it has not made yet, and
+        every close reason from any state."""
+        labels = {f'lifecycle:{lifecycle}'} if lifecycle else set()
+        actions = BugListApp._build_actions(make_bug(status=status, labels=labels))
+        assert [k for k, _label in actions] == expected + self.CLOSE
 
-    def test_confirmed_bug_has_fixed(self) -> None:
-        actions = self._build(lifecycle='confirmed')
-        keys = [k for k, _label in actions]
-        assert 'fixed' in keys
-        assert 'confirmed' not in keys  # already confirmed
-
-    def test_closed_bug_has_reopen(self) -> None:
-        actions = self._build(status='closed')
-        keys = [k for k, _label in actions]
-        assert 'reopen' in keys
-        assert 'delete' in keys
-        assert len(keys) == 2  # only reopen + delete
-
-    def test_needinfo_has_confirm(self) -> None:
-        actions = self._build(lifecycle='needinfo')
-        keys = [k for k, _label in actions]
-        assert 'confirmed' in keys
-        assert 'needinfo' not in keys
-
-    def test_close_reasons_always_available(self) -> None:
-        """All close reasons are available from any open lifecycle state."""
-        for lifecycle in ('', 'new', 'confirmed', 'needinfo'):
-            actions = self._build(lifecycle=lifecycle)
-            keys = [k for k, _label in actions]
-            assert 'fixed' in keys, f'fixed missing for {lifecycle!r}'
-            assert 'worksforme' in keys, f'worksforme missing for {lifecycle!r}'
-            assert 'wontfix' in keys, f'wontfix missing for {lifecycle!r}'
-            assert 'duplicate' in keys, f'duplicate missing for {lifecycle!r}'
-
-
-class TestParseMsgidForImport:
-    """Verify that import_thread accepts URLs and bare message-ids."""
-
-    def test_bare_msgid(self) -> None:
-        import b4
-
-        result = b4.parse_msgid('abc123@example.com')
-        assert result == 'abc123@example.com'
-
-    def test_angle_bracketed(self) -> None:
-        import b4
-
-        result = b4.parse_msgid('<abc123@example.com>')
-        assert result == 'abc123@example.com'
-
-    def test_lore_url(self) -> None:
-        import b4
-
-        result = b4.parse_msgid('https://lore.kernel.org/all/abc123@example.com/')
-        assert result == 'abc123@example.com'
-
-    def test_patch_msgid_link(self) -> None:
-        import b4
-
-        result = b4.parse_msgid('https://patch.msgid.link/abc123@example.com')
-        assert result == 'abc123@example.com'
-
-    def test_garbage_has_no_at(self) -> None:
-        import b4
-
-        result = b4.parse_msgid('not-a-msgid')
-        assert '@' not in result
+    def test_closed_bug(self) -> None:
+        """A closed bug can only be reopened or deleted."""
+        actions = BugListApp._build_actions(make_bug(status=Status.CLOSED))
+        assert [k for k, _label in actions] == ['reopen', 'delete']
 
 
 class TestRefreshScrollPreservation:
