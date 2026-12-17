@@ -69,7 +69,7 @@ def gpgkey(
     )
 
 
-def _git(gitdir: str, args: List[str], stdin: Optional[bytes] = None) -> str:
+def git_ok(gitdir: str, args: List[str], stdin: Optional[bytes] = None) -> str:
     ecode, out = b4.git_run_command(gitdir, args, stdin=stdin)
     assert ecode == 0, f'git {args} failed: {out}'
     return out.strip()
@@ -86,21 +86,21 @@ def prtree(
     "public" repository it publishes to as remote "pub".
 
     Nothing is tagged or pushed yet: each test sets up the state it is
-    about, using tag() and push() below.
+    about, using tag_head() and push() below.
     """
     home, fpr = gpgkey
     monkeypatch.setenv('GNUPGHOME', home)
     b4.git_set_config(gitdir, 'user.signingkey', fpr)
 
     public = str(tmp_path / 'public.git')
-    _git(gitdir, ['clone', '--bare', '-q', gitdir, public])
-    _git(gitdir, ['remote', 'add', 'pub', public])
+    git_ok(gitdir, ['clone', '--bare', '-q', gitdir, public])
+    git_ok(gitdir, ['remote', 'add', 'pub', public])
 
-    base = _git(gitdir, ['rev-parse', 'master'])
-    _git(gitdir, ['checkout', '-q', '-b', 'for-linus'])
+    base = git_ok(gitdir, ['rev-parse', 'master'])
+    git_ok(gitdir, ['checkout', '-q', '-b', 'for-linus'])
     pathlib.Path(gitdir, 'pull-file.txt').write_text('pull change\n')
-    _git(gitdir, ['add', 'pull-file.txt'])
-    _git(
+    git_ok(gitdir, ['add', 'pull-file.txt'])
+    git_ok(
         gitdir,
         [
             'commit',
@@ -111,11 +111,11 @@ def prtree(
             'Add pull-file',
         ],
     )
-    head = _git(gitdir, ['rev-parse', 'HEAD'])
+    head = git_ok(gitdir, ['rev-parse', 'HEAD'])
     return {'gitdir': gitdir, 'public': public, 'base': base, 'head': head}
 
 
-def tag(
+def tag_head(
     gitdir: str,
     name: str = 'for-linus-1',
     how: str = '-s',
@@ -125,12 +125,12 @@ def tag(
     args = ['tag', '-f']
     if how:
         args += [how, '-m', f'Test fixes for 1.0\n\n{text}']
-    _git(gitdir, [*args, name])
-    return _git(gitdir, ['rev-parse', f'refs/tags/{name}'])
+    git_ok(gitdir, [*args, name])
+    return git_ok(gitdir, ['rev-parse', f'refs/tags/{name}'])
 
 
 def push(gitdir: str, name: str = 'for-linus-1') -> None:
-    _git(gitdir, ['push', '-q', '-f', 'pub', f'refs/tags/{name}'])
+    git_ok(gitdir, ['push', '-q', '-f', 'pub', f'refs/tags/{name}'])
 
 
 def collect(prtree: Dict[str, str], name: str = 'for-linus-1') -> Any:
@@ -156,8 +156,8 @@ def collect(prtree: Dict[str, str], name: str = 'for-linus-1') -> Any:
 def test_get_push_remote(
     gitdir: str, config: Dict[str, str], expected: Optional[str]
 ) -> None:
-    _git(gitdir, ['checkout', '-q', '-b', 'for-linus'])
-    _git(gitdir, ['remote', 'add', 'pub', 'https://example.org/pub.git'])
+    git_ok(gitdir, ['checkout', '-q', '-b', 'for-linus'])
+    git_ok(gitdir, ['remote', 'add', 'pub', 'https://example.org/pub.git'])
     for key, val in config.items():
         b4.git_set_config(gitdir, key, val)
     assert b4.pr_send.get_push_remote(gitdir) == expected
@@ -219,7 +219,7 @@ def test_get_push_remote_sole_remote(gitdir: str) -> None:
     ],
 )
 def test_get_public_url(gitdir: str, config: Dict[str, str], expected: str) -> None:
-    _git(gitdir, ['remote', 'add', 'pub', 'https://example.org/unused.git'])
+    git_ok(gitdir, ['remote', 'add', 'pub', 'https://example.org/unused.git'])
     for key, val in config.items():
         b4.git_set_config(gitdir, key, val)
     assert b4.git_get_public_url(gitdir, 'pub') == expected
@@ -232,12 +232,12 @@ def test_get_public_url_ignores_insteadof(gitdir: str) -> None:
     URL, which nobody but the maintainer can fetch from.
     """
     url = 'https://git.kernel.org/pub/scm/linux/x.git'
-    _git(gitdir, ['remote', 'add', 'pub', url])
+    git_ok(gitdir, ['remote', 'add', 'pub', url])
     b4.git_set_config(
         gitdir, 'url.git@gitolite.kernel.org:.insteadOf', 'https://git.kernel.org/'
     )
     # Make sure the rewrite is in effect, or this test proves nothing
-    assert _git(gitdir, ['remote', 'get-url', 'pub']).startswith('git@gitolite')
+    assert git_ok(gitdir, ['remote', 'get-url', 'pub']).startswith('git@gitolite')
     assert b4.git_get_public_url(gitdir, 'pub') == url
 
 
@@ -266,7 +266,7 @@ def test_get_public_url_unknown_remote(gitdir: str) -> None:
 # ---------------------------------------------------------------------------
 def test_collect_refuses_empty_range(prtree: Dict[str, str]) -> None:
     """Nothing to pull is a mistake, never something to send."""
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     with pytest.raises(ValueError, match='nothing to pull'):
         b4.pr_send.collect(
             prtree['gitdir'], 'for-linus-1', prtree['head'], prtree['public']
@@ -293,11 +293,11 @@ def test_collect_refuses_missing_tag(prtree: Dict[str, str]) -> None:
 def test_collect_accepts_tag_ref_spellings(
     prtree: Dict[str, str], given: str, expected: str
 ) -> None:
-    tag(prtree['gitdir'])
-    tag(prtree['gitdir'], name='tags/nested')
+    tag_head(prtree['gitdir'])
+    tag_head(prtree['gitdir'], name='tags/nested')
     pr = b4.pr_send.collect(prtree['gitdir'], given, prtree['base'], PUBLIC_URL)
     assert pr.tag == expected
-    assert pr.tag_object == _git(
+    assert pr.tag_object == git_ok(
         prtree['gitdir'], ['rev-parse', f'refs/tags/{expected}']
     )
 
@@ -306,7 +306,7 @@ def test_compose_round_trips_through_parse_pr_data(
     prtree: Dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Our own consumer, and pr-tracker-bot with it, must parse what we send."""
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     pr = b4.pr_send.collect(prtree['gitdir'], 'for-linus-1', prtree['base'], PUBLIC_URL)
     body = b4.pr_send.compose_request(prtree['gitdir'], pr)
     monkeypatch.setattr(b4.pr, 'git_get_commit_id_from_repo_ref', lambda r, f: None)
@@ -327,8 +327,8 @@ def crisscross(prtree: Dict[str, str]) -> None:
     upstream, so they are not part of the next pull request.
     """
     gitdir = prtree['gitdir']
-    _git(gitdir, ['checkout', '-q', 'master'])
-    _git(
+    git_ok(gitdir, ['checkout', '-q', 'master'])
+    git_ok(
         gitdir,
         [
             'commit',
@@ -340,17 +340,17 @@ def crisscross(prtree: Dict[str, str]) -> None:
             'Upstream moves on',
         ],
     )
-    _git(gitdir, ['checkout', '-q', 'for-linus'])
-    _git(gitdir, ['merge', '-q', '--no-edit', 'master'])
+    git_ok(gitdir, ['checkout', '-q', 'for-linus'])
+    git_ok(gitdir, ['merge', '-q', '--no-edit', 'master'])
     pathlib.Path(gitdir, 'next-file.txt').write_text('next change\n')
-    _git(gitdir, ['add', 'next-file.txt'])
-    _git(
+    git_ok(gitdir, ['add', 'next-file.txt'])
+    git_ok(
         gitdir,
         ['commit', '-q', '--author', 'Next Author <next@example.com>', '-m', 'Next'],
     )
-    _git(gitdir, ['checkout', '-q', 'master'])
-    _git(gitdir, ['merge', '-q', '--no-edit', prtree['head']])
-    _git(gitdir, ['checkout', '-q', 'for-linus'])
+    git_ok(gitdir, ['checkout', '-q', 'master'])
+    git_ok(gitdir, ['merge', '-q', '--no-edit', prtree['head']])
+    git_ok(gitdir, ['checkout', '-q', 'for-linus'])
 
 
 @pytest.mark.parametrize('patch', [False, True])
@@ -366,12 +366,12 @@ def test_compose_matches_git_request_pull(
     gitdir = prtree['gitdir']
     if history == 'crisscross':
         crisscross(prtree)
-    tag(gitdir)
+    tag_head(gitdir)
     push(gitdir)
     args = ['request-pull', 'master', prtree['public'], 'for-linus-1']
     if patch:
         args.insert(1, '-p')
-    expected = _git(gitdir, args)
+    expected = git_ok(gitdir, args)
     pr = b4.pr_send.collect(gitdir, 'for-linus-1', 'master', prtree['public'])
     body = b4.pr_send.compose_request(gitdir, pr, patch=patch)
     assert body.strip() == expected
@@ -380,30 +380,30 @@ def test_compose_matches_git_request_pull(
 # ---------------------------------------------------------------------------
 # Pre-flight
 # ---------------------------------------------------------------------------
-def test_preflight_passes(prtree: Dict[str, str]) -> None:
-    tag(prtree['gitdir'])
-    push(prtree['gitdir'])
-    assert b4.pr_send.preflight(prtree['gitdir'], collect(prtree)) == []
-
-
 @pytest.mark.parametrize(
     'how,pushed,match',
     [
+        pytest.param('-s', True, None, id='signed-and-pushed'),
         # The classic: tagged but forgot to push
-        ('-s', False, 'not found'),
-        ('-a', True, 'not signed'),
-        ('', True, 'not an annotated tag'),
+        pytest.param('-s', False, 'not found', id='not-pushed'),
+        pytest.param('-a', True, 'not signed', id='unsigned'),
+        pytest.param('', True, 'not an annotated tag', id='lightweight'),
     ],
 )
 def test_preflight_problems(
-    prtree: Dict[str, str], how: str, pushed: bool, match: str
+    prtree: Dict[str, str], how: str, pushed: bool, match: Optional[str]
 ) -> None:
-    tag(prtree['gitdir'], how=how)
+    """Pre-flight passes only a signed, annotated tag that the public tree
+    has, and names the one thing that is wrong otherwise."""
+    tag_head(prtree['gitdir'], how=how)
     if pushed:
         push(prtree['gitdir'])
     problems = b4.pr_send.preflight(prtree['gitdir'], collect(prtree))
-    assert len(problems) == 1
-    assert match in problems[0]
+    if match is None:
+        assert problems == []
+    else:
+        assert len(problems) == 1
+        assert match in problems[0]
 
 
 @pytest.mark.skipif(not shutil.which('ssh-keygen'), reason='ssh-keygen not installed')
@@ -427,7 +427,7 @@ def test_preflight_ssh_signed_tag(
     b4.git_set_config(gitdir, 'gpg.format', 'ssh')
     b4.git_set_config(gitdir, 'user.signingkey', f'{key}.pub')
     b4.git_set_config(gitdir, 'gpg.ssh.allowedSignersFile', str(signers))
-    tag(gitdir)
+    tag_head(gitdir)
     push(gitdir)
     problems = b4.pr_send.preflight(gitdir, collect(prtree))
     if problem is None:
@@ -442,11 +442,11 @@ def test_preflight_ssh_signed_tag(
 def test_preflight_retagged_after_push(prtree: Dict[str, str]) -> None:
     """Re-tagging the same commit makes a new tag object: what we would
     advertise is no longer what the public tree has."""
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     # Signatures are deterministic, so an unchanged re-tag within the same
     # second would give the very same object
-    tag(prtree['gitdir'], text='Reworded after pushing.')
+    tag_head(prtree['gitdir'], text='Reworded after pushing.')
     problems = b4.pr_send.preflight(prtree['gitdir'], collect(prtree))
     assert len(problems) == 1
     assert 'different' in problems[0]
@@ -463,7 +463,7 @@ def _set_config(
         monkeypatch.setenv(f'GIT_CONFIG_VALUE_{count}', val)
     elif where == 'include':
         incfile = os.path.join(gitdir, 'included.cfg')
-        _git(gitdir, ['config', '--file', incfile, key, val])
+        git_ok(gitdir, ['config', '--file', incfile, key, val])
         # Relative, which git only allows in files
         b4.git_set_config(gitdir, 'include.path', '../included.cfg')
     else:
@@ -490,18 +490,18 @@ def test_preflight_ignores_insteadof(
     """
     gitdir = prtree['gitdir']
     mirror = str(tmp_path / 'mirror' / 'public.git')
-    _git(gitdir, ['clone', '--bare', '-q', prtree['public'], mirror])
-    tag(gitdir)
+    git_ok(gitdir, ['clone', '--bare', '-q', prtree['public'], mirror])
+    tag_head(gitdir)
     push(gitdir)
     if on_mirror:
-        _git(gitdir, ['push', '-q', mirror, 'refs/tags/for-linus-1'])
+        git_ok(gitdir, ['push', '-q', mirror, 'refs/tags/for-linus-1'])
     if exact:
         key, val = f'url.{prtree["public"]}.insteadOf', mirror
     else:
         key, val = f'url.{tmp_path}/public.insteadOf', f'{tmp_path}/mirror/public'
     _set_config(gitdir, monkeypatch, where, key, val)
     # Make sure the rewrite is in effect, or this test proves nothing
-    assert _git(gitdir, ['ls-remote', '--get-url', mirror]) == prtree['public']
+    assert git_ok(gitdir, ['ls-remote', '--get-url', mirror]) == prtree['public']
     pr = b4.pr_send.collect(gitdir, 'for-linus-1', prtree['base'], mirror)
     problems = b4.pr_send.preflight(gitdir, pr)
     if on_mirror:
@@ -522,7 +522,7 @@ def test_preflight_keeps_other_config(
     in for those here: if it still applies, the check cannot get to the
     test repository.
     """
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     _set_config(prtree['gitdir'], monkeypatch, where, 'protocol.file.allow', 'never')
     problems = b4.pr_send.preflight(prtree['gitdir'], collect(prtree))
@@ -562,7 +562,7 @@ def test_preflight_leaves_config_behind(gitdir: str, key: str) -> None:
 
 
 def test_preflight_unreachable_url(prtree: Dict[str, str], tmp_path: Any) -> None:
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     pr = b4.pr_send.collect(
         prtree['gitdir'], 'for-linus-1', prtree['base'], str(tmp_path / 'nope.git')
     )
@@ -582,6 +582,7 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> List[EmailMessage]:
     def _send_mail(smtp: Any, smsgs: List[EmailMessage], *a: Any, **k: Any) -> int:
         for smsg in smsgs:
             smsg['X-Test-Patatt-Sign'] = str(k.get('patatt_sign'))
+            smsg['X-Test-Dry-Run'] = str(k.get('dryrun'))
         msgs.extend(smsgs)
         return len(smsgs)
 
@@ -615,7 +616,7 @@ def _run_send(prtree: Dict[str, str], extra: List[str], edit: bool = False) -> N
 def test_main_refuses_on_failed_preflight(
     prtree: Dict[str, str], sent: List[EmailMessage]
 ) -> None:
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     with pytest.raises(SystemExit) as exc:
         _run_send(prtree, [])
     assert exc.value.code == 1
@@ -626,13 +627,13 @@ def test_main_no_verify_sends_anyway(
     prtree: Dict[str, str], sent: List[EmailMessage]
 ) -> None:
     """People may shoot themselves in the foot if they ask for it."""
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     _run_send(prtree, ['--no-verify'])
     assert len(sent) == 1
 
 
 def test_main_message(prtree: Dict[str, str], sent: List[EmailMessage]) -> None:
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     b4.git_set_config(prtree['gitdir'], 'remote.pub.b4-pr-cc', 'list@example.org')
     _run_send(prtree, [])
@@ -650,9 +651,9 @@ def test_main_message(prtree: Dict[str, str], sent: List[EmailMessage]) -> None:
 def test_main_cc_contributors(prtree: Dict[str, str], sent: List[EmailMessage]) -> None:
     # Our own commits must not copy ourselves
     pathlib.Path(prtree['gitdir'], 'own.txt').write_text('own\n')
-    _git(prtree['gitdir'], ['add', 'own.txt'])
-    _git(prtree['gitdir'], ['commit', '-q', '-m', 'Own change'])
-    tag(prtree['gitdir'])
+    git_ok(prtree['gitdir'], ['add', 'own.txt'])
+    git_ok(prtree['gitdir'], ['commit', '-q', '-m', 'Own change'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     _run_send(prtree, ['--cc-contributors'])
     cc = str(sent[0]['Cc'])
@@ -673,9 +674,9 @@ def test_main_cc_contributors_ignores_case(
         ('Linus <LINUS@example.org>', 'linus.txt'),
     ):
         pathlib.Path(gitdir, fname).write_text('change\n')
-        _git(gitdir, ['add', fname])
-        _git(gitdir, ['commit', '-q', '--author', author, '-m', f'Add {fname}'])
-    tag(gitdir)
+        git_ok(gitdir, ['add', fname])
+        git_ok(gitdir, ['commit', '-q', '--author', author, '-m', f'Add {fname}'])
+    tag_head(gitdir)
     push(gitdir)
     _run_send(prtree, ['--cc-contributors'])
     cc = str(sent[0]['Cc']).lower()
@@ -690,7 +691,7 @@ def test_main_cc_contributors_skips_what_upstream_has(
     """Authors of commits that upstream already has are not part of this
     pull request, even when their commits come after one merge base."""
     crisscross(prtree)
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     _run_send(prtree, ['--cc-contributors', '--base', 'master'])
     cc = str(sent[0]['Cc'])
@@ -714,7 +715,7 @@ def test_main_asks_before_sending(
     and cannot be taken back, so the last word is the maintainer's: they
     see who gets what, and Ctrl-C sends nothing."""
     monkeypatch.setattr('builtins.input', _refuse_input)
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     with caplog.at_level('INFO'), pytest.raises(SystemExit) as exc:
         _run_send(prtree, [])
@@ -730,7 +731,7 @@ def test_main_yes_sends_without_asking(
 ) -> None:
     """Scripts that used git request-pull have nobody to press Enter."""
     monkeypatch.setattr('builtins.input', _refuse_input)
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     _run_send(prtree, ['--yes'])
     assert len(sent) == 1
@@ -744,14 +745,19 @@ def test_main_does_not_ask_when_nothing_is_sent(
     tmp_path: pathlib.Path,
     how: str,
 ) -> None:
+    """Writing to a file or a dry run sends nothing, so there is nothing
+    to confirm: scripts use them without anyone at the keyboard."""
     monkeypatch.setattr('builtins.input', _refuse_input)
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     outfile = tmp_path / 'pull-request.eml'
     _run_send(prtree, ['-o', str(outfile)] if how == '-o' else [how])
     if how == '-o':
         assert b'[GIT PULL] Test fixes for 1.0' in outfile.read_bytes()
         assert sent == []
+    else:
+        # A dry run hands the message over for display, never for delivery
+        assert [msg['X-Test-Dry-Run'] for msg in sent] == ['True']
 
 
 @pytest.mark.parametrize(
@@ -791,7 +797,7 @@ def test_main_keeps_edited_message_when_not_sent(
     savedir = tmp_path / 'saved'
     savedir.mkdir()
     monkeypatch.setattr('tempfile.tempdir', str(savedir))
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     with pytest.raises(SystemExit):
         _run_send(prtree, [], edit=edit)
@@ -855,7 +861,7 @@ def test_main_edit(
         return bdata.replace(b'The following', 'Grüße,\n\nThe following'.encode())
 
     monkeypatch.setattr(b4, 'edit_in_editor', _edit)
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     _run_send(prtree, [], edit=True)
     msg = sent[0]
@@ -884,7 +890,7 @@ def test_main_patatt_sign(
     expected: str,
 ) -> None:
     monkeypatch.setitem(b4.MAIN_CONFIG, 'send-no-patatt-sign', config)
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     _run_send(prtree, extra)
     assert sent[0]['X-Test-Patatt-Sign'] == expected
@@ -904,7 +910,7 @@ def test_main_example_template(
         pathlib.Path(b4.__file__).parent / 'templates' / 'pr-send-template.example'
     )
     monkeypatch.setitem(b4.MAIN_CONFIG, 'pr-send-template', str(example))
-    tag(prtree['gitdir'])
+    tag_head(prtree['gitdir'])
     push(prtree['gitdir'])
     _run_send(prtree, [])
     body = sent[0].get_content()
