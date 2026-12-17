@@ -17,6 +17,7 @@ from .helpers.tracking import seed_series
 
 
 def test_cleanup_parser_and_dispatch() -> None:
+    """`b4 review cleanup` parses its options and reaches cmd_cleanup."""
     parser = b4.command.setup_parser()
     cmdargs = parser.parse_args(
         ['review', 'cleanup', '--dry-run', '--identifier', 'project']
@@ -33,6 +34,8 @@ def test_cleanup_parser_and_dispatch() -> None:
 
 
 class TestCmdCleanup:
+    """cmd_cleanup forgets series whose newest revision is Gone."""
+
     @staticmethod
     def _seed(identifier: str, statuses: Dict[str, str]) -> None:
         for revision, (change_id, status) in enumerate(statuses.items(), 1):
@@ -62,6 +65,8 @@ class TestCmdCleanup:
         return counts
 
     def test_abandons_only_gone_series(self) -> None:
+        """Every row of a Gone series goes, across all its known revisions,
+        and series in any other status are left untouched."""
         identifier = 'cleanup-gone'
         statuses = {
             'gone-one': 'gone',
@@ -101,6 +106,9 @@ class TestCmdCleanup:
                 assert counts == {'series': 1, 'revisions': 1, 'series_patches': 1}
 
     def test_uses_newest_revision_status(self) -> None:
+        """Only the newest revision decides: an old Gone revision of a live
+        series keeps it, while a series that is Gone now is removed even
+        though an older revision was still under review."""
         identifier = 'cleanup-current-status'
         conn = tracking.init_db(identifier)
         for change_id, statuses in (
@@ -142,6 +150,8 @@ class TestCmdCleanup:
     def test_failure_rolls_back_the_batch(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """A failure part way through leaves the database as it was, so
+        no series is half removed."""
         identifier = 'cleanup-rollback'
         self._seed(identifier, {'gone-one': 'gone', 'gone-two': 'gone'})
         original_delete = tracking.delete_series
@@ -177,6 +187,7 @@ class TestCmdCleanup:
     def test_dry_run_lists_candidates_without_deleting(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
+        """--dry-run names what would go and deletes nothing."""
         identifier = 'cleanup-dry-run'
         statuses = {
             'gone-one': 'gone',
@@ -202,6 +213,7 @@ class TestCmdCleanup:
             }
 
     def test_no_gone_series_is_a_noop(self, caplog: pytest.LogCaptureFixture) -> None:
+        """With nothing to clean up the user is told so and nothing changes."""
         identifier = 'cleanup-empty'
         self._seed(identifier, {'keep-new': 'new'})
 
