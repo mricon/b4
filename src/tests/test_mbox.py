@@ -177,51 +177,45 @@ def test_shazam_passes_series_url_to_hooks(
     assert 'B4_SERIES_URL' not in os.environ
 
 
-def _make_msg(
-    subject: str, from_addr: str, date: str, body: str = '', msgid: str = ''
-) -> EmailMessage:
-    msgid = msgid.strip('<>') or f'{abs(hash(subject + date))}@example.com'
-    return make_msg(msgid, subject, from_addr=from_addr, date=date, body=body)
-
-
 def test_mbox_all_revisions_from_middle_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(b4, 'can_network', True)
     author = 'Author <author@example.com>'
-    v1 = _make_msg(
+    v1 = make_msg(
+        'v1@example.com',
         '[PATCH] foo: fix bar',
-        author,
-        'Mon, 21 Sep 2026 10:00:00 +0000',
-        msgid='<v1@example.com>',
+        from_addr=author,
+        date='Mon, 21 Sep 2026 10:00:00 +0000',
     )
-    v1_reply = _make_msg(
+    v1_reply = make_msg(
+        'v1-reply@example.com',
         'Re: [PATCH] foo: fix bar',
-        author,
-        'Mon, 21 Sep 2026 11:00:00 +0000',
-        msgid='<v1-reply@example.com>',
+        from_addr=author,
+        date='Mon, 21 Sep 2026 11:00:00 +0000',
+        in_reply_to='v1@example.com',
+        references='<v1@example.com>',
     )
-    v2 = _make_msg(
+    v2 = make_msg(
+        'v2@example.com',
         '[PATCH v2] foo: fix bar',
-        author,
-        'Tue, 22 Sep 2026 10:00:00 +0000',
-        msgid='<v2@example.com>',
+        from_addr=author,
+        date='Tue, 22 Sep 2026 10:00:00 +0000',
     )
-    v3 = _make_msg(
+    v3 = make_msg(
+        'v3@example.com',
         '[PATCH v3] foo: fix bar',
-        author,
-        'Wed, 23 Sep 2026 10:00:00 +0000',
-        msgid='<v3@example.com>',
+        from_addr=author,
+        date='Wed, 23 Sep 2026 10:00:00 +0000',
     )
-    v3_reply = _make_msg(
+    v3_reply = make_msg(
+        'v3-reply@example.com',
         'Re: [PATCH v3] foo: fix bar',
-        author,
-        'Wed, 23 Sep 2026 11:00:00 +0000',
-        msgid='<v3-reply@example.com>',
+        from_addr=author,
+        date='Wed, 23 Sep 2026 11:00:00 +0000',
+        in_reply_to='v3@example.com',
+        references='<v3@example.com>',
     )
-    for reply, parent in ((v1_reply, v1), (v3_reply, v3)):
-        reply['In-Reply-To'] = parent['Message-Id']
-        reply['References'] = parent['Message-Id']
 
     parser = b4.command.setup_parser()
     cmdargs = parser.parse_args(
@@ -264,37 +258,33 @@ def test_get_extra_series_rejects_prerequisite_change_id() -> None:
     change_id = '20251231-test-fix-abc123def456'
 
     # Original v1 patch with its own change-id
-    original = _make_msg(
+    original = make_msg(
+        'original-v1@example.com',
         '[PATCH] foo: fix bar syntax',
-        'Author <author@example.com>',
-        'Wed, 31 Dec 2025 10:00:00 +0000',
-        body=(
-            'Fix bar.\n\n'
-            'Signed-off-by: Author <author@example.com>\n'
-            f'change-id: {change_id}\n'
-        ),
-        msgid='<original-v1@example.com>',
+        from_addr='Author <author@example.com>',
+        date='Wed, 31 Dec 2025 10:00:00 +0000',
+        body='Fix bar.\n\n'
+        'Signed-off-by: Author <author@example.com>\n'
+        f'change-id: {change_id}\n',
     )
 
     # Unrelated v2 series that lists the change-id as a prerequisite
-    unrelated_cover = _make_msg(
+    unrelated_cover = make_msg(
+        'unrelated-v2-cover@example.com',
         '[PATCH v2 0/3] baz: add new feature',
-        'Other <other@example.com>',
-        'Mon, 05 Jan 2026 10:00:00 +0000',
-        body=(
-            'This series adds a new feature.\n\n'
-            'change-id: 20260105-baz-feature-xyz789\n'
-            f'prerequisite-change-id: {change_id}:v1\n'
-        ),
-        msgid='<unrelated-v2-cover@example.com>',
+        from_addr='Other <other@example.com>',
+        date='Mon, 05 Jan 2026 10:00:00 +0000',
+        body='This series adds a new feature.\n\n'
+        'change-id: 20260105-baz-feature-xyz789\n'
+        f'prerequisite-change-id: {change_id}:v1\n',
     )
     unrelated_patches = [
-        _make_msg(
+        make_msg(
+            f'unrelated-v2-{i}@example.com',
             f'[PATCH v2 {i}/3] baz: add feature part {i}',
-            'Other <other@example.com>',
-            'Mon, 05 Jan 2026 10:00:00 +0000',
+            from_addr='Other <other@example.com>',
+            date='Mon, 05 Jan 2026 10:00:00 +0000',
             body=f'Part {i}.\n\nSigned-off-by: Other <other@example.com>\n',
-            msgid=f'<unrelated-v2-{i}@example.com>',
         )
         for i in range(1, 4)
     ]
@@ -305,10 +295,9 @@ def test_get_extra_series_rejects_prerequisite_change_id() -> None:
         result = b4.mbox.get_extra_series([original], direction=1)
 
     # Should only contain the original message
-    result_msgids = {b4.LoreMessage.get_clean_msgid(m) for m in result}
-    assert 'original-v1@example.com' in result_msgids
-    assert 'unrelated-v2-cover@example.com' not in result_msgids
-    assert len(result) == 1
+    assert [b4.LoreMessage.get_clean_msgid(m) for m in result] == [
+        'original-v1@example.com'
+    ]
 
 
 def test_get_extra_series_accepts_matching_change_id() -> None:
@@ -316,52 +305,50 @@ def test_get_extra_series_accepts_matching_change_id() -> None:
     change_id = '20251231-test-fix-abc123def456'
 
     # Original v1 patch
-    original = _make_msg(
+    original = make_msg(
+        'original-v1@example.com',
         '[PATCH] foo: fix bar syntax',
-        'Author <author@example.com>',
-        'Wed, 31 Dec 2025 10:00:00 +0000',
-        body=(
-            'Fix bar.\n\n'
-            'Signed-off-by: Author <author@example.com>\n'
-            f'change-id: {change_id}\n'
-        ),
-        msgid='<original-v1@example.com>',
+        from_addr='Author <author@example.com>',
+        date='Wed, 31 Dec 2025 10:00:00 +0000',
+        body='Fix bar.\n\n'
+        'Signed-off-by: Author <author@example.com>\n'
+        f'change-id: {change_id}\n',
     )
 
     # Legitimate v2 with the same change-id
-    v2_cover = _make_msg(
+    v2_cover = make_msg(
+        'v2-cover@example.com',
         '[PATCH v2 0/2] foo: fix bar syntax',
-        'Author <author@example.com>',
-        'Fri, 03 Jan 2026 10:00:00 +0000',
-        body=(f'v2: split into two patches.\n\nchange-id: {change_id}\n'),
-        msgid='<v2-cover@example.com>',
+        from_addr='Author <author@example.com>',
+        date='Fri, 03 Jan 2026 10:00:00 +0000',
+        body=f'v2: split into two patches.\n\nchange-id: {change_id}\n',
     )
     v2_patches = [
-        _make_msg(
+        make_msg(
+            f'v2-{i}@example.com',
             f'[PATCH v2 {i}/2] foo: fix bar part {i}',
-            'Author <author@example.com>',
-            'Fri, 03 Jan 2026 10:00:00 +0000',
+            from_addr='Author <author@example.com>',
+            date='Fri, 03 Jan 2026 10:00:00 +0000',
             body=f'Part {i}.\n\nSigned-off-by: Author <author@example.com>\n',
-            msgid=f'<v2-{i}@example.com>',
+            in_reply_to='v2-cover@example.com',
+            references='<v2-cover@example.com>',
         )
         for i in range(1, 3)
     ]
-    for v2_patch in v2_patches:
-        v2_patch['In-Reply-To'] = '<v2-cover@example.com>'
-        v2_patch['References'] = '<v2-cover@example.com>'
 
     search_results = [v2_cover] + v2_patches
 
     with mock_patch('b4.get_pi_search_results', return_value=search_results):
         result = b4.mbox.get_extra_series([original], direction=1)
 
-    # Should contain the original plus the v2 series
-    result_msgids = {b4.LoreMessage.get_clean_msgid(m) for m in result}
-    assert 'original-v1@example.com' in result_msgids
-    assert 'v2-cover@example.com' in result_msgids
-    assert 'v2-1@example.com' in result_msgids
-    assert 'v2-2@example.com' in result_msgids
-    assert len(result) == 4
+    # Should contain the original plus the v2 series, each message once
+    result_msgids = [str(b4.LoreMessage.get_clean_msgid(m)) for m in result]
+    assert sorted(result_msgids) == [
+        'original-v1@example.com',
+        'v2-1@example.com',
+        'v2-2@example.com',
+        'v2-cover@example.com',
+    ]
 
 
 @pytest.mark.parametrize(
@@ -381,36 +368,34 @@ def test_get_extra_series_subject_match(v2_cover_subject: str, expect_v2: bool) 
     Search results come back as whole threads, so they also carry every
     other series posted in the thread of the message that matched."""
     author = 'Author <author@example.com>'
-    v2_cover = _make_msg(
+    v2_cover = make_msg(
+        'v2-cover@example.com',
         v2_cover_subject,
-        author,
-        'Tue, 08 Dec 2026 10:00:00 +0000',
-        msgid='<v2-cover@example.com>',
+        from_addr=author,
+        date='Tue, 08 Dec 2026 10:00:00 +0000',
     )
     # Patch subjects differ from the cover's, so only the cover can match.
     v2_patches = [
-        _make_msg(
+        make_msg(
+            f'v2-{i}@example.com',
             f'[PATCH v2 {i}/2] foo: fix error path {i}',
-            author,
-            'Tue, 08 Dec 2026 10:00:00 +0000',
+            from_addr=author,
+            date='Tue, 08 Dec 2026 10:00:00 +0000',
             body=MINIMAL_DIFF,
-            msgid=f'<v2-{i}@example.com>',
+            in_reply_to='v2-cover@example.com',
+            references='<v2-cover@example.com>',
         )
         for i in range(1, 3)
     ]
-    for v2_patch in v2_patches:
-        v2_patch['In-Reply-To'] = '<v2-cover@example.com>'
-        v2_patch['References'] = '<v2-cover@example.com>'
-    original = _make_msg(
+    original = make_msg(
+        'original@example.com',
         '[PATCH] foo: stop dma before disabling clk',
-        author,
-        'Tue, 08 Dec 2026 18:00:00 +0000',
+        from_addr=author,
+        date='Tue, 08 Dec 2026 18:00:00 +0000',
         body=MINIMAL_DIFF,
-        msgid='<original@example.com>',
+        in_reply_to=None if expect_v2 else 'v2-cover@example.com',
+        references=None if expect_v2 else '<v2-cover@example.com>',
     )
-    if not expect_v2:
-        original['In-Reply-To'] = '<v2-cover@example.com>'
-        original['References'] = '<v2-cover@example.com>'
     search_results = [v2_cover] + v2_patches + [original]
 
     with mock_patch('b4.get_pi_search_results', return_value=search_results):
@@ -432,36 +417,36 @@ def test_get_extra_series_matches_series_not_revision_number() -> None:
     the patch carry the series too. Both are "v2", but only one of them
     matched the search."""
     author = 'Author <author@example.com>'
-    old_cover = _make_msg(
+    old_cover = make_msg(
+        'old-cover@example.com',
         '[PATCH v2 0/1] foo: fix error handling',
-        author,
-        'Mon, 07 Dec 2026 10:00:00 +0000',
-        msgid='<old-cover@example.com>',
+        from_addr=author,
+        date='Mon, 07 Dec 2026 10:00:00 +0000',
     )
-    old_patch = _make_msg(
+    old_patch = make_msg(
+        'old-1@example.com',
         '[PATCH v2 1/1] foo: fix error path',
-        author,
-        'Mon, 07 Dec 2026 10:00:00 +0000',
+        from_addr=author,
+        date='Mon, 07 Dec 2026 10:00:00 +0000',
         body=MINIMAL_DIFF,
-        msgid='<old-1@example.com>',
+        in_reply_to='old-cover@example.com',
+        references='<old-cover@example.com>',
     )
-    old_patch['In-Reply-To'] = '<old-cover@example.com>'
-    old_patch['References'] = '<old-cover@example.com>'
-    original = _make_msg(
+    original = make_msg(
+        'original@example.com',
         '[PATCH] foo: stop dma before disabling clk',
-        author,
-        'Tue, 08 Dec 2026 18:00:00 +0000',
+        from_addr=author,
+        date='Tue, 08 Dec 2026 18:00:00 +0000',
         body=MINIMAL_DIFF,
-        msgid='<original@example.com>',
+        in_reply_to='old-cover@example.com',
+        references='<old-cover@example.com>',
     )
-    original['In-Reply-To'] = '<old-cover@example.com>'
-    original['References'] = '<old-cover@example.com>'
-    real_v2 = _make_msg(
+    real_v2 = make_msg(
+        'real-v2@example.com',
         '[PATCH v2] foo: stop dma before disabling clk',
-        author,
-        'Wed, 09 Dec 2026 10:00:00 +0000',
+        from_addr=author,
+        date='Wed, 09 Dec 2026 10:00:00 +0000',
         body=MINIMAL_DIFF,
-        msgid='<real-v2@example.com>',
     )
     search_results = [old_cover, old_patch, original, real_v2]
 
@@ -491,22 +476,22 @@ def test_get_extra_series_trusts_thread_of_own_series(
     back because they share a thread with the series we search from, and a
     fetch of that thread by message-id would return both as well."""
     author = 'Author <author@example.com>'
-    v1 = _make_msg(
+    v1 = make_msg(
+        'v1@example.com',
         '[PATCH] foo: fix crash on resume',
-        author,
-        'Mon, 07 Dec 2026 10:00:00 +0000',
+        from_addr=author,
+        date='Mon, 07 Dec 2026 10:00:00 +0000',
         body=MINIMAL_DIFF,
-        msgid='<v1@example.com>',
     )
-    v2 = _make_msg(
+    v2 = make_msg(
+        'v2@example.com',
         '[PATCH v2] foo: reset state before resume',
-        author,
-        'Tue, 08 Dec 2026 10:00:00 +0000',
+        from_addr=author,
+        date='Tue, 08 Dec 2026 10:00:00 +0000',
         body=MINIMAL_DIFF,
-        msgid='<v2@example.com>',
+        in_reply_to='v1@example.com',
+        references='<v1@example.com>',
     )
-    v2['In-Reply-To'] = '<v1@example.com>'
-    v2['References'] = '<v1@example.com>'
     base = v1 if search_from == 'v1@example.com' else v2
 
     with mock_patch('b4.get_pi_search_results', return_value=[v1, v2]):
@@ -532,27 +517,27 @@ def test_get_extra_series_finds_v1_sent_as_a_reply(parent_subject: str) -> None:
     The search results need not hold the v2 we search from, so nothing in
     them shows that the v1 has a later revision."""
     author = 'Author <author@example.com>'
-    parent = _make_msg(
+    parent = make_msg(
+        'parent@example.com',
         parent_subject,
-        'Reporter <reporter@example.com>',
-        'Mon, 07 Dec 2026 10:00:00 +0000',
-        msgid='<parent@example.com>',
+        from_addr='Reporter <reporter@example.com>',
+        date='Mon, 07 Dec 2026 10:00:00 +0000',
     )
-    v1 = _make_msg(
+    v1 = make_msg(
+        'v1@example.com',
         '[PATCH] foo: stop dma before disabling clk',
-        author,
-        'Tue, 08 Dec 2026 10:00:00 +0000',
+        from_addr=author,
+        date='Tue, 08 Dec 2026 10:00:00 +0000',
         body=MINIMAL_DIFF,
-        msgid='<v1@example.com>',
+        in_reply_to='parent@example.com',
+        references='<parent@example.com>',
     )
-    v1['In-Reply-To'] = '<parent@example.com>'
-    v1['References'] = '<parent@example.com>'
-    v2 = _make_msg(
+    v2 = make_msg(
+        'v2@example.com',
         '[PATCH v2] foo: stop dma before disabling clk',
-        author,
-        'Wed, 09 Dec 2026 10:00:00 +0000',
+        from_addr=author,
+        date='Wed, 09 Dec 2026 10:00:00 +0000',
         body=MINIMAL_DIFF,
-        msgid='<v2@example.com>',
     )
 
     with mock_patch('b4.get_pi_search_results', return_value=[parent, v1]):
@@ -566,35 +551,35 @@ def test_get_extra_series_leaves_out_standalone_patch_in_thread() -> None:
     """A new patch posted in the thread of an older revision is not part of
     that revision, though the full-thread search results carry it."""
     author = 'Author <author@example.com>'
-    v1_cover = _make_msg(
+    v1_cover = make_msg(
+        'v1-cover@example.com',
         '[PATCH 0/1] foo: fix error handling',
-        author,
-        'Mon, 07 Dec 2026 10:00:00 +0000',
-        msgid='<v1-cover@example.com>',
+        from_addr=author,
+        date='Mon, 07 Dec 2026 10:00:00 +0000',
     )
-    v1_patch = _make_msg(
+    v1_patch = make_msg(
+        'v1-1@example.com',
         '[PATCH 1/1] foo: fix error path',
-        author,
-        'Mon, 07 Dec 2026 10:00:00 +0000',
+        from_addr=author,
+        date='Mon, 07 Dec 2026 10:00:00 +0000',
         body=MINIMAL_DIFF,
-        msgid='<v1-1@example.com>',
+        in_reply_to='v1-cover@example.com',
+        references='<v1-cover@example.com>',
     )
-    v1_patch['In-Reply-To'] = '<v1-cover@example.com>'
-    v1_patch['References'] = '<v1-cover@example.com>'
-    stray = _make_msg(
+    stray = make_msg(
+        'stray@example.com',
         '[PATCH] foo: stop dma before disabling clk',
-        author,
-        'Tue, 08 Dec 2026 18:00:00 +0000',
+        from_addr=author,
+        date='Tue, 08 Dec 2026 18:00:00 +0000',
         body=MINIMAL_DIFF,
-        msgid='<stray@example.com>',
+        in_reply_to='v1-cover@example.com',
+        references='<v1-cover@example.com>',
     )
-    stray['In-Reply-To'] = '<v1-cover@example.com>'
-    stray['References'] = '<v1-cover@example.com>'
-    v2_cover = _make_msg(
+    v2_cover = make_msg(
+        'v2-cover@example.com',
         '[PATCH v2 0/1] foo: fix error handling',
-        author,
-        'Tue, 08 Dec 2026 10:00:00 +0000',
-        msgid='<v2-cover@example.com>',
+        from_addr=author,
+        date='Tue, 08 Dec 2026 10:00:00 +0000',
     )
 
     with mock_patch(
