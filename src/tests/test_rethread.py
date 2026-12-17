@@ -890,7 +890,7 @@ class TestFindThreadedCopy:
             result = b4.find_threaded_copy(broken)
         assert result is not None
         root, msgs = result
-        assert root in RESEND_IDS
+        assert root == 'r1@q'
         # The full resend came back, not the broken stitch.
         assert _msgids(msgs) == RESEND_IDS
 
@@ -902,9 +902,27 @@ class TestFindThreadedCopy:
         with t_patch, s_patch:
             assert b4.find_threaded_copy(broken) is None
 
-    def test_already_threaded_input_needs_no_network(self) -> None:
-        """If the input is itself a complete thread, return it without searching."""
+    @pytest.mark.parametrize(
+        'with_cover,expected_root',
+        [
+            pytest.param(True, 'r1@q', id='cover-is-root'),
+            pytest.param(False, 'r2@q', id='coverless-first-patch-is-root'),
+        ],
+    )
+    def test_already_threaded_input_needs_no_network(
+        self, with_cover: bool, expected_root: str
+    ) -> None:
+        """If the input is itself a complete thread, return it without
+        searching, rooted where the thread starts."""
         resend = _threaded_resend()
+        if not with_cover:
+            # Patches 2..n reply to patch 1 instead of the cover.
+            resend = [resend[1]] + [
+                _make_patch(
+                    f'r{n + 1}@q', n, 3, 6, in_reply_to='r2@q', references='<r2@q>'
+                )
+                for n in (2, 3)
+            ]
         threads = _threads(resend)
         # Search returns nothing — proves we don't rely on it for this case.
         t_patch, s_patch = _fake_lore(threads, [])
@@ -912,8 +930,8 @@ class TestFindThreadedCopy:
             result = b4.find_threaded_copy(resend)
         assert result is not None
         root, msgs = result
-        assert root in RESEND_IDS
-        assert _msgids(msgs) == RESEND_IDS
+        assert root == expected_root
+        assert _msgids(msgs) == _msgids(resend)
 
     def test_single_patch_series_returns_none(self) -> None:
         """A one-patch series has nothing a resend would fix."""
@@ -947,10 +965,11 @@ class TestRetrieveRethreadedResendPreference:
         threads = _threads(broken, resend)
         t_patch, s_patch = _fake_lore(threads, resend)
         with t_patch, s_patch:
-            _cover, msgs, was_rethreaded = b4.retrieve_rethreaded_messages(
+            cover, msgs, was_rethreaded = b4.retrieve_rethreaded_messages(
                 self._cmdargs(['c1@q', 'c2@q', 'c3@q', 'c4@q'])
             )
         assert was_rethreaded is False
+        assert cover == 'r1@q'
         assert _msgids(msgs) == RESEND_IDS
 
     def test_stitches_when_no_resend(self) -> None:
@@ -985,7 +1004,7 @@ class TestFindThreadedCopyTargetedRevision:
             result = b4.find_threaded_copy(all_in, revision=6)
         assert result is not None
         root, msgs = result
-        assert root in RESEND_IDS
+        assert root == 'r1@q'
         assert _msgids(msgs) == RESEND_IDS
 
     def test_missing_revision_returns_none(self) -> None:

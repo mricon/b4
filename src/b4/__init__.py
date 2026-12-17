@@ -7662,6 +7662,10 @@ def find_threaded_copy(
             sub.add_message(msg)
         if revision not in sub.series:
             return None
+        # Covers stay out of the series until get_series() files them,
+        # which this check does not need.
+        if (cover := sub.covers.get(revision)) is not None:
+            return str(cover.msgid)
         for patch in sub.series[revision].patches:
             if patch is not None:
                 return str(patch.msgid)
