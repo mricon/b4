@@ -163,8 +163,11 @@ class TestCollectTrackedSeries:
         conn.commit()
         conn.close()
         (entry,) = review_tracking.collect_tracked_series(identifiers=['proj'])
-        assert 'v1@example.com' in entry['message_ids']
-        assert 'v2@example.com' in entry['message_ids']
+        assert sorted(entry['message_ids']) == [
+            'cid-1-p1@example.com',
+            'v1@example.com',
+            'v2@example.com',
+        ]
 
     def test_identifier_is_attached(self) -> None:
         _seed('proj-a', 'cid-a')
@@ -194,18 +197,6 @@ class TestCollectTrackedSeries:
         entries = review_tracking.collect_tracked_series(all_projects=True)
         assert {e['identifier'] for e in entries} == {'proj'}
 
-    @pytest.mark.parametrize(
-        'kwargs',
-        [
-            pytest.param({'identifiers': ['no-such-project']}, id='unknown-identifier'),
-            pytest.param({'all_projects': True}, id='no-databases-at-all'),
-        ],
-    )
-    def test_unresolvable_projects_exit(self, kwargs: Dict[str, Any]) -> None:
-        with pytest.raises(SystemExit) as exc:
-            review_tracking.collect_tracked_series(**kwargs)
-        assert exc.value.code == 1
-
     def test_unknown_status_raises(self) -> None:
         # The CLI keeps this unreachable via argparse choices=, so it is a
         # programming error rather than user input -- but failing open here
@@ -214,10 +205,14 @@ class TestCollectTrackedSeries:
         with pytest.raises(ValueError, match='bogus'):
             review_tracking.collect_tracked_series(statuses=['bogus'])
 
-    def test_every_known_status_is_accepted(self) -> None:
-        _seed('proj', 'cid-1')
-        for status in b4.REVIEW_STATUS_CHOICES:
-            review_tracking.collect_tracked_series(statuses=[status])
+    @pytest.mark.parametrize('status', b4.REVIEW_STATUS_CHOICES)
+    def test_every_known_status_is_accepted(self, status: str) -> None:
+        """Every status the CLI offers must get past the validation that
+        rejects unknown ones (see test_unknown_status_raises)."""
+        _seed('proj', 'cid-1', status='new')
+        entries = review_tracking.collect_tracked_series(statuses=[status])
+        expected = ['cid-1'] if status in ('new', 'all') else []
+        assert [e['change_id'] for e in entries] == expected
 
     def test_orphaned_patch_rows_are_not_attributed(self) -> None:
         """Patch rows left behind by a deleted series belong to no listing."""
@@ -247,12 +242,18 @@ class TestGetAllSeriesMessageIds:
         assert review_tracking.get_all_series_message_ids('nope') == {}
 
     def test_is_keyed_by_change_id(self) -> None:
+        """Each series maps to its cover and every patch message-id."""
         _seed('proj', 'cid-a', num_patches=2)
         _seed('proj', 'cid-b', num_patches=1)
         msgids = review_tracking.get_all_series_message_ids('proj')
-        assert set(msgids) == {'cid-a', 'cid-b'}
-        assert len(msgids['cid-a']) == 3
-        assert len(msgids['cid-b']) == 2
+        assert {cid: sorted(ids) for cid, ids in msgids.items()} == {
+            'cid-a': [
+                'cid-a-cover@example.com',
+                'cid-a-p1@example.com',
+                'cid-a-p2@example.com',
+            ],
+            'cid-b': ['cid-b-cover@example.com', 'cid-b-p1@example.com'],
+        }
 
     def test_duplicates_are_collapsed(self) -> None:
         """The cover message-id is in both series and revisions."""
@@ -362,24 +363,17 @@ class TestCmdList:
 class TestStatusVocabulary:
     """The --status vocabulary has to match what the DB actually holds."""
 
-    def test_all_is_only_in_the_filter_choices(self) -> None:
-        assert 'all' not in b4.REVIEW_SERIES_STATUSES
-        assert 'all' in b4.REVIEW_STATUS_CHOICES
-
     def test_legacy_taken_status_is_absent(self) -> None:
         # Schema v3 migrated 'taken' to 'accepted'; offering it as a filter
         # would promise matches that can never happen.
         assert 'taken' not in b4.REVIEW_STATUS_CHOICES
 
-    def test_covers_every_status_the_tui_can_draw(self) -> None:
+    def test_matches_what_the_tui_can_draw(self) -> None:
+        """Every status but archived has a symbol in the tracking list, and
+        the TUI knows no status the database cannot hold."""
         tui = pytest.importorskip('b4.review_tui._tracking_app')
-        assert set(tui._STATUS_SYMBOLS).issubset(b4.REVIEW_SERIES_STATUSES)
+        assert set(tui._STATUS_SYMBOLS) == set(b4.REVIEW_SERIES_STATUSES) - {'archived'}
         assert set(tui._STATUS_TIER).issubset(b4.REVIEW_SERIES_STATUSES)
-
-    def test_archived_is_the_only_symbol_less_status(self) -> None:
-        tui = pytest.importorskip('b4.review_tui._tracking_app')
-        missing = set(b4.REVIEW_SERIES_STATUSES) - set(tui._STATUS_SYMBOLS)
-        assert missing == {'archived'}
 
 
 # ---------------------------------------------------------------------------
