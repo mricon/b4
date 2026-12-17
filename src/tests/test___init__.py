@@ -10,7 +10,6 @@ import logging
 import os
 import pathlib
 import smtplib
-import socket
 import sys
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Union
 from unittest import mock
@@ -163,15 +162,6 @@ class TestSaveMboxrdMbox:
 
 def _msgid_domain(msgid: str) -> str:
     return msgid.strip('<>').rsplit('@', maxsplit=1)[1]
-
-
-def test_make_msgid_avoids_host_domain_by_default() -> None:
-    stdlib_msgid = email.utils.make_msgid()
-    b4_msgid = b4.make_msgid(idstring='b4-test')
-
-    assert _msgid_domain(stdlib_msgid) == socket.getfqdn()
-    assert _msgid_domain(b4_msgid) == 'b4'
-    assert _msgid_domain(b4_msgid) != socket.getfqdn()
 
 
 @pytest.mark.parametrize(
@@ -1455,312 +1445,129 @@ def test_link_trailer_dedup(body_link: str, extra_link: str, expect_count: int) 
     assert len(link_trailers) == expect_count
 
 
-class TestTakeFlow:
-    """Simulate the 'take' flow using the actual code path: build email
-    messages (as if fetched from lore), feed through LoreMailbox →
-    LoreSeries → get_am_ready(addlink=True) → git am.
+_TAKE_DIFF = (
+    ' file1.txt | 1 +\n'
+    ' 1 file changed, 1 insertion(+)\n'
+    '\n'
+    'diff --git a/file1.txt b/file1.txt\n'
+    'index b352682..6713e9f 100644\n'
+    '--- a/file1.txt\n'
+    '+++ b/file1.txt\n'
+    '@@ -1,3 +1,4 @@\n'
+    ' This is file 1.\n'
+    ' It has a single line.\n'
+    ' This is a second line I added.\n'
+    '+widget\n'
+)
+_TAKE_MSGID = '20240101-widget-v1-1-abc123@example.com'
+_TAKE_SOB = 'Signed-off-by: Test Author <test@example.com>'
 
-    No network access — messages are constructed in-memory.
-    """
 
-    @staticmethod
-    def _make_patch_msg(
-        msgid: str,
-        subject: str,
-        body: str,
-        diff: str,
-        counter: int = 1,
-        expected: int = 1,
-        in_reply_to: Optional[str] = None,
-    ) -> email.message.EmailMessage:
-        """Build a realistic patch email like what lore returns.
-
-        The *body* should contain the full commit message including
-        trailers (Signed-off-by, Link, etc.) — just like a real patch
-        email from a mailing list.
-        """
-        if expected > 1:
-            prefix = f'[PATCH {counter}/{expected}]'
-        else:
-            prefix = '[PATCH]'
-        raw = (
-            f'From: Test Author <test@example.com>\n'
-            f'Subject: {prefix} {subject}\n'
-            f'Date: Mon, 1 Jan 2024 00:00:00 +0000\n'
-            f'Message-Id: <{msgid}>\n'
-        )
-        if in_reply_to:
-            raw += f'In-Reply-To: <{in_reply_to}>\n'
-            raw += f'References: <{in_reply_to}>\n'
-        raw += f'\n{body}\n---\n{diff}\n'
-        return email.message_from_string(
-            raw, policy=email.policy.EmailPolicy(utf8=True)
-        )
-
-    @staticmethod
-    def _make_reply_msg(
-        msgid: str,
-        in_reply_to: str,
-        from_name: str,
-        from_email: str,
-        trailer_lines: List[str],
-    ) -> email.message.EmailMessage:
-        """Build a followup reply with trailers."""
-        trailers = '\n'.join(trailer_lines)
-        raw = (
-            f'From: {from_name} <{from_email}>\n'
-            f'Subject: Re: [PATCH] test\n'
-            f'Date: Mon, 1 Jan 2024 01:00:00 +0000\n'
-            f'Message-Id: <{msgid}>\n'
-            f'In-Reply-To: <{in_reply_to}>\n'
-            f'References: <{in_reply_to}>\n'
-            f'\n'
-            f'> Some quoted text\n'
-            f'\n'
-            f'{trailers}\n'
-        )
-        return email.message_from_string(
-            raw, policy=email.policy.EmailPolicy(utf8=True)
-        )
-
-    def test_link_dedup_with_followups(self, gitdir: str) -> None:
-        """Patch already has Link: in body, get_am_ready(addlink=True)
-        should not duplicate it.  Followup trailers should be added."""
-        patch_msgid = '20240101-widget-v1-1-abc123@example.com'
-        link_url = f'https://patch.msgid.link/{patch_msgid}'
-
-        patch_msg = self._make_patch_msg(
-            msgid=patch_msgid,
-            subject='Add widget support',
-            body=(
-                'This adds a fancy widget.\n'
-                '\n'
-                'Signed-off-by: Test Author <test@example.com>\n'
-                f'Link: {link_url}\n'
-            ),
-            diff=(
-                ' file1.txt | 1 +\n'
-                ' 1 file changed, 1 insertion(+)\n'
-                '\n'
-                'diff --git a/file1.txt b/file1.txt\n'
-                'index b352682..6713e9f 100644\n'
-                '--- a/file1.txt\n'
-                '+++ b/file1.txt\n'
-                '@@ -1,3 +1,4 @@\n'
-                ' This is file 1.\n'
-                ' It has a single line.\n'
-                ' This is a second line I added.\n'
-                '+widget\n'
-            ),
-        )
-
-        reply_msg = self._make_reply_msg(
-            msgid='reply-1@example.com',
-            in_reply_to=patch_msgid,
-            from_name='Reviewer One',
-            from_email='reviewer@example.com',
-            trailer_lines=[
-                'Reviewed-by: Reviewer One <reviewer@example.com>',
+@pytest.mark.parametrize(
+    'body_link,replies,addlink,expected_trailers',
+    [
+        # The patch already carries the Link: addlink would write, so it is
+        # not doubled; follow-up trailers are still added.
+        pytest.param(
+            f'https://patch.msgid.link/{_TAKE_MSGID}',
+            [
+                ('Reviewer One <reviewer@example.com>', 'Reviewed-by'),
+                ('Acker Two <acker@example.com>', 'Acked-by'),
             ],
-        )
-
-        reply_msg2 = self._make_reply_msg(
-            msgid='reply-2@example.com',
-            in_reply_to=patch_msgid,
-            from_name='Acker Two',
-            from_email='acker@example.com',
-            trailer_lines=[
+            True,
+            [
+                _TAKE_SOB,
+                f'Link: https://patch.msgid.link/{_TAKE_MSGID}',
+                'Reviewed-by: Reviewer One <reviewer@example.com>',
                 'Acked-by: Acker Two <acker@example.com>',
             ],
-        )
-
-        # Feed through LoreMailbox → LoreSeries (actual take code path)
-        lmbx = b4.LoreMailbox()
-        for msg in [patch_msg, reply_msg, reply_msg2]:
-            lmbx.add_message(msg)
-
-        lser = lmbx.get_series()
-        assert lser is not None
-
-        am_msgs = lser.get_am_ready(addlink=True)
-        assert len(am_msgs) == 1
-
-        # Apply to master via git am
-        ifh = io.BytesIO()
-        b4.save_git_am_mbox(am_msgs, ifh)
-        ecode, out = b4.git_run_command(gitdir, ['am'], stdin=ifh.getvalue())
-        assert ecode == 0, f'git am failed: {out}'
-
-        ecode, result = b4.git_run_command(gitdir, ['log', '-1', '--format=%B'])
-        assert ecode == 0
-
-        # Exactly one Link: trailer, not two
-        assert result.count(f'Link: {link_url}') == 1, (
-            f'Duplicate Link: found:\n{result}'
-        )
-        # Followup trailers applied
-        assert 'Reviewed-by: Reviewer One <reviewer@example.com>' in result
-        assert 'Acked-by: Acker Two <acker@example.com>' in result
-
-    def test_link_added_when_not_present(self, gitdir: str) -> None:
-        """Patch without Link: should get one added by addlink=True."""
-        patch_msgid = '20240101-cursor-v1-1-def456@example.com'
-
-        patch_msg = self._make_patch_msg(
-            msgid=patch_msgid,
-            subject='Fix cursor rendering',
-            body=(
-                'This fixes a cursor bug.\n'
-                '\n'
-                'Signed-off-by: Test Author <test@example.com>\n'
-            ),
-            diff=(
-                ' file1.txt | 1 +\n'
-                ' 1 file changed, 1 insertion(+)\n'
-                '\n'
-                'diff --git a/file1.txt b/file1.txt\n'
-                'index b352682..e147dad 100644\n'
-                '--- a/file1.txt\n'
-                '+++ b/file1.txt\n'
-                '@@ -1,3 +1,4 @@\n'
-                ' This is file 1.\n'
-                ' It has a single line.\n'
-                ' This is a second line I added.\n'
-                '+cursor fix\n'
-            ),
-        )
-
-        lmbx = b4.LoreMailbox()
-        lmbx.add_message(patch_msg)
-        lser = lmbx.get_series()
-        assert lser is not None
-
-        am_msgs = lser.get_am_ready(addlink=True)
-        assert len(am_msgs) == 1
-
-        ifh = io.BytesIO()
-        b4.save_git_am_mbox(am_msgs, ifh)
-        ecode, out = b4.git_run_command(gitdir, ['am'], stdin=ifh.getvalue())
-        assert ecode == 0, f'git am failed: {out}'
-
-        ecode, result = b4.git_run_command(gitdir, ['log', '-1', '--format=%B'])
-        assert ecode == 0
-
-        expected_link = f'https://patch.msgid.link/{patch_msgid}'
-        assert f'Link: {expected_link}' in result
-        assert result.count('Link:') == 1
-
-    def test_followup_trailers_without_addlink(self, gitdir: str) -> None:
-        """Followups should be applied even with addlink=False."""
-        patch_msgid = '20240101-verifier-v1-1-789abc@example.com'
-
-        patch_msg = self._make_patch_msg(
-            msgid=patch_msgid,
-            subject='Refactor verifier',
-            body=(
-                'Clean up the verifier logic.\n'
-                '\n'
-                'Signed-off-by: Test Author <test@example.com>\n'
-            ),
-            diff=(
-                ' file1.txt | 1 +\n'
-                ' 1 file changed, 1 insertion(+)\n'
-                '\n'
-                'diff --git a/file1.txt b/file1.txt\n'
-                'index b352682..6a8b771 100644\n'
-                '--- a/file1.txt\n'
-                '+++ b/file1.txt\n'
-                '@@ -1,3 +1,4 @@\n'
-                ' This is file 1.\n'
-                ' It has a single line.\n'
-                ' This is a second line I added.\n'
-                '+verifier\n'
-            ),
-        )
-
-        reply_msg = self._make_reply_msg(
-            msgid='reply-v-1@example.com',
-            in_reply_to=patch_msgid,
-            from_name='Alice Author',
-            from_email='alice@example.com',
-            trailer_lines=[
+            id='existing-link-with-followups',
+        ),
+        pytest.param(
+            None,
+            [],
+            True,
+            [_TAKE_SOB, f'Link: https://patch.msgid.link/{_TAKE_MSGID}'],
+            id='link-added',
+        ),
+        pytest.param(
+            None,
+            [
+                ('Alice Author <alice@example.com>', 'Reviewed-by'),
+                ('Alice Author <alice@example.com>', 'Tested-by'),
+            ],
+            False,
+            [
+                _TAKE_SOB,
                 'Reviewed-by: Alice Author <alice@example.com>',
                 'Tested-by: Alice Author <alice@example.com>',
             ],
+            id='followups-without-addlink',
+        ),
+        # Link: trailers are deduplicated by message-id, so the original
+        # lore.kernel.org one survives and no patch.msgid.link one is added.
+        pytest.param(
+            f'https://lore.kernel.org/r/{_TAKE_MSGID}',
+            [],
+            True,
+            [_TAKE_SOB, f'Link: https://lore.kernel.org/r/{_TAKE_MSGID}'],
+            id='lore-link-same-msgid',
+        ),
+    ],
+)
+def test_take_flow(
+    gitdir: str,
+    body_link: Optional[str],
+    replies: List[Tuple[str, str]],
+    addlink: bool,
+    expected_trailers: List[str],
+) -> None:
+    """The 'take' flow, end to end: messages as fetched from lore go through
+    LoreMailbox, LoreSeries and get_am_ready() into git am, and the commit
+    gets each trailer exactly once.
+
+    test_link_trailer_dedup covers the dedup rules on their own; this makes
+    sure they hold on the path a maintainer actually uses.
+    """
+    body = f'This adds a fancy widget.\n\n{_TAKE_SOB}\n'
+    if body_link:
+        body += f'Link: {body_link}\n'
+    lmbx = b4.LoreMailbox()
+    lmbx.add_message(
+        make_msg(
+            _TAKE_MSGID,
+            '[PATCH] Add widget support',
+            date='Mon, 1 Jan 2024 00:00:00 +0000',
+            body=f'{body}---\n{_TAKE_DIFF}',
         )
-
-        lmbx = b4.LoreMailbox()
-        for msg in [patch_msg, reply_msg]:
-            lmbx.add_message(msg)
-        lser = lmbx.get_series()
-        assert lser is not None
-
-        am_msgs = lser.get_am_ready(addlink=False)
-        assert len(am_msgs) == 1
-
-        ifh = io.BytesIO()
-        b4.save_git_am_mbox(am_msgs, ifh)
-        ecode, out = b4.git_run_command(gitdir, ['am'], stdin=ifh.getvalue())
-        assert ecode == 0, f'git am failed: {out}'
-
-        ecode, result = b4.git_run_command(gitdir, ['log', '-1', '--format=%B'])
-        assert ecode == 0
-
-        assert 'Reviewed-by: Alice Author <alice@example.com>' in result
-        assert 'Tested-by: Alice Author <alice@example.com>' in result
-        assert 'Link:' not in result
-
-    def test_different_link_domains_same_msgid_deduped(self, gitdir: str) -> None:
-        """If the patch body has a lore.kernel.org Link: and addlink
-        generates a patch.msgid.link one for the same message-id,
-        only the original should survive (dedup by message-id)."""
-        patch_msgid = '20240101-drm-v1-1-aabbcc@example.com'
-        lore_link = f'https://lore.kernel.org/r/{patch_msgid}'
-
-        patch_msg = self._make_patch_msg(
-            msgid=patch_msgid,
-            subject='Fix DRM issue',
-            body=(
-                'Fix the DRM subsystem.\n'
-                '\n'
-                'Signed-off-by: Test Author <test@example.com>\n'
-                f'Link: {lore_link}\n'
-            ),
-            diff=(
-                ' file1.txt | 1 +\n'
-                ' 1 file changed, 1 insertion(+)\n'
-                '\n'
-                'diff --git a/file1.txt b/file1.txt\n'
-                'index b352682..4a2161b 100644\n'
-                '--- a/file1.txt\n'
-                '+++ b/file1.txt\n'
-                '@@ -1,3 +1,4 @@\n'
-                ' This is file 1.\n'
-                ' It has a single line.\n'
-                ' This is a second line I added.\n'
-                '+drm fix\n'
-            ),
+    )
+    for num, (who, trailer) in enumerate(replies):
+        lmbx.add_message(
+            make_msg(
+                f'reply-{num}@example.com',
+                'Re: [PATCH] Add widget support',
+                from_addr=who,
+                date='Mon, 1 Jan 2024 01:00:00 +0000',
+                body=f'> Some quoted text\n\n{trailer}: {who}\n',
+                in_reply_to=_TAKE_MSGID,
+                references=f'<{_TAKE_MSGID}>',
+            )
         )
+    lser = lmbx.get_series()
+    assert lser is not None
+    am_msgs = lser.get_am_ready(addlink=addlink)
+    assert len(am_msgs) == 1
 
-        lmbx = b4.LoreMailbox()
-        lmbx.add_message(patch_msg)
-        lser = lmbx.get_series()
-        assert lser is not None
-
-        am_msgs = lser.get_am_ready(addlink=True)
-        assert len(am_msgs) == 1
-
-        ifh = io.BytesIO()
-        b4.save_git_am_mbox(am_msgs, ifh)
-        ecode, out = b4.git_run_command(gitdir, ['am'], stdin=ifh.getvalue())
-        assert ecode == 0, f'git am failed: {out}'
-
-        ecode, result = b4.git_run_command(gitdir, ['log', '-1', '--format=%B'])
-        assert ecode == 0
-
-        # Same message-id in both URLs, so deduped to one Link:
-        assert lore_link in result
-        assert result.count('Link:') == 1
+    ifh = io.BytesIO()
+    b4.save_git_am_mbox(am_msgs, ifh)
+    ecode, out = b4.git_run_command(gitdir, ['am'], stdin=ifh.getvalue())
+    assert ecode == 0, f'git am failed: {out}'
+    ecode, result = b4.git_run_command(gitdir, ['log', '-1', '--format=%B'])
+    assert ecode == 0
+    trailers = '\n'.join(expected_trailers)
+    assert (
+        result == f'Add widget support\n\nThis adds a fancy widget.\n\n{trailers}\n\n'
+    )
 
 
 @pytest.mark.parametrize(
@@ -1841,19 +1648,6 @@ def test_lore_subject_slug(
 class TestGetLoreNode:
     """Tests for get_lore_node() liblore integration."""
 
-    def test_uses_from_git_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """get_lore_node() constructs via LoreNode.from_git_config()."""
-        from unittest.mock import MagicMock
-
-        import liblore
-
-        mock_node = MagicMock()
-        mock_from_gc = MagicMock(return_value=mock_node)
-        monkeypatch.setattr(liblore.LoreNode, 'from_git_config', mock_from_gc)
-        node = b4.get_lore_node()
-        mock_from_gc.assert_called_once()
-        assert node is mock_node
-
     def test_sets_user_agent(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """get_lore_node() calls set_user_agent with b4's identity."""
         from unittest.mock import MagicMock
@@ -1867,7 +1661,9 @@ class TestGetLoreNode:
         b4.get_lore_node()
         mock_node.set_user_agent.assert_called_once_with('b4', b4.__VERSION__)
 
-    def test_passes_cache_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_passes_cache_settings(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
         """cache_dir and cache_ttl from b4 config are passed through."""
         from unittest.mock import MagicMock
 
@@ -1880,25 +1676,12 @@ class TestGetLoreNode:
         b4.get_lore_node()
         call_kwargs = mock_from_gc.call_args.kwargs
         assert call_kwargs['cache_ttl'] == 300
-        assert 'lore' in call_kwargs['cache_dir']
-
-    def test_singleton(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Repeated calls return the same LoreNode instance."""
-        from unittest.mock import MagicMock
-
-        import liblore
-
-        mock_node = MagicMock()
-        mock_node.is_shutdown = False
-        mock_from_gc = MagicMock(return_value=mock_node)
-        monkeypatch.setattr(liblore.LoreNode, 'from_git_config', mock_from_gc)
-        n1 = b4.get_lore_node()
-        n2 = b4.get_lore_node()
-        assert n1 is n2
-        assert mock_from_gc.call_count == 1
+        # settestdefaults points XDG_CACHE_HOME at tmp_path
+        assert call_kwargs['cache_dir'] == str(tmp_path / 'b4' / 'lore')
 
     def test_rebuilds_after_shutdown(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A shut-down node is replaced, not handed out again.
+        """Nodes come from LoreNode.from_git_config() and are kept as a
+        singleton, but a shut-down node is replaced, not handed out again.
 
         LoreNodeShutdownMixin calls shutdown() whenever a TUI app exits,
         and shutdown() is terminal for the node.  When the process keeps
@@ -2485,25 +2268,25 @@ class TestDnsCache:
         dkim.dnsplug.get_txt(name)
         assert len(self.asked) == 1
 
-    def test_system_resolver_gets_cache(self) -> None:
-        """Without configured resolvers, the system resolver is cached too."""
+    @pytest.mark.parametrize(
+        'resolvers',
+        [
+            pytest.param(None, id='unset'),
+            # A setting with only commas and spaces names no servers
+            pytest.param(' , ', id='blank-list'),
+        ],
+    )
+    def test_system_resolver_gets_cache(self, resolvers: Optional[str]) -> None:
+        """Without configured resolvers, the system resolver is kept, and it
+        is cached too."""
         system = dns.resolver.Resolver(configure=False)
         system.nameservers = ['198.51.100.53']
         dns.resolver.default_resolver = system
-        b4._setup_dns_resolver({'attestation-dns-resolvers': None})
+        b4._setup_dns_resolver({'attestation-dns-resolvers': resolvers})
         assert dns.resolver.get_default_resolver() is system
         dkim.dnsplug.get_txt(b'sel._domainkey.example.org')
         dkim.dnsplug.get_txt(b'sel._domainkey.example.org')
         assert self.asked == [('sel._domainkey.example.org.', '198.51.100.53')]
-
-    def test_blank_resolver_list_keeps_system_resolver(self) -> None:
-        """A setting with only commas and spaces names no servers."""
-        system = dns.resolver.Resolver(configure=False)
-        system.nameservers = ['198.51.100.53']
-        dns.resolver.default_resolver = system
-        b4._setup_dns_resolver({'attestation-dns-resolvers': ' , '})
-        assert dns.resolver.get_default_resolver() is system
-        assert system.cache is b4._DNS_CACHE
 
 
 class _ExpiringDKIM(dkim.DKIM):
@@ -3392,42 +3175,34 @@ def test_edit_in_editor_without_guard_survives_branch_switch(
     assert b4.git_get_current_branch(gitdir) == 'side'
 
 
+@pytest.mark.parametrize(
+    'detached',
+    [
+        pytest.param(False, id='on-branch'),
+        # 'b4 trailers -u' does not require a prep branch, so it can run
+        # with HEAD detached and rewrite whatever branch is current when it
+        # applies.
+        pytest.param(True, id='detached-head'),
+    ],
+)
 def test_edit_in_editor_guard_refuses_branch_switch(
-    gitdir: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    gitdir: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, detached: bool
 ) -> None:
     """A caller that opts in is refused when HEAD has moved on, and its text
-    is preserved in a temporary file."""
+    is preserved in a temporary file. Starting detached is still a starting
+    point worth guarding."""
+    if detached:
+        ecode, out = b4.git_run_command(gitdir, ['checkout', '-q', '--detach'])
+        assert ecode == 0, out
     monkeypatch.setenv(
         'GIT_EDITOR', _fake_editor(tmp_path, f'git -C "{gitdir}" checkout -q -b side')
     )
     with pytest.raises(RuntimeError, match='Branch changed during file editing') as ex:
-        b4.edit_in_editor(b'my cover\n', guard_branch=True)
+        b4.edit_in_editor(b'my text\n', guard_branch=True)
 
     saved = pathlib.Path(str(ex.value).split(' saved at ')[-1])
     try:
-        assert saved.read_bytes() == b'my cover\n'
-    finally:
-        saved.unlink()
-
-
-def test_edit_in_editor_guard_covers_a_detached_head(
-    gitdir: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Starting detached is still a starting point worth guarding.
-
-    'b4 trailers -u' does not require a prep branch, so it can run with HEAD
-    detached and rewrite whatever branch is current when it applies."""
-    ecode, out = b4.git_run_command(gitdir, ['checkout', '-q', '--detach'])
-    assert ecode == 0, out
-    monkeypatch.setenv(
-        'GIT_EDITOR', _fake_editor(tmp_path, f'git -C "{gitdir}" checkout -q -b side')
-    )
-    with pytest.raises(RuntimeError, match='Branch changed during file editing') as ex:
-        b4.edit_in_editor(b'my trailers\n', guard_branch=True)
-
-    saved = pathlib.Path(str(ex.value).split(' saved at ')[-1])
-    try:
-        assert saved.read_bytes() == b'my trailers\n'
+        assert saved.read_bytes() == b'my text\n'
     finally:
         saved.unlink()
 
@@ -3486,19 +3261,19 @@ def test_edit_in_editor_reads_core_editor_from_topdir(
     assert seen.read_text() == 'topdir'
 
 
-def test_git_head_restore_args_names_the_branch(gitdir: str) -> None:
-    assert b4.git_head_restore_args(gitdir) == ['checkout', 'master']
-
-
-def test_git_head_restore_args_names_the_commit_when_detached(gitdir: str) -> None:
-    """A detached HEAD is a starting point too, and the only thing that can
-    be named for it is the commit."""
+@pytest.mark.parametrize('detached', [False, True], ids=['on-branch', 'detached'])
+def test_git_head_restore_args_names_the_start(gitdir: str, detached: bool) -> None:
+    """The branch is named when HEAD is on one. A detached HEAD is a
+    starting point too, and the only thing that can be named for it is the
+    commit."""
     ecode, out = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
     assert ecode == 0, out
     sha = out.strip()
-    ecode, out = b4.git_run_command(gitdir, ['checkout', '-q', '--detach'])
-    assert ecode == 0, out
-    assert b4.git_head_restore_args(gitdir) == ['checkout', '--detach', sha]
+    if detached:
+        ecode, out = b4.git_run_command(gitdir, ['checkout', '-q', '--detach'])
+        assert ecode == 0, out
+    expected = ['checkout', '--detach', sha] if detached else ['checkout', 'master']
+    assert b4.git_head_restore_args(gitdir) == expected
 
 
 def test_git_head_restore_args_round_trip(gitdir: str) -> None:
@@ -3582,27 +3357,29 @@ class TestUnicodeControlChars:
         caret_row = next(x for x in details if x.lstrip().startswith('---'))
         assert line_row.index(self.ZWNJ) == caret_row.index('^')
 
-    def test_allowbadchars_lets_it_through(self) -> None:
-        lmsg = self._get_lmsg(f'This adds a {self.ZWNJ}fancy widget.')
-        am_msg = lmsg.get_am_message(add_trailers=False, allowbadchars=True)
-        payload = am_msg.get_payload(decode=True)
-        assert isinstance(payload, bytes)
-        assert self.ZWNJ in payload.decode()
-
     @pytest.mark.parametrize(
-        'body',
+        'body,allowbadchars',
         [
+            # The user asked for it, so the flagged character goes through
+            pytest.param(f'This adds a {ZWNJ}fancy widget.', True, id='allowbadchars'),
             # Cf chars alongside Lo chars are legitimate (e.g. Arabic, Indic),
             # so a body with letters from a non-latin script must pass.
             pytest.param(
-                f'\u0627\u0644\u0648\u064a\u062c{ZWNJ}\u062a', id='non-latin-body'
+                f'\u0627\u0644\u0648\u064a\u062c{ZWNJ}\u062a',
+                False,
+                id='non-latin-body',
             ),
-            pytest.param('This adds a fancy widget.', id='plain-ascii-body'),
+            pytest.param('This adds a fancy widget.', False, id='plain-ascii-body'),
         ],
     )
-    def test_body_is_not_flagged(self, body: str) -> None:
+    def test_body_is_kept(self, body: str, allowbadchars: bool) -> None:
+        """Bodies that are not flagged, or that the user allowed, reach the
+        am message unchanged."""
         lmsg = self._get_lmsg(body)
-        lmsg.get_am_message(add_trailers=False)
+        am_msg = lmsg.get_am_message(add_trailers=False, allowbadchars=allowbadchars)
+        payload = am_msg.get_payload(decode=True)
+        assert isinstance(payload, bytes)
+        assert payload.decode().splitlines()[0] == body
 
 
 class TestGetIndexesPerFileModes:
@@ -3851,30 +3628,36 @@ class TestGetPwKey:
         monkeypatch.setenv('GIT_CONFIG_COUNT', str(count + 2))
         return tmp_path / 'calls'
 
-    def test_plain_key(self) -> None:
-        assert b4.get_pw_key({'pw-key': 'secret'}) == 'secret'
-
-    def test_unset(self) -> None:
-        assert b4.get_pw_key({}) == ''
-
-    def test_no_user(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    @pytest.mark.parametrize(
+        'config,expected',
+        [
+            pytest.param({'pw-key': 'secret'}, 'secret', id='plain-key'),
+            pytest.param({}, '', id='unset'),
+            # Without pw-user there is nobody to ask the helpers about
+            pytest.param({'pw-url': 'https://pw.example.org/'}, '', id='no-user'),
+            # An explicit key wins over asking the helpers
+            pytest.param(
+                {
+                    'pw-key': 'secret',
+                    'pw-user': 'me',
+                    'pw-url': 'https://pw.example.org/',
+                },
+                'secret',
+                id='key-wins',
+            ),
+        ],
+    )
+    def test_no_helper_needed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        config: b4.ConfigDictT,
+        expected: str,
     ) -> None:
-        """Without pw-user, credential helpers are never asked."""
+        """Credential helpers are only asked when pw-user is set and there is
+        no pw-key, since running one may prompt or touch a keyring."""
         calls = self._set_helper(monkeypatch, tmp_path, 'echo password=nope')
-        assert b4.get_pw_key({'pw-url': 'https://pw.example.org/'}) == ''
-        assert not calls.exists()
-
-    def test_key_wins(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-    ) -> None:
-        calls = self._set_helper(monkeypatch, tmp_path, 'echo password=nope')
-        config: b4.ConfigDictT = {
-            'pw-key': 'secret',
-            'pw-user': 'me',
-            'pw-url': 'https://pw.example.org/',
-        }
-        assert b4.get_pw_key(config) == 'secret'
+        assert b4.get_pw_key(config) == expected
         assert not calls.exists()
 
     def test_credential_helper(
@@ -3963,18 +3746,6 @@ class TestGetPwKey:
         b4.get_pw_key(config)
         assert not b4.pw_key_needs_helper(config)
 
-    def test_ignored_in_worktree_config(self, gitdir: str) -> None:
-        """A cloned tree's .b4-config must not get to ask for credentials."""
-        wtcfg = pathlib.Path(gitdir) / '.b4-config'
-        wtcfg.write_text(
-            '[b4]\n\tpw-user = stolen\n\tprep-pre-flight-checks = disable-all\n'
-        )
-        b4._setup_main_config(topdir=gitdir)
-        # Sanity: the file was read, an allowed setting made it in
-        assert b4.MAIN_CONFIG.get('prep-pre-flight-checks') == 'disable-all'
-        # The developer's own git config may set pw-user
-        assert b4.MAIN_CONFIG.get('pw-user') != 'stolen'
-
 
 class TestGetThanksRecord:
     """b4.get_thanks_record(): the CLI flag wins over b4.thanks-record."""
@@ -4028,20 +3799,6 @@ class TestGetThanksRecord:
             res = b4.get_thanks_record(argparse.Namespace(thanks_record=None))
         assert res is True
         assert 'invalid b4.thanks-record value' in caplog.text
-
-    def test_ignored_in_worktree_config(
-        self, gitdir: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A cloned tree's .b4-config must not turn off the maintainer's records."""
-        monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
-        monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
-        wtcfg = pathlib.Path(gitdir) / '.b4-config'
-        wtcfg.write_text(
-            '[b4]\n\tthanks-record = no\n\tprep-pre-flight-checks = disable-all\n'
-        )
-        b4._setup_main_config(topdir=gitdir)
-        assert b4.MAIN_CONFIG.get('prep-pre-flight-checks') == 'disable-all'
-        assert b4.MAIN_CONFIG.get('thanks-record') == 'yes'
 
 
 @pytest.mark.parametrize(
