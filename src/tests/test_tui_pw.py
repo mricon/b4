@@ -12,7 +12,7 @@ the Patchwork REST calls and lore retrieval are mocked.
 import asyncio
 import datetime
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 from unittest import mock
 
 import pytest
@@ -26,7 +26,6 @@ from textual.worker import WorkerFailed
 import b4
 import b4.review
 import b4.review.tracking as tracking
-import liblore
 from b4.review._review import PwFetchResult
 from b4.review_tui._modals import (
     PW_PATCH_TIMEOUT,
@@ -35,7 +34,7 @@ from b4.review_tui._modals import (
     SetDelegateScreen,
     SetStateScreen,
 )
-from b4.review_tui._pw_app import PwApp, PwFetchProgress
+from b4.review_tui._pw_app import PwApp
 
 from .helpers.tui import current_screen, static_text
 
@@ -45,21 +44,14 @@ from .helpers.tui import current_screen, static_text
 
 
 class _FakeLoreNode:
-    """Stand-in for the shared lore node with liblore 0.9 scoped semantics.
-
-    cancel_active() only affects operations already in flight, so it leaves
-    no state behind; shutdown() is terminal and makes every later fetch
-    raise OperationCancelledError.
-    """
-
-    def __init__(self) -> None:
-        self.is_shutdown = False
+    """Stand-in for the shared lore node: Esc cancels it and app exit shuts
+    it down, and neither may reach the real network stack."""
 
     def cancel_active(self) -> None:
         pass
 
     def shutdown(self) -> None:
-        self.is_shutdown = True
+        pass
 
 
 def _make_lore_series(revision: int = 1, msgid: str = 'cover@example.com') -> Any:
@@ -81,6 +73,48 @@ def _make_lore_series(revision: int = 1, msgid: str = 'cover@example.com') -> An
     return lser, ref_msg
 
 
+def _pw_states() -> List[Dict[str, Any]]:
+    return [
+        {'slug': 'new', 'name': 'New'},
+        {'slug': 'reviewing', 'name': 'Reviewing'},
+        {'slug': 'accepted', 'name': 'Accepted'},
+    ]
+
+
+def _install_series(
+    monkeypatch: pytest.MonkeyPatch,
+    series: List[Dict[str, Any]],
+    total: Optional[int] = None,
+    window: Optional[int] = None,
+    states: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Make the Patchwork fetch list *series*, with no network involved.
+
+    *total* and *window* shape the backlog the fetch reports (all of
+    *series*, unwindowed, by default).  The tracking identifier comes from
+    the Patchwork project name, as there is no git checkout.
+    """
+    result = PwFetchResult(series, len(series) if total is None else total, window)
+    monkeypatch.setattr(b4.review, 'pw_fetch_series', lambda *a, **k: result)
+    monkeypatch.setattr(
+        b4.review,
+        'pw_fetch_states',
+        lambda *a, **k: _pw_states() if states is None else states,
+    )
+    monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
+
+
+def _install_lore_series(
+    monkeypatch: pytest.MonkeyPatch, retrieve: Callable[[str], List[Any]]
+) -> None:
+    """Make tracking resolve any thread *retrieve* returns to one series."""
+    monkeypatch.setattr(b4, 'get_lore_node', lambda: _FakeLoreNode())
+    lser, ref_msg = _make_lore_series()
+    monkeypatch.setattr(b4.review, '_retrieve_messages', retrieve)
+    monkeypatch.setattr(b4.review, '_get_lore_series', lambda msgs: lser)
+    monkeypatch.setattr(b4.review, 'get_reference_message', lambda lser: ref_msg)
+
+
 def _highlight_series(app: PwApp, sid: int) -> None:
     """Move the list highlight to the Patchwork series with id *sid*."""
     lv = app.query_one('#pw-list', ListView)
@@ -97,78 +131,18 @@ def _highlight_series(app: PwApp, sid: int) -> None:
 
 
 class TestPwTrackSeries:
-    """Tracking a Patchwork series fetches the thread from lore.
+    """Tracking a Patchwork series fetches the thread from lore."""
 
-    Historic regression coverage: under liblore 0.8 the shared node kept a
-    sticky cancel flag, so starting to track a series right after another
-    app (e.g. TrackingApp) cancelled the node aborted immediately with
-    "Request cancelled".  liblore 0.9 scopes cancellation to in-flight
-    operations, so a cancel that landed before the fetch started must not
-    affect it.
-    """
-
-    @pytest.mark.asyncio
-    async def test_track_series_unaffected_by_earlier_cancel(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        identifier = 'pw-test-project'
-        tracking.init_db(identifier)
-
-        series: Dict[str, Any] = {
-            'id': 42,
-            'name': 'Test series',
-            'msgid': 'cover@example.com',
+    @staticmethod
+    def _series(sid: int) -> Dict[str, Any]:
+        return {
+            'id': sid,
+            'name': f'series {sid}',
+            'msgid': f's{sid}@example.com',
             'state': 'new',
+            'submitter': 'Someone',
+            'date': '2026-01-15T10:00:00',
         }
-
-        # The series list loads via the Patchwork REST API (not the lore node).
-        monkeypatch.setattr(
-            b4.review,
-            'pw_fetch_series',
-            lambda *a, **k: PwFetchResult([series], 1, None),
-        )
-        monkeypatch.setattr(b4.review, 'pw_fetch_states', lambda *a, **k: [])
-        # Resolve the tracking identifier from the patchwork project name.
-        monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
-
-        # A previous app cancelled the shared node before this fetch started.
-        node = _FakeLoreNode()
-        node.cancel_active()
-        monkeypatch.setattr(b4, 'get_lore_node', lambda: node)
-
-        def _fake_retrieve(msgid: str) -> List[Any]:
-            # Honour the scoped semantics exactly like liblore does: only a
-            # shut-down node refuses new fetches.
-            if node.is_shutdown:
-                raise liblore.OperationCancelledError('Node is shut down')
-            return [object()]
-
-        lser, ref_msg = _make_lore_series()
-        monkeypatch.setattr(b4.review, '_retrieve_messages', _fake_retrieve)
-        monkeypatch.setattr(b4.review, '_get_lore_series', lambda msgs: lser)
-        monkeypatch.setattr(b4.review, 'get_reference_message', lambda lser: ref_msg)
-
-        app = PwApp('fakekey', 'https://pw.example.org', identifier)
-        assert app._tracking_enabled is True
-
-        async with app.run_test(size=(120, 30)) as pilot:
-            await pilot.pause()
-            # The series list is populated and the first item highlighted.
-            item = app._get_highlighted_item()
-            assert item is not None
-            assert item.series['id'] == 42
-
-            app.action_track_series()
-            await app.workers.wait_for_complete()
-            await pilot.pause()
-
-            # The earlier cancel only applied to operations in flight at the
-            # time, so the retrieve succeeded and the series is now tracked
-            # both in memory and in the database.  (Asserted inside the
-            # context: on_unmount shuts the node down on app exit.)
-            assert not node.is_shutdown
-            assert 42 in app._tracked_ids
-            assert 42 in tracking.get_tracked_pw_series_ids(identifier)
 
     @pytest.mark.asyncio
     async def test_track_series_does_not_suspend(
@@ -182,29 +156,8 @@ class TestPwTrackSeries:
         """
         identifier = 'pwflicker'
         tracking.init_db(identifier)
-
-        series = {
-            'id': 7,
-            'name': 'flicker series',
-            'msgid': 'flick@example.com',
-            'state': 'new',
-            'submitter': 'Someone',
-            'date': '2026-01-15T10:00:00',
-        }
-        monkeypatch.setattr(
-            b4.review,
-            'pw_fetch_series',
-            lambda *a, **k: PwFetchResult([series], 1, None),
-        )
-        monkeypatch.setattr(b4.review, 'pw_fetch_states', lambda *a, **k: [])
-        monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
-
-        node = _FakeLoreNode()
-        monkeypatch.setattr(b4, 'get_lore_node', lambda: node)
-        lser, ref_msg = _make_lore_series()
-        monkeypatch.setattr(b4.review, '_retrieve_messages', lambda msgid: [object()])
-        monkeypatch.setattr(b4.review, '_get_lore_series', lambda msgs: lser)
-        monkeypatch.setattr(b4.review, 'get_reference_message', lambda lser: ref_msg)
+        _install_series(monkeypatch, [self._series(7)], states=[])
+        _install_lore_series(monkeypatch, lambda msgid: [object()])
 
         # Any call to suspend() means we regressed to the flickering path.
         def _boom(self: PwApp) -> Any:
@@ -213,6 +166,7 @@ class TestPwTrackSeries:
         monkeypatch.setattr(PwApp, 'suspend', _boom, raising=False)
 
         app = PwApp('fakekey', 'https://pw.example.org', identifier)
+        assert app._tracking_enabled is True
         async with app.run_test(size=(120, 30)) as pilot:
             await pilot.pause()
             app.action_track_series()
@@ -234,30 +188,12 @@ class TestPwTrackSeries:
         """
         identifier = 'pwerr'
         tracking.init_db(identifier)
-
-        series = {
-            'id': 9,
-            'name': 'doomed series',
-            'msgid': 'doom@example.com',
-            'state': 'new',
-            'submitter': 'Someone',
-            'date': '2026-01-15T10:00:00',
-        }
-        monkeypatch.setattr(
-            b4.review,
-            'pw_fetch_series',
-            lambda *a, **k: PwFetchResult([series], 1, None),
-        )
-        monkeypatch.setattr(b4.review, 'pw_fetch_states', lambda *a, **k: [])
-        monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
-
-        node = _FakeLoreNode()
-        monkeypatch.setattr(b4, 'get_lore_node', lambda: node)
+        _install_series(monkeypatch, [self._series(9)], states=[])
 
         def _boom_fetch(msgid: str) -> List[Any]:
             raise RuntimeError('network is down')
 
-        monkeypatch.setattr(b4.review, '_retrieve_messages', _boom_fetch)
+        _install_lore_series(monkeypatch, _boom_fetch)
 
         app = PwApp('fakekey', 'https://pw.example.org', identifier)
         async with app.run_test(size=(120, 30)) as pilot:
@@ -294,13 +230,7 @@ def sibling_app(monkeypatch: pytest.MonkeyPatch) -> PwApp:
     ]
     for s in pw_series:
         s.update({'state': 'new', 'submitter': 'Someone', 'date': '2026-01-15'})
-    monkeypatch.setattr(
-        b4.review,
-        'pw_fetch_series',
-        lambda *a, **k: PwFetchResult(pw_series, 2, None),
-    )
-    monkeypatch.setattr(b4.review, 'pw_fetch_states', lambda *a, **k: [])
-    monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
+    _install_series(monkeypatch, pw_series, states=[])
     monkeypatch.setattr(b4, 'get_lore_node', lambda: _FakeLoreNode())
 
     by_msgid = {
@@ -523,13 +453,7 @@ def _stub_pw_fetch(
     monkeypatch: pytest.MonkeyPatch, total: int, window: Optional[int]
 ) -> None:
     """Make the Patchwork fetch return one series with the given backlog shape."""
-    monkeypatch.setattr(
-        b4.review,
-        'pw_fetch_series',
-        lambda *a, **k: PwFetchResult([_backlog_series()], total, window),
-    )
-    monkeypatch.setattr(b4.review, 'pw_fetch_states', lambda *a, **k: [])
-    monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
+    _install_series(monkeypatch, [_backlog_series()], total, window, states=[])
 
 
 class TestPwBacklogNotice:
@@ -590,13 +514,7 @@ class TestPwBacklogNotice:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A manual refresh must not re-post the notice once shown."""
-        monkeypatch.setattr(
-            b4.review,
-            'pw_fetch_series',
-            lambda *a, **k: PwFetchResult([_backlog_series()], 28180, 30),
-        )
-        monkeypatch.setattr(b4.review, 'pw_fetch_states', lambda *a, **k: [])
-        monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
+        _stub_pw_fetch(monkeypatch, 28180, 30)
 
         app = PwApp('fakekey', 'https://pw.example.org', 'linux-kselftest')
         async with app.run_test(size=(120, 30)) as pilot:
@@ -621,44 +539,19 @@ class TestPwLoadingProgress:
     by the fetch worker (rather than an indeterminate spinner)."""
 
     @pytest.mark.asyncio
-    async def test_fetch_passes_progress_callback(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The worker hands pw_fetch_series a callable that posts progress."""
-        captured: Dict[str, Any] = {}
-
-        def _fake_fetch(
-            pwkey: str, pwurl: str, pwproj: str, progress_cb: Any = None
-        ) -> PwFetchResult:
-            captured['cb'] = progress_cb
-            # Exercise the callback the way the real fetch does.
-            if progress_cb is not None:
-                progress_cb(0, 5)
-                progress_cb(5, 5)
-            return PwFetchResult([_backlog_series()], 5, None)
-
-        monkeypatch.setattr(b4.review, 'pw_fetch_series', _fake_fetch)
-        monkeypatch.setattr(b4.review, 'pw_fetch_states', lambda *a, **k: [])
-        monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
-
-        app = PwApp('fakekey', 'https://pw.example.org', 'proj')
-        async with app.run_test(size=(120, 30)) as pilot:
-            await app.workers.wait_for_complete()
-            await pilot.pause()
-            assert callable(captured['cb'])
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        'fetched,total,determinate,status_substr',
+        'fetched,total,determinate,status',
         [
             pytest.param(
                 b4.review.PW_PER_PAGE,
                 b4.review.PW_PER_PAGE * 3,
                 True,
-                'of',
+                '250 of 750 patches',
                 id='multi-page-determinate',
             ),
-            pytest.param(0, 204, False, 'Loading 204 patches', id='single-page-pulses'),
+            pytest.param(
+                0, 204, False, 'Loading 204 patches\u2026', id='single-page-pulses'
+            ),
         ],
     )
     async def test_progress_bar_mode(
@@ -667,21 +560,32 @@ class TestPwLoadingProgress:
         fetched: int,
         total: int,
         determinate: bool,
-        status_substr: str,
+        status: str,
     ) -> None:
-        """A multi-page result drives a determinate bar; a single page can't
+        """The callback the worker hands pw_fetch_series drives the bar.  A
+        multi-page result drives a determinate bar; a single page can't
         advance one, so the bar keeps pulsing while the status shows the
         count."""
-        _stub_pw_fetch(monkeypatch, 1, None)
+        _install_series(monkeypatch, [_backlog_series()], states=[])
+        captured: List[Callable[[int, int], None]] = []
+
+        def _fake_fetch(
+            pwkey: str, pwurl: str, pwproj: str, progress_cb: Any = None
+        ) -> PwFetchResult:
+            captured.append(progress_cb)
+            return PwFetchResult([_backlog_series()], 1, None)
+
+        monkeypatch.setattr(b4.review, 'pw_fetch_series', _fake_fetch)
 
         app = PwApp('fakekey', 'https://pw.example.org', 'proj')
         async with app.run_test(size=(120, 30)) as pilot:
             await app.workers.wait_for_complete()
             await pilot.pause()
             # The initial dialog is gone once the list is populated; mount a
-            # fresh loading panel to exercise the handler deterministically.
+            # fresh loading panel to report progress into deterministically.
             await app.mount(app._make_loading())
-            app.on_pw_fetch_progress(PwFetchProgress(fetched=fetched, total=total))
+            (progress_cb,) = captured
+            progress_cb(fetched, total)
             await pilot.pause()
             bar = app.query_one('#pw-loading-bar', ProgressBar)
             if determinate:
@@ -689,8 +593,8 @@ class TestPwLoadingProgress:
                 assert bar.progress == fetched
             else:
                 assert bar.total is None
-            status = app.query_one('#pw-loading-status', Label)
-            assert status_substr in static_text(status)
+            label = app.query_one('#pw-loading-status', Label)
+            assert static_text(label) == status
 
 
 # ---------------------------------------------------------------------------
@@ -710,14 +614,6 @@ def _mk_series(sid: int, state: str = 'new') -> Dict[str, Any]:
         'check': 'pending',
         'patch_ids': [sid * 10, sid * 10 + 1],
     }
-
-
-def _pw_states() -> List[Dict[str, Any]]:
-    return [
-        {'slug': 'new', 'name': 'New'},
-        {'slug': 'reviewing', 'name': 'Reviewing'},
-        {'slug': 'accepted', 'name': 'Accepted'},
-    ]
 
 
 class _FakeResp:
@@ -772,16 +668,15 @@ class _BlockingPwSession(_FakePwSession):
         return super().patch(url, data=data, stream=stream, timeout=timeout)
 
 
-def _install_series(
-    monkeypatch: pytest.MonkeyPatch, series: List[Dict[str, Any]]
-) -> None:
+_S = TypeVar('_S', bound='_FakePwSession')
+
+
+def _install_session(monkeypatch: pytest.MonkeyPatch, fake: _S) -> _S:
+    """Send the app's Patchwork REST calls to *fake*, and return it."""
     monkeypatch.setattr(
-        b4.review,
-        'pw_fetch_series',
-        lambda *a, **k: PwFetchResult(series, len(series), None),
+        b4, 'get_patchwork_session', lambda key, url: (fake, 'https://pw/api')
     )
-    monkeypatch.setattr(b4.review, 'pw_fetch_states', lambda *a, **k: _pw_states())
-    monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
+    return fake
 
 
 def _notices(app: PwApp) -> List[str]:
@@ -918,10 +813,7 @@ class TestPwBulkSetState:
     async def test_set_state_applies_to_all_marked(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        fake = _FakePwSession()
-        monkeypatch.setattr(
-            b4, 'get_patchwork_session', lambda key, url: (fake, 'https://pw/api')
-        )
+        fake = _install_session(monkeypatch, _FakePwSession())
         _install_series(monkeypatch, [_mk_series(1), _mk_series(2), _mk_series(3)])
         app = PwApp('k', 'https://pw.example.org', 'proj')
         async with app.run_test(size=(120, 30)) as pilot:
@@ -968,10 +860,7 @@ class TestPwBulkSetState:
     async def test_set_state_falls_back_to_highlighted(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        fake = _FakePwSession()
-        monkeypatch.setattr(
-            b4, 'get_patchwork_session', lambda key, url: (fake, 'https://pw/api')
-        )
+        fake = _install_session(monkeypatch, _FakePwSession())
         _install_series(monkeypatch, [_mk_series(1), _mk_series(2)])
         app = PwApp('k', 'https://pw.example.org', 'proj')
         async with app.run_test(size=(120, 30)) as pilot:
@@ -996,10 +885,7 @@ class TestPwBulkSetState:
     async def test_bulk_confirm_escape_changes_nothing(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        fake = _FakePwSession()
-        monkeypatch.setattr(
-            b4, 'get_patchwork_session', lambda key, url: (fake, 'https://pw/api')
-        )
+        fake = _install_session(monkeypatch, _FakePwSession())
         _install_series(monkeypatch, [_mk_series(1), _mk_series(2)])
         app = PwApp('k', 'https://pw.example.org', 'proj')
         async with app.run_test(size=(120, 30)) as pilot:
@@ -1030,10 +916,7 @@ class TestPwBulkSetState:
         first patch of series 2) while Esc is pressed, so series 1 is done,
         series 2 is half done and series 3 is not touched.
         """
-        fake = _BlockingPwSession(block_at=3)
-        monkeypatch.setattr(
-            b4, 'get_patchwork_session', lambda key, url: (fake, 'https://pw/api')
-        )
+        fake = _install_session(monkeypatch, _BlockingPwSession(block_at=3))
         _install_series(monkeypatch, [_mk_series(1), _mk_series(2), _mk_series(3)])
         app = PwApp('k', 'https://pw.example.org', 'proj')
         async with app.run_test(size=(120, 30)) as pilot:
@@ -1094,10 +977,7 @@ class TestPwShowStates:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         b4.MAIN_CONFIG['pw-show-states'] = ['needs-ack']
-        fake = _FakePwSession()
-        monkeypatch.setattr(
-            b4, 'get_patchwork_session', lambda key, url: (fake, 'https://pw/api')
-        )
+        _install_session(monkeypatch, _FakePwSession())
         _install_series(
             monkeypatch,
             [
@@ -1232,20 +1112,9 @@ class TestPwApplyErrorText:
                 )
                 raise requests.HTTPError('400 Client Error', response=rsp)
 
-        fake = _RejectingSession()
-        monkeypatch.setattr(
-            b4, 'get_patchwork_session', lambda key, url: (fake, 'https://pw/api')
-        )
+        _install_session(monkeypatch, _RejectingSession())
         _install_series(monkeypatch, [_mk_series(1)])
         app = PwApp('k', 'https://pw.example.org', 'proj')
-        notices: List[str] = []
-        orig_notify = app.notify
-
-        def _notify(message: str, *a: Any, **k: Any) -> None:
-            notices.append(message)
-            orig_notify(message, *a, **k)
-
-        monkeypatch.setattr(app, 'notify', _notify)
         async with app.run_test(size=(120, 30)) as pilot:
             await app.workers.wait_for_complete()
             await pilot.pause()
@@ -1259,7 +1128,7 @@ class TestPwApplyErrorText:
             assert app._all_series[0]['state'] == 'new'
             assert (
                 '0 updated, 2 failed: state: Object with slug=reviewing does not exist.'
-            ) in notices
+            ) in _notices(app)
 
 
 # ---------------------------------------------------------------------------
@@ -1280,10 +1149,7 @@ class TestPwSetDelegate:
     def _install(
         self, monkeypatch: pytest.MonkeyPatch, series: List[Dict[str, Any]]
     ) -> _FakePwSession:
-        fake = _FakePwSession()
-        monkeypatch.setattr(
-            b4, 'get_patchwork_session', lambda key, url: (fake, 'https://pw/api')
-        )
+        fake = _install_session(monkeypatch, _FakePwSession())
         self.maintainer_calls = 0
 
         def _maintainers(*a: Any, **k: Any) -> List[Dict[str, Any]]:
