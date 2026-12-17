@@ -26,7 +26,6 @@ from b4.review import messages as review_messages
 from b4.review import tracking as review_tracking
 from b4.review_tui._modals import SnoozeScreen
 from b4.review_tui._tracking_app import (
-    _format_attestation,
     _format_snooze_short,
     _format_snooze_until,
 )
@@ -2636,71 +2635,6 @@ class TestAttestationDb:
         version = conn.execute('SELECT version FROM schema_version').fetchone()[0]
         assert version == review_tracking.SCHEMA_VERSION
         conn.close()
-
-
-# -- Tests for _format_attestation() display helper --------------------------
-
-
-class TestFormatAttestation:
-    """Tests for the _format_attestation() display helper."""
-
-    @pytest.mark.parametrize('status', ['pending', 'none', ''])
-    def test_no_display_text(self, status: str) -> None:
-        """Pending, no-signature and empty statuses produce no display text."""
-        assert _format_attestation(status) is None
-
-    @pytest.mark.parametrize(
-        'value,fragments',
-        [
-            pytest.param(
-                'signed:DKIM/kernel.org',
-                ['\u2714', 'DKIM/kernel.org'],  # ✔
-                id='signed',
-            ),
-            pytest.param(
-                'nokey:ed25519/user@example.com',
-                ['?', 'ed25519/user@example.com', '(no key)'],
-                id='nokey',
-            ),
-            pytest.param(
-                'badsig:ed25519/user@example.com',
-                ['\u2718', 'ed25519/user@example.com', '(signature failed)'],  # ✘
-                id='badsig',
-            ),
-        ],
-    )
-    def test_entry_shows_mark_identity_and_hint(
-        self, value: str, fragments: List[str]
-    ) -> None:
-        """Each attestation status renders its mark, identity and hint."""
-        text = _format_attestation(value)
-        assert text is not None
-        for fragment in fragments:
-            assert fragment in text.plain
-
-    @pytest.mark.parametrize(
-        'value',
-        [
-            pytest.param('mystery:foo/bar', id='unknown-status'),
-            pytest.param('weirdvalue', id='no-colon'),
-        ],
-    )
-    def test_unrecognised_entry_shown_verbatim(self, value: str) -> None:
-        """Unknown statuses and colon-less entries are shown verbatim."""
-        text = _format_attestation(value)
-        assert text is not None
-        assert value in text.plain
-
-    def test_multiple_attestors_comma_separated(self) -> None:
-        """Multiple attestors are comma-separated in the output."""
-        text = _format_attestation(
-            'signed:DKIM/kernel.org;nokey:ed25519/dev@example.com'
-        )
-        assert text is not None
-        plain = text.plain
-        assert ', ' in plain
-        assert 'DKIM/kernel.org' in plain
-        assert 'ed25519/dev@example.com' in plain
 
 
 # ---------------------------------------------------------------------------

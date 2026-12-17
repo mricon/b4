@@ -6436,6 +6436,45 @@ class TestTofuHelpers:
         assert text is not None
         assert text.plain == expected
 
+    @pytest.mark.parametrize('att', ['pending', 'none', ''])
+    def test_nothing_to_show(self, att: str) -> None:
+        """Pending, unsigned and empty values leave the column blank."""
+        assert _tracking_app._format_attestation(att) is None
+
+    @pytest.mark.parametrize(
+        'att,expected',
+        [
+            pytest.param(
+                'signed:DKIM/kernel.org', '\u2714 DKIM/kernel.org', id='signed'
+            ),
+            pytest.param(
+                'nokey:ed25519/user@example.com',
+                '? ed25519/user@example.com (no key)',
+                id='nokey',
+            ),
+            pytest.param(
+                'badsig:ed25519/user@example.com',
+                '\u2718 ed25519/user@example.com (signature failed)',
+                id='badsig',
+            ),
+            # Values written by a newer b4, or hand-edited, are shown as is
+            # rather than hidden.
+            pytest.param('mystery:foo/bar', 'mystery:foo/bar', id='unknown-status'),
+            pytest.param('weirdvalue', 'weirdvalue', id='no-colon'),
+            pytest.param(
+                'signed:DKIM/kernel.org;nokey:ed25519/dev@example.com',
+                '\u2714 DKIM/kernel.org, ? ed25519/dev@example.com (no key)',
+                id='several-attestors',
+            ),
+        ],
+    )
+    def test_format_without_tofu(self, att: str, expected: str) -> None:
+        """Each attestor shows its mark, identity and hint; several are
+        comma-separated in stored order."""
+        text = _tracking_app._format_attestation(att)
+        assert text is not None
+        assert text.plain == expected
+
     def test_stored_keyring_change_has_no_decision(self) -> None:
         # A key change against the keyring is stored as tofu-changed with
         # no details (see b4.tofu.stored_status).  Only the keyring can
