@@ -158,34 +158,31 @@ class TestCountOutstanding:
 
 
 class TestFetchSeriesGate:
-    def test_small_backlog_fetches_everything(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        'count,windowed',
+        [
+            pytest.param(42, False, id='small-backlog-fetches-everything'),
+            # The gate is strict: exactly at it does not window, one over does.
+            pytest.param(PW_BACKLOG_GATE, False, id='at-gate'),
+            pytest.param(PW_BACKLOG_GATE + 1, True, id='over-gate'),
+            pytest.param(28180, True, id='large-backlog-windows-to-recent'),
+        ],
+    )
+    def test_backlog_gate(
+        self, monkeypatch: pytest.MonkeyPatch, count: int, windowed: bool
     ) -> None:
-        sess, result = _fetch_with_backlog(monkeypatch, count=42)
-        # No window applied, and the fetch carried no 'since' filter.
-        assert result.window_days is None
-        assert result.outstanding == 42
-        assert sess.fetch_params
-        assert 'since' not in sess.fetch_params[0]
+        """Only a backlog above PW_BACKLOG_GATE restricts the fetch to a window.
+
+        The window shows up both in the result and as a 'since' filter on
+        the fetch itself; the outstanding count is always the full backlog.
+        """
+        sess, result = _fetch_with_backlog(monkeypatch, count=count)
+        assert result.window_days == (PW_WINDOW_DAYS if windowed else None)
+        assert result.outstanding == count
+        assert len(sess.fetch_params) == 1
+        assert ('since' in sess.fetch_params[0]) is windowed
         # The two patches grouped into a single series.
         assert len(result.series) == 1
-
-    def test_large_backlog_windows_to_recent(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        sess, result = _fetch_with_backlog(monkeypatch, count=28180)
-        # The gate fired: only the recent window was fetched.
-        assert result.window_days == PW_WINDOW_DAYS
-        assert result.outstanding == 28180
-        assert sess.fetch_params
-        assert 'since' in sess.fetch_params[0]
-
-    def test_gate_boundary_is_strict(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Exactly at the gate does not window; one over does.
-        _, at_gate = _fetch_with_backlog(monkeypatch, count=PW_BACKLOG_GATE)
-        assert at_gate.window_days is None
-        _, over_gate = _fetch_with_backlog(monkeypatch, count=PW_BACKLOG_GATE + 1)
-        assert over_gate.window_days == PW_WINDOW_DAYS
 
 
 # ---------------------------------------------------------------------------
@@ -211,25 +208,30 @@ class TestProgressCallback:
         )
         return calls
 
-    def test_reports_against_full_count_when_not_windowed(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        'count,window_count,total',
+        [
+            pytest.param(42, None, 42, id='full-count-when-not-windowed'),
+            # Huge all-time backlog, but only 17 patches inside the recent
+            # window: progress must track the windowed total.
+            pytest.param(28180, 17, 17, id='windowed-count-when-gated'),
+        ],
+    )
+    def test_reports_against_fetched_total(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        count: int,
+        window_count: Optional[int],
+        total: int,
     ) -> None:
-        calls = self._run(monkeypatch, _FakeSession(count=42))
-        # Primed at zero, then once per fetched page (one page, two patches).
-        assert calls[0] == (0, 42)
-        assert calls[-1] == (2, 42)
-        # Totals are stable across the whole fetch.
-        assert all(total == 42 for _fetched, total in calls)
+        """Progress is primed at zero, then reported once per fetched page.
 
-    def test_reports_against_windowed_count_when_gated(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Huge all-time backlog, but only 17 patches inside the recent window:
-        # progress must track the windowed total, not the all-time backlog.
-        sess = _FakeSession(count=28180, window_count=17)
-        calls = self._run(monkeypatch, sess)
-        assert calls[0] == (0, 17)
-        assert all(total == 17 for _fetched, total in calls)
+        The total is the number of patches actually being fetched, so a
+        gated fetch must not report against the all-time backlog.
+        """
+        sess = _FakeSession(count=count, window_count=window_count)
+        # One page of two patches.
+        assert self._run(monkeypatch, sess) == [(0, total), (2, total)]
 
 
 # ---------------------------------------------------------------------------
