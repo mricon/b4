@@ -4367,20 +4367,27 @@ def _trim_quoted_reply(buffer: str) -> str:
     The maintainer's text is sent as written.  The only changes are to strip
     b4's own scaffolding — the leading ``#`` instruction header (see
     :func:`_strip_instruction_header`) and ``| `` read-only external-reviewer
-    lines — resolve any standalone ``>--cut--`` snip markers — and drop the run
-    of quoted diff at the very bottom of the message that has no comment after
-    it, the usual courtesy of trimming quoted material below your last reply.
+    lines — resolve any standalone ``>--cut--`` snip markers, drop blank lines
+    left at the top, and drop the run of quoted diff at the very bottom of the
+    message that has no comment after it, the usual courtesy of trimming
+    quoted material below your last reply.
     Other quoted context the maintainer left in place anywhere above their
     final comment is kept exactly as written; nothing is collapsed, reordered,
     or relocated.
     """
     lines = _apply_snip_markers(_strip_instruction_header(buffer))
     lines = _strip_external_reviewer_lines(lines)
+    # Blank lines left between the header and the text would open the mail.
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
     # Drop the trailing quoted/blank run below the maintainer's last comment.
     end = len(lines)
-    while end > 0 and (lines[end - 1].startswith('>') or not lines[end - 1].strip()):
+    while end > start and (
+        lines[end - 1].startswith('>') or not lines[end - 1].strip()
+    ):
         end -= 1
-    return '\n'.join(lines[:end])
+    return '\n'.join(lines[start:end])
 
 
 def _get_reply_template() -> Optional[str]:

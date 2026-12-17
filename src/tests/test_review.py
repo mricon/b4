@@ -837,7 +837,8 @@ class TestTrimQuotedReply:
             ),
             # Only the leading instruction header is scaffolding.  A # further
             # down is the maintainer's own text and must be sent verbatim.
-            # The blank line under the header survives; callers strip it.
+            # Blank lines left above the text once the header is gone would
+            # open the sent mail with an empty line, so they go too.
             pytest.param(
                 '# instructions\n'
                 '# more instructions\n'
@@ -847,7 +848,7 @@ class TestTrimQuotedReply:
                 '#define arm_smmu_kdump_is_attach_deferred NULL\n'
                 '\n'
                 'and it went missing.\n',
-                '\nI had written\n\n#define arm_smmu_kdump_is_attach_deferred NULL\n'
+                'I had written\n\n#define arm_smmu_kdump_is_attach_deferred NULL\n'
                 '\nand it went missing.',
                 id='keeps-hash-lines-the-maintainer-wrote',
             ),
