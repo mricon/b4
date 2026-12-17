@@ -156,9 +156,12 @@ class TestTrackingAppStartup:
         app = TrackingApp('test-empty')
         async with app.run_test(size=(120, 30)) as pilot:
             await settle_tracking_app(app, pilot)
-            # Should show the "no tracked series" message
-            empty = app.query('#tracking-empty')
-            assert len(empty) > 0
+            # Shows the "no tracked series" message instead of a list
+            empty = app.query_one('#tracking-empty', Static)
+            assert static_text(empty) == (
+                'No tracked series. Use "b4 review track" to add series.'
+            )
+            assert not app.query('#tracking-list')
 
     @pytest.mark.asyncio
     async def test_series_listed_newest_first(self, tmp_path: pathlib.Path) -> None:
@@ -172,11 +175,11 @@ class TestTrackingAppStartup:
             items = [c for c in lv.children if isinstance(c, TrackedSeriesItem)]
             # All are 'new' (actionable); sorted by added_at desc — last
             # inserted (charlie) appears first, first inserted (alpha) last.
-            subjects = [i.series['subject'] for i in items]
-            assert len(subjects) == 3
-            assert 'charlie' in subjects[0]
-            assert 'bravo' in subjects[1]
-            assert 'alpha' in subjects[2]
+            assert [i.series['change_id'] for i in items] == [
+                'test-change-charlie',
+                'test-change-bravo',
+                'test-change-alpha',
+            ]
 
 
 class TestTrackingHelp:
@@ -258,7 +261,12 @@ class TestTrackingNavigation:
             assert app._selected_series['change_id'] == change_id
 
     @pytest.mark.asyncio
-    async def test_help_opens_and_closes(self, tmp_path: pathlib.Path) -> None:
+    async def test_question_mark_opens_and_q_closes_help(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """'?' opens the help screen from the list, and q closes it despite
+        the app's own q binding.  The rest of HelpScreen's keys are tested
+        in test_tui_modals.py."""
         seed_db('test-help', SAMPLE_SERIES)
 
         app = TrackingApp('test-help')
@@ -269,6 +277,8 @@ class TestTrackingNavigation:
             await pilot.pause()
             assert isinstance(app.screen, HelpScreen)
 
+            # The app binds q to its quit hint too; the screen's own q must
+            # win, or q in help would nag about quitting instead of closing.
             await pilot.press('q')
             await pilot.pause()
             assert not isinstance(app.screen, HelpScreen)
@@ -755,6 +765,22 @@ class TestTrackingLimitPrefixes:
             pytest.param({'status': 'replied'}, 's:re', True, id='s-replied'),
             pytest.param({'status': 'new'}, 's:re', False, id='s-new'),
             pytest.param({'status': 'snoozed'}, 's:re', False, id='s-snoozed'),
+            # s:landed finds landed series; the stored status still matches
+            pytest.param(
+                {'status': 'reviewing', 'landed': True}, 's:landed', True, id='s-landed'
+            ),
+            pytest.param(
+                {'status': 'reviewing', 'landed': True},
+                's:review',
+                True,
+                id='s-landed-stored-status',
+            ),
+            pytest.param(
+                {'status': 'reviewing', 'landed': True},
+                's:accepted',
+                False,
+                id='s-landed-other-status',
+            ),
             # t: matches on target_branch substring
             pytest.param(
                 {'target_branch': 'net-next'}, 't:next', True, id='t-net-next'
@@ -890,15 +916,6 @@ class TestLandedSeries:
     def test_format_positions(self, positions: List[int], expected: str) -> None:
         assert _format_positions(positions) == expected
 
-    @pytest.mark.parametrize(
-        'pattern, matches',
-        [('s:landed', True), ('s:review', True), ('s:accepted', False)],
-    )
-    def test_status_limit_matches_landed(self, pattern: str, matches: bool) -> None:
-        """s:landed finds landed series; the stored status still matches too."""
-        series = {'status': 'reviewing', 'landed': True}
-        assert TrackingApp._matches_limit(series, pattern) is matches
-
     @pytest.mark.asyncio
     async def test_list_and_details_show_landed_patches(
         self, tmp_path: pathlib.Path
@@ -957,50 +974,6 @@ class TestLandedSeries:
 
 class TestTrackingStatusGroups:
     """Tests for status grouping and display."""
-
-    @pytest.mark.asyncio
-    async def test_actionable_before_non_actionable(
-        self, tmp_path: pathlib.Path
-    ) -> None:
-        """Actionable series (new) should appear before non-actionable (snoozed).
-
-        We use only statuses that don't require a real review branch
-        (new, snoozed) to avoid the background rescan worker marking
-        them as 'gone'.
-        """
-        mixed_series = [
-            {
-                'change_id': 'snoozed-1',
-                'subject': '[PATCH] snoozed series',
-                'status': 'snoozed',
-                'sent_at': '2026-03-10T11:00:00+00:00',
-                'message_id': 'snoozed@ex.com',
-            },
-            {
-                'change_id': 'new-2',
-                'subject': '[PATCH] new series B',
-                'sent_at': '2026-03-10T09:00:00+00:00',
-                'message_id': 'new2@ex.com',
-            },
-            {
-                'change_id': 'new-1',
-                'subject': '[PATCH] new series A',
-                'sent_at': '2026-03-10T10:00:00+00:00',
-                'message_id': 'new1@ex.com',
-            },
-        ]
-        seed_db('test-groups', mixed_series)
-
-        app = TrackingApp('test-groups')
-        async with app.run_test(size=(120, 30)) as pilot:
-            await settle_tracking_app(app, pilot)
-            lv = app.query_one('#tracking-list', ListView)
-            items = [c for c in lv.children if isinstance(c, TrackedSeriesItem)]
-            statuses = [i.series['status'] for i in items]
-            # actionable (new) before non-actionable (snoozed); within new, by added_at desc
-            assert statuses == ['new', 'new', 'snoozed']
-            assert 'new series A' in items[0].series['subject']
-            assert 'new series B' in items[1].series['subject']
 
     @pytest.mark.asyncio
     async def test_waiting_with_newer_wakes_into_actionable_tier(
@@ -1511,33 +1484,45 @@ class TestTrackingActionMenu:
             await pilot.press('escape')
 
 
-class TestTrackingUpgradeNewSeries:
-    """Tests for upgrading a new (not checked-out) series to a newer revision."""
+class TestTrackingBranchlessUpgrade:
+    """Upgrading a series that has no review branch.
+
+    Without a branch the upgrade only advances the tracked revision in
+    the database, whatever the status: a 'new' series, or one parked as
+    'waiting' straight from 'new'.  The menu side of the has_newer gate
+    is covered by TestTrackingActionMenu.
+    """
 
     @pytest.mark.asyncio
-    async def test_upgrade_switches_revision(self, tmp_path: pathlib.Path) -> None:
-        """Upgrade on a new series should update the DB to the newer revision."""
-        identifier = 'test-upgrade-switch'
-        change_id = 'upgrade-switch-1'
-        conn = tracking.init_db(identifier)
-        tracking.add_series_to_db(
-            conn,
-            change_id=change_id,
-            revision=12,
-            subject='[PATCH v12] switch test',
-            sender_name='Test',
-            sender_email='t@ex.com',
-            sent_at='2026-01-15T10:00:00+00:00',
-            message_id='v12@ex.com',
-            num_patches=2,
+    @pytest.mark.parametrize(
+        'status, via_menu',
+        [
+            pytest.param('new', True, id='new-from-menu'),
+            pytest.param('waiting', False, id='waiting-from-action'),
+        ],
+    )
+    async def test_upgrade_switches_revision_in_db(
+        self, tmp_path: pathlib.Path, status: str, via_menu: bool
+    ) -> None:
+        """The DB moves to the newer revision and forgets the old thread's
+        message counts, which belong to another thread."""
+        identifier = f'test-upgrade-nobranch-{status}'
+        change_id = f'upgrade-nobranch-{status}'
+        seed_db(
+            identifier,
+            [
+                {
+                    'change_id': change_id,
+                    'subject': '[PATCH v12] switch test',
+                    'status': status,
+                    'revision': 12,
+                    'message_id': 'v12@ex.com',
+                    'message_count': 6,
+                    'seen_message_count': 4,
+                }
+            ],
         )
-        # Set message counts so we can verify they get reset
-        conn.execute(
-            'UPDATE series SET message_count = 6, seen_message_count = 4'
-            ' WHERE change_id = ?',
-            (change_id,),
-        )
-        conn.commit()
+        conn = tracking.get_db(identifier)
         tracking.add_revision(
             conn, change_id, 13, 'v13@ex.com', subject='[PATCH v13] switch test'
         )
@@ -1546,34 +1531,23 @@ class TestTrackingUpgradeNewSeries:
         app = TrackingApp(identifier)
         async with app.run_test(size=(120, 30)) as pilot:
             await settle_tracking_app(app, pilot)
-            await pilot.press('a')
-            await pilot.pause()
-            assert isinstance(app.screen, ActionScreen)
-
-            # Select 'upgrade' — it should be in the list
-            lv = app.screen.query_one('#action-list', ListView)
-            for child in lv.children:
-                if isinstance(child, ActionItem) and child.key == 'upgrade':
-                    lv.index = lv.children.index(child)
-                    break
-            await pilot.press('enter')
+            if via_menu:
+                await pilot.press('a')
+                await pilot.pause()
+                assert isinstance(app.screen, ActionScreen)
+                await pilot.press('U')
+            else:
+                app.action_update_revision()
             await pilot.pause()
 
-            # Verify the DB was updated to v13 with counts reset
-            conn = tracking.get_db(identifier)
-            cursor = conn.execute(
-                'SELECT revision, message_id, message_count,'
-                ' seen_message_count FROM series'
-                ' WHERE change_id = ?',
-                (change_id,),
-            )
-            row = cursor.fetchone()
-            conn.close()
-            assert row is not None
-            assert row[0] == 13
-            assert row[1] == 'v13@ex.com'
-            assert row[2] is None  # message_count reset
-            assert row[3] is None  # seen_message_count reset
+        conn = tracking.get_db(identifier)
+        row = conn.execute(
+            'SELECT revision, message_id, message_count, seen_message_count'
+            ' FROM series WHERE change_id = ?',
+            (change_id,),
+        ).fetchone()
+        conn.close()
+        assert tuple(row) == (13, 'v13@ex.com', None, None)
 
 
 class TestTrackingSnooze:
@@ -1663,60 +1637,6 @@ class TestTrackingSnooze:
             row = cursor.fetchone()
             conn.close()
             assert row[0] == 'new'
-
-
-class TestTrackingUpgradeGating:
-    """Upgrading from a status other than reviewing.
-
-    The menu side of the has_newer gate is covered by
-    TestTrackingActionMenu; this is the branchless upgrade path.
-    """
-
-    def _seed_with_newer(self, identifier: str, change_id: str, status: str) -> None:
-        """Seed a v1 series in *status* with a v2 recorded (so has_newer)."""
-        seed_db(
-            identifier,
-            [
-                {
-                    'change_id': change_id,
-                    'subject': '[PATCH] gating test',
-                    'status': status,
-                    'message_id': 'v1@ex.com',
-                }
-            ],
-        )
-        conn = tracking.get_db(identifier)
-        tracking.add_revision(
-            conn, change_id, 2, 'v2@ex.com', subject='[PATCH v2] gating test'
-        )
-        conn.close()
-
-    @pytest.mark.asyncio
-    async def test_waiting_without_branch_switches_revision_in_db(
-        self, tmp_path: pathlib.Path
-    ) -> None:
-        """Upgrading a branchless waiting series takes the DB-only path.
-
-        A series parked as 'waiting' straight from 'new' has no review
-        branch, so the upgrade advances the tracked revision in the database
-        rather than running the git upgrade workflow.
-        """
-        identifier = 'test-upgrade-waiting-nobranch'
-        change_id = 'upgrade-waiting-nobranch-1'
-        self._seed_with_newer(identifier, change_id, 'waiting')
-
-        app = TrackingApp(identifier)
-        async with app.run_test(size=(120, 30)) as pilot:
-            await settle_tracking_app(app, pilot)
-            app.action_update_revision()
-            await pilot.pause()
-
-            conn = tracking.get_db(identifier)
-            row = conn.execute(
-                'SELECT revision FROM series WHERE change_id = ?', (change_id,)
-            ).fetchone()
-            conn.close()
-            assert row[0] == 2
 
 
 class TestTrackingAbandon:
@@ -1809,19 +1729,26 @@ class TestTrackingAbandon:
             conn.close()
 
     @pytest.mark.asyncio
-    async def test_abandon_with_branch_deletes_branch(self, gitdir: str) -> None:
-        """Abandoning a series with a review branch should delete the branch."""
-        identifier = 'test-abandon-branch'
-        change_id = 'abandon-branch-1'
-        branch_name = create_review_branch(gitdir, change_id, identifier=identifier)
+    @pytest.mark.parametrize('status', ['reviewing', 'waiting', 'snoozed'])
+    async def test_abandon_with_branch_deletes_branch(
+        self, gitdir: str, status: str
+    ) -> None:
+        """Abandoning a series with a review branch deletes the branch and
+        the row, from the parked states (waiting, snoozed) as well as from
+        reviewing."""
+        identifier = f'test-abandon-branch-{status}'
+        change_id = f'abandon-branch-{status}'
+        branch_name = create_review_branch(
+            gitdir, change_id, identifier=identifier, status=status
+        )
         seed_db(
             identifier,
             [
                 {
                     'change_id': change_id,
-                    'subject': '[PATCH] abandon with branch',
-                    'status': 'reviewing',
-                    'message_id': 'abr@ex.com',
+                    'subject': f'[PATCH] abandon from {status}',
+                    'status': status,
+                    'message_id': f'ab-{status}@ex.com',
                 }
             ],
         )
@@ -1834,7 +1761,6 @@ class TestTrackingAbandon:
             await settle_tracking_app(app, pilot)
             await pilot.press('a')
             await pilot.pause()
-            # For reviewing, abandon is in the action list
             assert isinstance(app.screen, ActionScreen)
             await pilot.press('A')
             await pilot.pause()
@@ -2338,7 +2264,8 @@ class TestTrackingMultipleSeries:
 
     @pytest.mark.asyncio
     async def test_mixed_statuses_with_branches(self, gitdir: str) -> None:
-        """App should correctly display a mix of new and reviewing series."""
+        """Actionable series (new, reviewing with a real branch) sort above
+        inactive ones (snoozed), newest-tracked first within a tier."""
         identifier = 'test-mixed'
         change_id_rev = 'mixed-reviewing-1'
         create_review_branch(
@@ -2375,14 +2302,14 @@ class TestTrackingMultipleSeries:
             await settle_tracking_app(app, pilot)
             lv = app.query_one('#tracking-list', ListView)
             items = [c for c in lv.children if isinstance(c, TrackedSeriesItem)]
-            assert len(items) == 3
-
-            statuses = [i.series['status'] for i in items]
-            # Both reviewing and new are actionable (top), snoozed is not (bottom).
-            # Within actionable, sorted by added_at desc (new inserted after reviewing).
-            assert statuses[0] == 'new'
-            assert statuses[1] == 'reviewing'
-            assert statuses[2] == 'snoozed'
+            # Both reviewing and new are actionable (top), snoozed is not
+            # (bottom).  Within actionable, sorted by added_at desc (new was
+            # tracked after reviewing), whatever the sent_at order.
+            assert [(i.series['change_id'], i.series['status']) for i in items] == [
+                ('mixed-new-1', 'new'),
+                ('mixed-reviewing-1', 'reviewing'),
+                ('mixed-snoozed-1', 'snoozed'),
+            ]
 
 
 class TestTrackingSnoozeRemembersChoice:
@@ -2423,22 +2350,10 @@ class TestTrackingSnoozeRemembersChoice:
             await pilot.pause()
             await pilot.pause()
 
-            # Move to the other (non-snoozed) series before snoozing it.
-            # The cursor may still be on the just-snoozed item, so press
-            # down then up to ensure we land on a non-snoozed item.
-            first_cid = (
-                app._selected_series.get('change_id') if app._selected_series else None
-            )
-            if app._selected_series and app._selected_series.get('status') == 'snoozed':
-                await pilot.press('down')
-                await pilot.pause()
-                # If down didn't change, try up
-                if (
-                    app._selected_series
-                    and app._selected_series.get('change_id') == first_cid
-                ):
-                    await pilot.press('up')
-                    await pilot.pause()
+            # The snoozed series left the row, and the cursor stays on it,
+            # so the other series is now selected
+            assert app._selected_series is not None
+            assert app._selected_series['change_id'] == 'mem-1'
 
             await pilot.press('a')
             await pilot.pause()
@@ -2461,40 +2376,49 @@ class TestTrackingSnoozeRemembersChoice:
 class TestLinkRevisionAction:
     """Manually linking a revision: the action and its effect on the list."""
 
-    @pytest.mark.asyncio
-    async def test_link_action_offered_and_dispatches(
-        self, tmp_path: pathlib.Path
-    ) -> None:
-        identifier = 'test-link-action'
-        seed_db(
-            identifier,
-            [
-                {
-                    'change_id': 'link-1',
-                    'subject': '[PATCH] linkable series',
-                    'status': 'new',
-                    'message_id': 'link@ex.com',
-                }
-            ],
-        )
-        app = TrackingApp(identifier)
-        async with app.run_test(size=(120, 30)) as pilot:
-            await settle_tracking_app(app, pilot)
-            await pilot.press('a')
-            await pilot.pause()
-            assert 'link' in _get_action_keys(app)
-            # Selecting it opens the message-id input modal.
-            await pilot.press('l')
-            await pilot.pause()
-            assert isinstance(app.screen, LinkRevisionScreen)
-            await pilot.press('escape')
+    UPGRADABLE = 'v1, v2 (v2 available — upgrade with [a]ction)'
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        'outcome', ['linked', 'cancelled', 'raced-collision', 'no-series']
+        'key, cron_v2, no_series, notices, revisions',
+        [
+            pytest.param(
+                'enter',
+                False,
+                False,
+                [('Linked v2', 'information')],
+                UPGRADABLE,
+                id='linked',
+            ),
+            pytest.param('escape', False, False, [], 'v1', id='cancelled'),
+            # The revision cron recorded is in the DB now, so the list must
+            # show it even though this link added nothing.
+            pytest.param(
+                'enter',
+                True,
+                False,
+                [('Nothing linked: v2 was tracked meanwhile', 'warning')],
+                UPGRADABLE,
+                id='raced-collision',
+            ),
+            pytest.param(
+                'enter',
+                False,
+                True,
+                [('Nothing linked: no message to link in that series', 'warning')],
+                'v1',
+                id='no-series',
+            ),
+        ],
     )
     async def test_link_outcome_shown(
-        self, tmp_path: pathlib.Path, outcome: str
+        self,
+        tmp_path: pathlib.Path,
+        key: str,
+        cron_v2: bool,
+        no_series: bool,
+        notices: List[Tuple[str, str]],
+        revisions: str,
     ) -> None:
         """Linking reports what really happened and shows the result at once.
 
@@ -2537,62 +2461,50 @@ class TestLinkRevisionAction:
         ):
             async with app.run_test(size=(120, 30)) as pilot:
                 await settle_tracking_app(app, pilot)
-                await pilot.press('a', 'l')
+                await pilot.press('a')
                 await pilot.pause()
+                assert 'link' in _get_action_keys(app)
+                await pilot.press('l')
+                await pilot.pause()
+                assert isinstance(app.screen, LinkRevisionScreen)
                 app.screen.query_one('#link-rev-input', Input).value = 'link-v2@ex.com'
                 await pilot.press('enter')
                 await app.workers.wait_for_complete()
                 await pilot.pause()
                 assert isinstance(app.screen, LinkRevisionConfirmScreen)
 
-                if outcome == 'raced-collision':
+                if cron_v2:
                     conn = tracking.get_db(identifier)
                     tracking.add_revision(conn, change_id, 2, 'cron-v2@ex.com')
                     conn.close()
+                seen = len(app._notifications)
                 with contextlib.ExitStack() as stack:
-                    if outcome == 'no-series':
+                    if no_series:
                         stack.enter_context(
                             patch.object(
                                 tracking, '_series_ref_message', return_value=None
                             )
                         )
-                    await pilot.press('escape' if outcome == 'cancelled' else 'enter')
+                    await pilot.press(key)
                     await app.workers.wait_for_complete()
                     await pilot.pause()
 
                 update.assert_not_called()
                 assert app._selected_series is not None
                 assert app._selected_series['change_id'] == change_id
-                messages = [n.message for n in app._notifications]
-                warnings = [
-                    n.message for n in app._notifications if n.severity == 'warning'
-                ]
-                if outcome != 'linked':
-                    assert not any(m.startswith('Linked') for m in messages)
-                if outcome == 'raced-collision':
-                    assert any('v2' in w for w in warnings)
-                    # The revision cron recorded is in the DB now, so the
-                    # list must show it even though this link added nothing.
-                    assert 'v2' in static_text(
-                        app.query_one('#detail-revisions', DetailValue)
-                    )
-                if outcome == 'no-series':
-                    assert warnings
-                if outcome in ('cancelled', 'no-series'):
-                    assert 'v2' not in static_text(
-                        app.query_one('#detail-revisions', DetailValue)
-                    )
-                if outcome != 'linked':
-                    return
-
-                assert 'Linked v2' in messages
-                assert 'v2' in static_text(
-                    app.query_one('#detail-revisions', DetailValue)
+                assert [(n.message, n.severity) for n in app._notifications][
+                    seen:
+                ] == notices
+                assert (
+                    static_text(app.query_one('#detail-revisions', DetailValue))
+                    == revisions
                 )
-                assert any('v1→v2' in row for row in _rendered_rows(app))
+                # Whichever way v2 got into the DB, it is offered at once
+                upgradable = revisions == self.UPGRADABLE
+                assert any('v1→v2' in row for row in _rendered_rows(app)) is upgradable
                 await pilot.press('a')
                 await pilot.pause()
-                assert 'upgrade' in _get_action_keys(app)
+                assert ('upgrade' in _get_action_keys(app)) is upgradable
                 await pilot.press('escape')
 
     @pytest.mark.asyncio
@@ -2847,124 +2759,67 @@ class TestSeriesLifecycle:
         assert trk['series']['status'] == 'waiting'
         assert 'snoozed' not in trk['series']
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('status', ['waiting', 'snoozed'])
-    async def test_abandon_from_parked_states(self, gitdir: str, status: str) -> None:
-        """Abandon works from the parked states too, not just reviewing
-        (which TestTrackingAbandon covers)."""
-        identifier = f'test-lifecycle-abandon-{status}'
-        change_id = f'abandon-{status}'
-        create_review_branch(gitdir, change_id, identifier=identifier, status=status)
-        seed_db(
-            identifier,
-            [
-                {
-                    'change_id': change_id,
-                    'subject': f'[PATCH] abandon from {status}',
-                    'status': status,
-                    'message_id': f'ab-{status}@ex.com',
-                }
-            ],
-        )
-
-        app = TrackingApp(identifier)
-        async with app.run_test(size=(120, 30)) as pilot:
-            await settle_tracking_app(app, pilot)
-            await pilot.press('a')
-            await pilot.pause()
-            await pilot.press('A')  # abandon shortcut
-            await pilot.pause()
-            assert isinstance(app.screen, ConfirmScreen)
-            await pilot.press('y')
-            await pilot.pause()
-
-        conn = tracking.get_db(identifier)
-        cursor = conn.execute(
-            'SELECT change_id FROM series WHERE change_id = ?', (change_id,)
-        )
-        assert cursor.fetchone() is None, 'series should be gone after abandon'
-        conn.close()
-        assert not b4.git_branch_exists(gitdir, f'b4/review/{change_id}')
-
-    def test_record_take_metadata_partial_coverage(self, gitdir: str) -> None:
-        """Cherry-picking a subset of patches → status 'partial' in tracking blob."""
-        identifier = 'test-partial-coverage'
-        change_id = 'partial-cov-1'
-        branch_name = create_review_branch(
-            gitdir, change_id, identifier=identifier, status='reviewing'
-        )
-        # Inject 4-patch tracking data into the blob
-        cover_text, trk = b4.review.load_tracking(gitdir, branch_name)
-        trk['patches'] = [
-            {'subject': f'patch {i}', 'message-id': f'p{i}@ex.com'} for i in range(1, 5)
-        ]
-        b4.review.save_tracking_ref(gitdir, branch_name, cover_text, trk)
-
-        app = TrackingApp.__new__(TrackingApp)
-
-        # Take only patches 1 and 2 (1-based cherry-pick indices)
-        result = app._record_take_metadata(
-            gitdir,
-            branch_name,
-            'master',
-            ['aaa', 'bbb'],
-            cherrypick=[1, 2],
-            accepted=True,
-        )
-
-        assert result == 'partial', f'expected partial, got {result!r}'
-        _, updated = b4.review.load_tracking(gitdir, branch_name)
-        patches = updated.get('patches', [])
-        assert patches[0].get('taken') is not None  # patch 1 taken
-        assert patches[1].get('taken') is not None  # patch 2 taken
-        assert patches[2].get('taken') is None  # patch 3 untaken
-        assert patches[3].get('taken') is None  # patch 4 untaken
-        assert updated['series']['status'] == 'partial'
-
-    def test_record_take_metadata_full_coverage_promotes_accepted(
-        self, gitdir: str
+    @pytest.mark.parametrize(
+        'status, prior_taken, cherrypick, expected',
+        [
+            # Cherry-picking a subset of the patches leaves the series partial
+            pytest.param(
+                'reviewing', [False] * 4, [1, 2], 'partial', id='subset-is-partial'
+            ),
+            # Taking the rest after a partial take promotes it to accepted
+            pytest.param(
+                'partial',
+                [True, True, False],
+                [3],
+                'accepted',
+                id='full-coverage-promotes-accepted',
+            ),
+        ],
+    )
+    def test_record_take_metadata_coverage(
+        self,
+        gitdir: str,
+        status: str,
+        prior_taken: List[bool],
+        cherrypick: List[int],
+        expected: str,
     ) -> None:
-        """Taking remaining patches after a partial take → auto-promotes to 'accepted'."""
-        identifier = 'test-full-coverage'
-        change_id = 'full-cov-1'
+        """The status a take records follows patch coverage: only once every
+        patch carries a taken marker is the series accepted."""
+        change_id = f'coverage-{status}'
         branch_name = create_review_branch(
-            gitdir, change_id, identifier=identifier, status='partial'
+            gitdir, change_id, identifier='test-take-coverage', status=status
         )
-        # Inject 3-patch tracking data with patches 1+2 already taken
         cover_text, trk = b4.review.load_tracking(gitdir, branch_name)
-        trk['patches'] = [
-            {
-                'subject': 'patch 1',
-                'message-id': 'p1@ex.com',
-                'taken': {'commit-id': 'abc'},
-            },
-            {
-                'subject': 'patch 2',
-                'message-id': 'p2@ex.com',
-                'taken': {'commit-id': 'def'},
-            },
-            {'subject': 'patch 3', 'message-id': 'p3@ex.com'},
-        ]
-        trk['series']['status'] = 'partial'
+        trk['patches'] = []
+        for idx, taken in enumerate(prior_taken, start=1):
+            entry: Dict[str, Any] = {
+                'subject': f'patch {idx}',
+                'message-id': f'p{idx}@ex.com',
+            }
+            if taken:
+                entry['taken'] = {'commit-id': f'old{idx}'}
+            trk['patches'].append(entry)
+        trk['series']['status'] = status
         b4.review.save_tracking_ref(gitdir, branch_name, cover_text, trk)
 
         app = TrackingApp.__new__(TrackingApp)
-
-        # Take the remaining patch 3 (completing coverage)
         result = app._record_take_metadata(
             gitdir,
             branch_name,
             'master',
-            ['fff'],
-            cherrypick=[3],
+            [f'new{idx}' for idx in cherrypick],
+            cherrypick=cherrypick,
             accepted=True,
         )
 
-        assert result == 'accepted', f'expected accepted, got {result!r}'
+        assert result == expected
         _, updated = b4.review.load_tracking(gitdir, branch_name)
-        patches = updated.get('patches', [])
-        assert all(p.get('taken') for p in patches), 'all patches should be taken'
-        assert updated['series']['status'] == 'accepted'
+        taken_now = [bool(p.get('taken')) for p in updated.get('patches', [])]
+        assert taken_now == [
+            was or idx in cherrypick for idx, was in enumerate(prior_taken, start=1)
+        ]
+        assert updated['series']['status'] == expected
 
     def test_record_take_metadata_unreadable_tracking(self, gitdir: str) -> None:
         """The patches are applied by the time this runs, so a tracking commit
@@ -3303,53 +3158,67 @@ class TestShazamMergeFlags:
     a single, deduped git-merge flag (config is authoritative).
     """
 
-    def test_unset_config_defaults_to_signoff(self) -> None:
-        # Default shazam-merge-flags is '--signoff'; with the (config-defaulted)
-        # checkbox on, exactly one --signoff is passed.
-        assert _shazam_merge_flags({}, True) == ['--signoff']
-
-    def test_unset_config_checkbox_off_yields_no_signoff(self) -> None:
-        assert _shazam_merge_flags({}, False) == ['--no-signoff']
-
-    def test_config_flags_pass_through_verbatim(self) -> None:
-        # --log/--stat/--gpg-sign survive unchanged; signoff is appended once.
-        assert _shazam_merge_flags(
-            {'shazam-merge-flags': '--gpg-sign --stat --log'}, True
-        ) == ['--gpg-sign', '--stat', '--log', '--signoff']
-
-    def test_config_signoff_is_not_duplicated(self) -> None:
-        # An explicit --signoff in config is deduped against the checkbox flag.
-        assert _shazam_merge_flags({'shazam-merge-flags': '--signoff --log'}, True) == [
-            '--log',
-            '--signoff',
-        ]
-        assert _shazam_merge_flags(
-            {'shazam-merge-flags': '--signoff --log'}, False
-        ) == ['--log', '--no-signoff']
-
-    def test_config_no_signoff_overridden_by_checkbox(self) -> None:
-        assert _shazam_merge_flags(
-            {'shazam-merge-flags': '--no-signoff --log'}, True
-        ) == ['--log', '--signoff']
-        assert _shazam_merge_flags(
-            {'shazam-merge-flags': '--no-signoff --log'}, False
-        ) == ['--log', '--no-signoff']
-
-    def test_strategy_short_flag_is_passed_through(self) -> None:
-        # In `git merge`, -s is --strategy (it takes an argument), NOT a short
-        # form of --signoff. It must survive untouched, else `-s ours` would
-        # lose the -s and leave `ours` as a bogus merge operand.
-        assert _shazam_merge_flags({'shazam-merge-flags': '-s ours'}, True) == [
-            '-s',
-            'ours',
-            '--signoff',
-        ]
-
-    def test_empty_config_still_honors_checkbox(self) -> None:
-        assert _shazam_merge_flags({'shazam-merge-flags': ''}, True) == ['--signoff']
-        assert _shazam_merge_flags({'shazam-merge-flags': ''}, False) == [
-            '--no-signoff'
-        ]
+    @pytest.mark.parametrize(
+        'config, signoff, expected',
+        [
+            # Default shazam-merge-flags is '--signoff'; with the
+            # (config-defaulted) checkbox on, exactly one --signoff is passed.
+            pytest.param({}, True, ['--signoff'], id='unset-on'),
+            pytest.param({}, False, ['--no-signoff'], id='unset-off'),
+            # --log/--stat/--gpg-sign survive unchanged; signoff appended once
+            pytest.param(
+                {'shazam-merge-flags': '--gpg-sign --stat --log'},
+                True,
+                ['--gpg-sign', '--stat', '--log', '--signoff'],
+                id='pass-through',
+            ),
+            # An explicit --signoff in config is deduped against the checkbox
+            pytest.param(
+                {'shazam-merge-flags': '--signoff --log'},
+                True,
+                ['--log', '--signoff'],
+                id='config-signoff-on',
+            ),
+            pytest.param(
+                {'shazam-merge-flags': '--signoff --log'},
+                False,
+                ['--log', '--no-signoff'],
+                id='config-signoff-off',
+            ),
+            pytest.param(
+                {'shazam-merge-flags': '--no-signoff --log'},
+                True,
+                ['--log', '--signoff'],
+                id='config-no-signoff-on',
+            ),
+            pytest.param(
+                {'shazam-merge-flags': '--no-signoff --log'},
+                False,
+                ['--log', '--no-signoff'],
+                id='config-no-signoff-off',
+            ),
+            # In `git merge`, -s is --strategy (it takes an argument), NOT a
+            # short form of --signoff.  It must survive untouched, else
+            # `-s ours` would lose the -s and leave `ours` as a bogus operand.
+            pytest.param(
+                {'shazam-merge-flags': '-s ours'},
+                True,
+                ['-s', 'ours', '--signoff'],
+                id='strategy-short-flag',
+            ),
+            pytest.param(
+                {'shazam-merge-flags': ''}, True, ['--signoff'], id='empty-on'
+            ),
+            pytest.param(
+                {'shazam-merge-flags': ''}, False, ['--no-signoff'], id='empty-off'
+            ),
+        ],
+    )
+    def test_merge_flags(
+        self, config: Dict[str, str], signoff: bool, expected: List[str]
+    ) -> None:
+        """The flags git-merge gets for each config and checkbox state."""
+        assert _shazam_merge_flags(config, signoff) == expected
 
 
 class TestWorktreeForBranch:
@@ -3791,15 +3660,6 @@ class TestDetectInitialBase:
         assert ecode == 0
         return out.strip()
 
-    def test_series_base_prefilled_without_config(self, gitdir: str) -> None:
-        lser = _make_mock_lser()
-        lser.base_commit = self._head_sha(gitdir)
-        short = lser.base_commit[:12]
-        with patch('b4.get_main_config', return_value={}):
-            initial_base, base_hint = _detect_initial_base(lser, gitdir)
-        assert initial_base == short
-        assert base_hint == f'Series base: {short}'
-
     @pytest.mark.parametrize(
         'checked, mismatches, expect_head',
         [
@@ -3840,49 +3700,65 @@ class TestDetectInitialBase:
             assert initial_base == short
             assert base_hint == f'Series base: {short}'
 
-    def test_config_base_overrides_series_base(self, gitdir: str) -> None:
+    @pytest.mark.parametrize(
+        'config_base, series_base, expected_base, expected_hint',
+        [
+            pytest.param(
+                'HEAD',
+                True,
+                'HEAD',
+                'Configured base: HEAD; Series base: {short}',
+                id='config-overrides-series-base',
+            ),
+            pytest.param(
+                'master',
+                False,
+                'master',
+                'Configured base: master',
+                id='config-branch-no-series-base',
+            ),
+            pytest.param(
+                'no-such-ref',
+                True,
+                '{short}',
+                'Configured base no-such-ref not found; Series base: {short}',
+                id='unresolvable-falls-back-to-series-base',
+            ),
+            pytest.param(
+                'no-such-ref',
+                False,
+                'HEAD',
+                'Configured base no-such-ref not found',
+                id='unresolvable-no-series-base',
+            ),
+        ],
+    )
+    def test_configured_base(
+        self,
+        gitdir: str,
+        config_base: str,
+        series_base: bool,
+        expected_base: str,
+        expected_hint: str,
+    ) -> None:
+        """b4.review-apply-base wins when it resolves, and keeps what the
+        auto-detection found in the hint; a base that does not resolve is
+        named in the hint and the auto-detected base is used instead."""
         lser = _make_mock_lser()
-        lser.base_commit = self._head_sha(gitdir)
-        short = lser.base_commit[:12]
-        with patch('b4.get_main_config', return_value={'review-apply-base': 'HEAD'}):
-            initial_base, base_hint = _detect_initial_base(lser, gitdir)
-        assert initial_base == 'HEAD'
-        assert base_hint == f'Configured base: HEAD; Series base: {short}'
-
-    def test_config_base_branch_name_no_series_base(self, gitdir: str) -> None:
-        lser = _make_mock_lser()
-        with (
-            patch('b4.get_main_config', return_value={'review-apply-base': 'master'}),
-            patch.object(b4.LoreSeries, 'find_base', side_effect=IndexError),
-        ):
-            initial_base, base_hint = _detect_initial_base(lser, gitdir)
-        assert initial_base == 'master'
-        assert base_hint == 'Configured base: master'
-
-    def test_config_base_unresolvable_falls_back(self, gitdir: str) -> None:
-        lser = _make_mock_lser()
-        lser.base_commit = self._head_sha(gitdir)
-        short = lser.base_commit[:12]
-        with patch(
-            'b4.get_main_config', return_value={'review-apply-base': 'no-such-ref'}
-        ):
-            initial_base, base_hint = _detect_initial_base(lser, gitdir)
-        assert initial_base == short
-        assert base_hint == (
-            f'Configured base no-such-ref not found; Series base: {short}'
-        )
-
-    def test_config_base_unresolvable_no_series_base(self, gitdir: str) -> None:
-        lser = _make_mock_lser()
+        short = ''
+        if series_base:
+            lser.base_commit = self._head_sha(gitdir)
+            short = lser.base_commit[:12]
         with (
             patch(
-                'b4.get_main_config', return_value={'review-apply-base': 'no-such-ref'}
+                'b4.get_main_config', return_value={'review-apply-base': config_base}
             ),
+            # No guess either, so only the configured and series bases count
             patch.object(b4.LoreSeries, 'find_base', side_effect=IndexError),
         ):
             initial_base, base_hint = _detect_initial_base(lser, gitdir)
-        assert initial_base == 'HEAD'
-        assert base_hint == 'Configured base no-such-ref not found'
+        assert initial_base == expected_base.format(short=short)
+        assert base_hint == expected_hint.format(short=short)
 
     # gitdir: the suggestions read recent take branches from the cwd's
     # repo, which must not be whatever checkout the suite runs from.
@@ -4009,6 +3885,54 @@ def _mock_archive_branch(
     tracking.update_series_status(aconn, cid, 'archived', revision=rev)
     aconn.close()
     return True
+
+
+@contextlib.contextmanager
+def _upgrade_shell(
+    app: TrackingApp, *patchers: Any
+) -> Generator[List[Any], None, None]:
+    """Run an apply step with the shell suspend and its Enter prompt
+    stubbed out, under *patchers*; yields what each patcher entered."""
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(
+            patch.object(app, 'suspend', return_value=contextlib.nullcontext())
+        )
+        stack.enter_context(patch('b4.review_tui._tracking_app._wait_for_enter'))
+        yield [stack.enter_context(p) for p in patchers]
+
+
+def _swap_ok_patchers(identifier: str) -> List[Any]:
+    """Patchers for an upgrade whose apply works and carries nothing over."""
+    return [
+        patch('b4.git_fetch_am_into_repo'),
+        patch(
+            'b4.review.create_review_branch',
+            side_effect=_fake_create_review_branch(identifier),
+        ),
+        patch('b4.review.get_review_branch_patch_ids', return_value=[]),
+        patch(
+            'b4.review.load_tracking',
+            return_value=('', {'series': {}, 'patches': []}),
+        ),
+        patch('b4.review.reanchor_patch_comments'),
+        patch('b4.review.save_tracking_ref'),
+    ]
+
+
+def _select_base(app: TrackingApp, review_branch: str, subject: str = 'subj') -> None:
+    """Pick HEAD in the base dialog of a v1 -> v2 upgrade of *review_branch*."""
+    app._on_update_base_selected(
+        'HEAD',
+        _make_mock_lser(),
+        b'mbox',
+        1,
+        review_branch.removeprefix('b4/review/'),
+        1,
+        2,
+        'v2@ex.com',
+        subject,
+        review_branch,
+    )
 
 
 class TestUpdateRevisionWorkflow:
@@ -4141,7 +4065,6 @@ class TestUpdateRevisionWorkflow:
         assert captured['project'] == identifier
         assert captured['series']['revision'] == 2
         assert captured['series']['is_rethreaded'] is True
-        assert callable(captured['progress_cb'])
         assert statuses == [
             'Fetching patch threads 0/3…',
             'Fetching patch threads 1/3…',
@@ -4297,25 +4220,39 @@ class TestUpdateRevisionWorkflow:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        'failure',
+        'failure, leftover',
         [
-            pytest.param(RuntimeError('apply failed'), id='am-fails'),
+            pytest.param(RuntimeError('apply failed'), False, id='am-fails'),
             pytest.param(
                 b4.AmConflictError('/tmp/fake-wt', 'conflict output'),
+                False,
                 id='conflict-abandoned',
+            ),
+            # The upgrade branch name is derived from the series, so every
+            # attempt at the same upgrade reuses it.  Backing out of the
+            # conflict shell has to take an earlier attempt's leftover with
+            # it, or the next attempt walks into create_review_branch()
+            # refusing the name.
+            pytest.param(
+                b4.AmConflictError('/tmp/fake-wt', 'conflict output'),
+                True,
+                id='conflict-abandoned-clears-leftover',
             ),
         ],
     )
     async def test_failed_apply_preserves_old_branch(
-        self, gitdir: str, failure: Exception
+        self, gitdir: str, failure: Exception, leftover: bool
     ) -> None:
         """When git-am fails, or the user backs out of conflict resolution,
         the old review branch and its DB row stay exactly as they were and
-        no upgrade branch lingers."""
+        no upgrade branch lingers, not even one an earlier attempt left."""
         identifier = 'test-update-fail'
         change_id = 'update-fail-1'
         review_branch = _setup_update_test(gitdir, identifier, change_id)
         upgrade_branch = f'b4/review/_tmp-{change_id}-v2-upgrade'
+        if leftover:
+            ecode, _out = b4.git_run_command(gitdir, ['branch', upgrade_branch])
+            assert ecode == 0
 
         ecode, old_head = b4.git_run_command(gitdir, ['rev-parse', review_branch])
         assert ecode == 0
@@ -4323,25 +4260,13 @@ class TestUpdateRevisionWorkflow:
         app = TrackingApp(identifier)
         async with app.run_test(size=(120, 30)) as pilot:
             await settle_tracking_app(app, pilot)
-            with (
-                patch.object(app, 'suspend', return_value=contextlib.nullcontext()),
+            with _upgrade_shell(
+                app,
                 patch.object(app, 'exit'),
-                patch('b4.review_tui._tracking_app._wait_for_enter'),
                 patch('b4.git_fetch_am_into_repo', side_effect=failure),
                 patch('b4.resolve_am_conflict_in_shell', return_value=False),
             ):
-                app._on_update_base_selected(
-                    'HEAD',
-                    _make_mock_lser(),
-                    b'mbox',
-                    1,
-                    change_id,
-                    1,
-                    2,
-                    'v2@ex.com',
-                    'subj',
-                    review_branch,
-                )
+                _select_base(app, review_branch)
             await pilot.pause()
 
         assert b4.git_branch_exists(gitdir, review_branch)
@@ -4394,35 +4319,12 @@ class TestUpdateRevisionWorkflow:
         app = TrackingApp(identifier)
         async with app.run_test(size=(120, 30)) as pilot:
             await settle_tracking_app(app, pilot)
-            with (
-                patch.object(app, 'suspend', return_value=contextlib.nullcontext()),
-                patch('b4.review_tui._tracking_app._wait_for_enter'),
-                patch('b4.git_fetch_am_into_repo'),
-                patch(
-                    'b4.review.create_review_branch',
-                    side_effect=_fake_create_review_branch(identifier),
-                ),
-                patch('b4.review.get_review_branch_patch_ids', return_value=[]),
-                patch(
-                    'b4.review.load_tracking',
-                    return_value=('', {'series': {}, 'patches': []}),
-                ),
-                patch('b4.review.reanchor_patch_comments'),
-                patch('b4.review.save_tracking_ref'),
+            with _upgrade_shell(
+                app,
+                *_swap_ok_patchers(identifier),
                 patch.object(TrackingApp, '_archive_branch', _mock_archive_branch),
             ):
-                app._on_update_base_selected(
-                    'HEAD',
-                    _make_mock_lser(),
-                    b'mbox',
-                    1,
-                    change_id,
-                    1,
-                    2,
-                    'v2@ex.com',
-                    '[PATCH v2] update test',
-                    review_branch,
-                )
+                _select_base(app, review_branch, '[PATCH v2] update test')
             await pilot.pause()
             # Back to the tracking list, not out to review.
             assert app.is_running
@@ -4478,9 +4380,8 @@ class TestUpdateRevisionWorkflow:
         app = TrackingApp(identifier)
         async with app.run_test(size=(120, 30)) as pilot:
             await pilot.pause()
-            with (
-                patch.object(app, 'suspend', return_value=contextlib.nullcontext()),
-                patch('b4.review_tui._tracking_app._wait_for_enter'),
+            with _upgrade_shell(
+                app,
                 patch('b4.git_fetch_am_into_repo'),
                 patch(
                     'b4.review.create_review_branch',
@@ -4488,23 +4389,12 @@ class TestUpdateRevisionWorkflow:
                 ),
                 patch('b4.review.get_review_branch_patch_ids', side_effect=_patch_ids),
                 patch('b4.review.load_tracking', side_effect=_load),
-                patch('b4.review.reanchor_patch_comments') as reanchor,
+                patch('b4.review.reanchor_patch_comments'),
                 patch('b4.review.save_tracking_ref', side_effect=_save),
                 patch.object(TrackingApp, '_archive_branch', _mock_archive_branch),
-                patch('b4.review_tui._tracking_app.logger') as log,
-            ):
-                app._on_update_base_selected(
-                    'HEAD',
-                    _make_mock_lser(),
-                    b'mbox',
-                    1,
-                    change_id,
-                    1,
-                    2,
-                    'v2@ex.com',
-                    '[PATCH v2] update test',
-                    review_branch,
-                )
+                patch('b4.review_tui._tracking_app.logger'),
+            ) as (*_unused, reanchor, _save_mock, _archive, log):
+                _select_base(app, review_branch, '[PATCH v2] update test')
             await pilot.pause()
 
         assert saved
@@ -4593,8 +4483,6 @@ class TestUpdateRevisionWorkflow:
         ecode, _out = b4.git_run_command(gitdir, ['checkout', '-q', '-b', 'work'])
         assert ecode == 0
 
-        lser = _make_mock_lser()
-
         def _fake_create(topdir: str, branch: str, *args: Any, **kwargs: Any) -> None:
             """Move HEAD onto the new branch, then die the way the real one does."""
             ecode, _o = b4.git_run_command(topdir, ['checkout', '-q', '-b', branch])
@@ -4604,75 +4492,16 @@ class TestUpdateRevisionWorkflow:
         app = TrackingApp(identifier)
         async with app.run_test(size=(120, 30)) as pilot:
             await settle_tracking_app(app, pilot)
-            with (
-                patch.object(app, 'suspend', return_value=contextlib.nullcontext()),
-                patch('b4.review_tui._tracking_app._wait_for_enter'),
+            with _upgrade_shell(
+                app,
                 patch('b4.git_fetch_am_into_repo'),
                 patch('b4.review.create_review_branch', side_effect=_fake_create),
             ):
-                app._on_update_base_selected(
-                    'HEAD',
-                    lser,
-                    b'mbox',
-                    1,
-                    change_id,
-                    1,
-                    2,
-                    'v2@ex.com',
-                    'subj',
-                    review_branch,
-                )
+                _select_base(app, review_branch)
             await pilot.pause()
 
         assert b4.git_get_current_branch(gitdir) == 'work'
         assert not b4.git_branch_exists(gitdir, upgrade_branch)
-        assert b4.git_branch_exists(gitdir, review_branch)
-
-    @pytest.mark.asyncio
-    async def test_abandoned_conflict_clears_a_leftover_branch(
-        self, gitdir: str
-    ) -> None:
-        """The upgrade branch name is derived from the series, so every
-        attempt at the same upgrade reuses it.  Backing out of the conflict
-        shell has to take an earlier attempt's leftover with it, or the next
-        attempt walks into create_review_branch() refusing the name."""
-        identifier = 'test-update-leftover'
-        change_id = 'update-leftover-1'
-        review_branch = _setup_update_test(gitdir, identifier, change_id)
-        upgrade_branch = f'b4/review/_tmp-{change_id}-v2-upgrade'
-
-        # An earlier attempt that ended somewhere without cleanup.
-        ecode, _out = b4.git_run_command(gitdir, ['branch', upgrade_branch])
-        assert ecode == 0
-
-        app = TrackingApp(identifier)
-        async with app.run_test(size=(120, 30)) as pilot:
-            await settle_tracking_app(app, pilot)
-            with (
-                patch.object(app, 'suspend', return_value=contextlib.nullcontext()),
-                patch('b4.review_tui._tracking_app._wait_for_enter'),
-                patch(
-                    'b4.git_fetch_am_into_repo',
-                    side_effect=b4.AmConflictError('/tmp/wt', 'conflict'),
-                ),
-                patch('b4.resolve_am_conflict_in_shell', return_value=False),
-            ):
-                app._on_update_base_selected(
-                    'HEAD',
-                    _make_mock_lser(),
-                    b'mbox',
-                    1,
-                    change_id,
-                    1,
-                    2,
-                    'v2@ex.com',
-                    'subj',
-                    review_branch,
-                )
-            await pilot.pause()
-
-        assert not b4.git_branch_exists(gitdir, upgrade_branch)
-        # Backing out costs the upgrade, never the series being upgraded.
         assert b4.git_branch_exists(gitdir, review_branch)
 
     @pytest.mark.asyncio
@@ -4683,41 +4512,16 @@ class TestUpdateRevisionWorkflow:
         review_branch = _setup_update_test(gitdir, identifier, change_id)
         upgrade_branch = f'b4/review/_tmp-{change_id}-v2-upgrade'
 
-        lser = _make_mock_lser()
-
         app = TrackingApp(identifier)
         async with app.run_test(size=(120, 30)) as pilot:
             await settle_tracking_app(app, pilot)
-            with (
-                patch.object(app, 'suspend', return_value=contextlib.nullcontext()),
+            with _upgrade_shell(
+                app,
                 patch.object(app, 'exit'),
-                patch('b4.review_tui._tracking_app._wait_for_enter'),
-                patch('b4.git_fetch_am_into_repo'),
-                patch(
-                    'b4.review.create_review_branch',
-                    side_effect=_fake_create_review_branch(identifier),
-                ),
-                patch('b4.review.get_review_branch_patch_ids', return_value=[]),
-                patch(
-                    'b4.review.load_tracking',
-                    return_value=('', {'series': {}, 'patches': []}),
-                ),
-                patch('b4.review.reanchor_patch_comments'),
-                patch('b4.review.save_tracking_ref'),
+                *_swap_ok_patchers(identifier),
                 patch.object(TrackingApp, '_archive_branch', return_value=False),
             ):
-                app._on_update_base_selected(
-                    'HEAD',
-                    lser,
-                    b'mbox',
-                    1,
-                    change_id,
-                    1,
-                    2,
-                    'v2@ex.com',
-                    'subj',
-                    review_branch,
-                )
+                _select_base(app, review_branch)
             await pilot.pause()
 
         # Both branches should exist — user can recover manually
@@ -4728,99 +4532,60 @@ class TestUpdateRevisionWorkflow:
 class TestCheckoutFailure:
     """A series that will not apply costs the series, not the session."""
 
-    @staticmethod
-    def _checkout(app: TrackingApp, dies: Any) -> None:
-        """Run _do_checkout with a create_review_branch that raises *dies*."""
-        series = {'change_id': 'checkout-fail', 'revision': 1, 'message_id': 'm@ex.com'}
-        with (
-            patch.object(app, 'suspend', return_value=contextlib.nullcontext()),
-            patch('b4.review_tui._tracking_app._wait_for_enter'),
-            patch('b4.git_fetch_am_into_repo'),
-            patch('b4.review.create_review_branch', side_effect=dies),
-        ):
-            app._do_checkout(_make_mock_lser(revision=1), series, 'HEAD', b'mbox')
-
     @pytest.mark.asyncio
-    async def test_the_exit_a_failed_create_reports_with_is_caught(
-        self, gitdir: str
+    @pytest.mark.parametrize(
+        'conflict, resolved, create_dies, created',
+        [
+            # create_review_branch() exits rather than raising, and
+            # SystemExit is not an Exception, so it used to unwind through
+            # the suspend and out of the key handler -- taking the session
+            # down over one series.
+            pytest.param(False, False, True, True, id='failed-create-exits'),
+            # The branch used to be created a second time from inside the
+            # conflict handler, where the handler beside it cannot reach: an
+            # except block is not covered by its own siblings.  The resolve
+            # leads into the one create, not a second copy of it.
+            pytest.param(True, True, True, True, id='create-after-resolved-conflict'),
+            # Backing out of the conflict shell leaves the series untouched
+            pytest.param(True, False, False, False, id='abandoned-conflict'),
+        ],
+    )
+    async def test_failed_checkout_keeps_the_session(
+        self,
+        gitdir: str,
+        conflict: bool,
+        resolved: bool,
+        create_dies: bool,
+        created: bool,
     ) -> None:
-        """create_review_branch() exits rather than raising, and SystemExit is
-        not an Exception, so it used to unwind through the suspend and out of
-        the key handler -- taking the session down over one series."""
+        """Every way a checkout can fail leaves the app running, and the
+        branch is created at most once, and only when the apply worked."""
         app = TrackingApp('test-checkout-fail')
+        attempts: List[str] = []
+
+        def _create(topdir: str, branch: str, *a: Any, **kw: Any) -> None:
+            attempts.append(branch)
+            if create_dies:
+                raise SystemExit(1)
+
+        fetch_effect = b4.AmConflictError('/tmp/wt', 'conflict') if conflict else None
         async with app.run_test(size=(120, 30)) as pilot:
             await settle_tracking_app(app, pilot)
-            self._checkout(app, SystemExit(1))
-            await pilot.pause()
-            assert app.is_running
-
-    @pytest.mark.asyncio
-    async def test_a_create_after_a_resolved_conflict_is_caught_too(
-        self, gitdir: str
-    ) -> None:
-        """The branch used to be created a second time from inside the
-        conflict handler, where the handler beside it cannot reach: an except
-        block is not covered by its own siblings."""
-        app = TrackingApp('test-checkout-conflict')
-        created: List[str] = []
-
-        def _die(topdir: str, branch: str, *a: Any, **kw: Any) -> None:
-            created.append(branch)
-            raise SystemExit(1)
-
-        async with app.run_test(size=(120, 30)) as pilot:
-            await settle_tracking_app(app, pilot)
-            with (
-                patch.object(app, 'suspend', return_value=contextlib.nullcontext()),
-                patch('b4.review_tui._tracking_app._wait_for_enter'),
-                patch(
-                    'b4.git_fetch_am_into_repo',
-                    side_effect=b4.AmConflictError('/tmp/wt', 'conflict'),
-                ),
-                patch('b4.resolve_am_conflict_in_shell', return_value=True),
-                patch('b4.review.create_review_branch', side_effect=_die),
+            with _upgrade_shell(
+                app,
+                patch('b4.git_fetch_am_into_repo', side_effect=fetch_effect),
+                patch('b4.resolve_am_conflict_in_shell', return_value=resolved),
+                patch('b4.review.create_review_branch', side_effect=_create),
             ):
                 app._do_checkout(
                     _make_mock_lser(revision=1),
-                    {'change_id': 'checkout-conflict', 'revision': 1},
+                    {'change_id': 'checkout-fail', 'revision': 1},
                     'HEAD',
                     b'mbox',
                 )
             await pilot.pause()
             assert app.is_running
-        # The resolve leads into the one create, not a second copy of it.
-        assert created == ['b4/review/checkout-conflict']
-
-    @pytest.mark.asyncio
-    async def test_an_abandoned_conflict_creates_nothing(self, gitdir: str) -> None:
-        """Backing out of the conflict shell leaves the series untouched."""
-        app = TrackingApp('test-checkout-abandon')
-        created: List[str] = []
-
-        async with app.run_test(size=(120, 30)) as pilot:
-            await settle_tracking_app(app, pilot)
-            with (
-                patch.object(app, 'suspend', return_value=contextlib.nullcontext()),
-                patch('b4.review_tui._tracking_app._wait_for_enter'),
-                patch(
-                    'b4.git_fetch_am_into_repo',
-                    side_effect=b4.AmConflictError('/tmp/wt', 'conflict'),
-                ),
-                patch('b4.resolve_am_conflict_in_shell', return_value=False),
-                patch(
-                    'b4.review.create_review_branch',
-                    side_effect=lambda _t, b, *a, **k: created.append(b),
-                ),
-            ):
-                app._do_checkout(
-                    _make_mock_lser(revision=1),
-                    {'change_id': 'checkout-abandon', 'revision': 1},
-                    'HEAD',
-                    b'mbox',
-                )
-            await pilot.pause()
-            assert app.is_running
-        assert not created
+        assert attempts == (['b4/review/checkout-fail'] if created else [])
 
 
 class TestLoadSeriesCaching:
@@ -5050,6 +4815,9 @@ class TestAmTakeWorktree:
 
         ambytes = _canned_am_patch(gitdir, tmp_path, 'takefile.txt')
 
+        # Back to the original cwd before checking: git_run_command reads
+        # the primary worktree via --git-dir, so the checks below depend on
+        # the cwd too.
         olddir = os.getcwd()
         os.chdir(side)
         try:
@@ -5183,35 +4951,57 @@ class TestTakeThankArchiveChain:
         assert chained['status'] == 'accepted'
         assert chained['change_id'] == 'chain-1'
 
-    def test_partial_take_does_not_chain(self) -> None:
-        thanks, notices = self._run_take_final('partial', True)
-        assert not thanks
-        assert any('partially applied' in n for n in notices)
-
-    def test_aborted_take_says_so(self) -> None:
-        """A take that never finished is reported as such, not as a series
-        the maintainer declined to accept."""
-        thanks, notices = self._run_take_final(None, True)
-        assert not thanks
-        assert any('take did not complete' in n for n in notices)
-
-    def test_unaccepted_take_does_not_chain(self) -> None:
-        thanks, notices = self._run_take_final(None, True, accept_series=False)
-        assert not thanks
-        assert any('not marked accepted' in n for n in notices)
-
-    def test_unrecorded_take_says_so(self) -> None:
-        """The patches went in but the tracking data could not be read, so
-        there is no coverage to chain on -- and 'did not complete' would send
-        the maintainer looking for an apply that did happen."""
-        thanks, notices = self._run_take_final('unrecorded', True)
-        assert not thanks
-        assert any('was not recorded' in n for n in notices)
-
-    def test_unchecked_box_never_chains(self) -> None:
-        thanks, notices = self._run_take_final('accepted', False)
-        assert not thanks
-        assert not notices
+    @pytest.mark.parametrize(
+        'take_status, box, accept, notices',
+        [
+            pytest.param(
+                'partial',
+                True,
+                True,
+                ['Thank & archive skipped: series only partially applied'],
+                id='partial',
+            ),
+            # A take that never finished is reported as such, not as a
+            # series the maintainer declined to accept.
+            pytest.param(
+                None,
+                True,
+                True,
+                ['Thank & archive skipped: take did not complete'],
+                id='aborted',
+            ),
+            pytest.param(
+                None,
+                True,
+                False,
+                ['Thank & archive skipped: series not marked accepted'],
+                id='unaccepted',
+            ),
+            # The patches went in but the tracking data could not be read,
+            # so there is no coverage to chain on -- and 'did not complete'
+            # would send the maintainer looking for an apply that did happen.
+            pytest.param(
+                'unrecorded',
+                True,
+                True,
+                ['Thank & archive skipped: the take was not recorded'],
+                id='unrecorded',
+            ),
+            pytest.param('accepted', False, True, [], id='unchecked-box'),
+        ],
+    )
+    def test_take_does_not_chain(
+        self,
+        take_status: Optional[str],
+        box: bool,
+        accept: bool,
+        notices: List[str],
+    ) -> None:
+        """Anything short of a fully accepted take with the box ticked does
+        not chain into the thank flow, and says why when the box was ticked."""
+        thanks, got = self._run_take_final(take_status, box, accept_series=accept)
+        assert thanks == []
+        assert got == notices
 
 
 class TestSendThankMessage:
@@ -5220,11 +5010,11 @@ class TestSendThankMessage:
 
     def _send(
         self, archive_raises: bool, dryrun: bool = False
-    ) -> Tuple[List[Tuple[str, str]], List[List[Any]]]:
+    ) -> Tuple[List[Tuple[str, str]], List[List[Any]], List[str]]:
         """Drive _send_thank_message with a send that succeeds.
 
         Returns (notifications as (message, severity), mark_outgoing_seen
-        calls).
+        calls, change-ids handed to the archive step).
         """
 
         notices: List[Tuple[str, str]] = []
@@ -5263,35 +5053,35 @@ class TestSendThankMessage:
             ),
         ):
             app._send_thank_message(msg, series, archive_after=True)
-        self.archived = archived
-        return notices, seen_calls
+        return notices, seen_calls, archived
 
     def test_marks_the_sent_message_seen(self) -> None:
         """The thank-you is a reply into the series thread, so it comes back
         from the list; recording it at send time keeps the badge dark."""
-        _notices, seen_calls = self._send(archive_raises=False)
+        _notices, seen_calls, _archived = self._send(archive_raises=False)
         assert len(seen_calls) == 1
         assert seen_calls[0][0]['Message-Id'] == '<thanks@example.com>'
 
     def test_failed_archive_is_not_a_send_failure(self) -> None:
         """A broken archive must never read as 'Send failed': that tells the
         maintainer to re-send a note that is already on the list."""
-        notices, _seen = self._send(archive_raises=True)
-        texts = [n for n, _sev in notices]
-        assert 'Thank-you message sent' in texts
-        assert not any('Send failed' in n for n in texts)
-        assert any('No space left on device' in n for n in texts)
+        notices, _seen, _archived = self._send(archive_raises=True)
+        assert notices == [
+            ('Thank-you message sent', 'information'),
+            (
+                'Sent, but recording it failed: [Errno 28] No space left on device',
+                'warning',
+            ),
+        ]
 
     def test_a_dry_run_is_not_recorded_as_thanked(self) -> None:
         """--email-dry-run logs the note and stops there.  Marking the series
         thanked -- and archiving it, which deletes the review branch -- would
         spend a real series on a rehearsal."""
-        notices, seen = self._send(archive_raises=False, dryrun=True)
-        texts = [n for n, _sev in notices]
-        assert any('Dry-run' in n for n in texts)
-        assert not any('Thank-you message sent' in n for n in texts)
-        assert not seen
-        assert not self.archived
+        notices, seen, archived = self._send(archive_raises=False, dryrun=True)
+        assert notices == [('Dry-run: thank-you logged, not sent', 'information')]
+        assert seen == []
+        assert archived == []
 
 
 # ---------------------------------------------------------------------------
@@ -5369,14 +5159,6 @@ class TestMergeConflictResolution:
     adds a new file), the conflicted ``git merge`` is completed in place, so the
     merged-in side stays fully reachable and every added file survives.
     """
-
-    def test_in_progress_detects_and_clears(
-        self, gitdir: str, tmp_path: pathlib.Path
-    ) -> None:
-        wt, _pre = _conflicted_merge_worktree(gitdir, tmp_path)
-        assert _worktree_merge_in_progress(wt) is True
-        b4.git_run_command(wt, ['merge', '--abort'])
-        assert _worktree_merge_in_progress(wt) is False
 
     def test_resolution_keeps_added_file(
         self, gitdir: str, tmp_path: pathlib.Path
@@ -5483,11 +5265,15 @@ class TestWorktreeOpDetection:
     """_worktree_inprogress_op / _worktree_has_unmerged / _abort_worktree_op."""
 
     def test_detects_merge_and_clean(self, gitdir: str, tmp_path: pathlib.Path) -> None:
+        """All three probes see a conflicted merge, and none of them sees
+        anything once it is aborted."""
         wt, _pre = _conflicted_merge_worktree(gitdir, tmp_path)
         assert _worktree_inprogress_op(wt) == 'merge'
+        assert _worktree_merge_in_progress(wt) is True
         assert _worktree_has_unmerged(wt) is True
         b4.git_run_command(wt, ['merge', '--abort'])
         assert _worktree_inprogress_op(wt) is None
+        assert _worktree_merge_in_progress(wt) is False
         assert _worktree_has_unmerged(wt) is False
 
     def test_detects_cherry_pick(self, gitdir: str, tmp_path: pathlib.Path) -> None:
@@ -5554,15 +5340,6 @@ class TestTakeWorktreeRefusesDirtyTarget:
         with patch('b4.review_tui._tracking_app._wait_for_enter'):
             with _take_worktree(gitdir, 'ours') as handle:
                 assert handle is None
-
-    def test_allows_clean_target(self, gitdir: str, tmp_path: pathlib.Path) -> None:
-        b4.git_run_command(gitdir, ['branch', 'target', 'master'])
-        linked = str(tmp_path / 'clean-target')
-        ecode, _ = b4.git_run_command(gitdir, ['worktree', 'add', linked, 'target'])
-        assert ecode == 0
-        with _take_worktree(gitdir, 'target') as handle:
-            assert handle is not None
-            assert not handle.is_temp
 
 
 def _series_mbox_add_and_edit(gitdir: str, tmp_path: pathlib.Path, base: str) -> bytes:
@@ -5696,33 +5473,67 @@ def _one_patch_mbox(gitdir: str) -> bytes:
     return mbox
 
 
-class TestTestApplyNoSigning:
-    """Throwaway test-applies must never gpg-sign their commits.
+def _arm_test_apply_hazard(
+    hazard: str,
+    gitdir: str,
+    monkeypatch: pytest.MonkeyPatch,
+    add_unpopulated_submodule: Callable[..., str],
+) -> None:
+    """Set up a user config that breaks a careless throwaway test-apply."""
+    if hazard == 'gpgsign':
+        _poison_gpg_signing(monkeypatch)
+    else:
+        add_unpopulated_submodule(gitdir)
+        b4.git_set_config(gitdir, 'submodule.recurse', 'true')
 
-    With commit.gpgsign=true and a card-backed key, a signing git-am in a
-    modal worker pops pinentry on the tty the live TUI owns -- the TUI
-    repaints over the prompt and swallows the PIN, hanging the apply.
-    With gpg poisoned to always fail, these pass only if the test-apply
-    disables signing.
-    """
 
-    def test_worktree_test_apply_does_not_sign(
-        self, gitdir: str, monkeypatch: pytest.MonkeyPatch
+TEST_APPLY_HAZARDS = [
+    # With commit.gpgsign=true and a card-backed key, a signing git-am in a
+    # modal worker pops pinentry on the tty the live TUI owns -- the TUI
+    # repaints over the prompt and swallows the PIN, hanging the apply.
+    # With gpg poisoned to always fail, these pass only if the test-apply
+    # disables signing.
+    pytest.param('gpgsign', id='no-signing'),
+    # The scratch worktree is as fresh as any other, so the sparse
+    # ``checkout -f`` hits the missing-submodule-clone fatal and every
+    # probe reports a failure that has nothing to do with the patches.
+    pytest.param('submodule-recurse', id='no-submodule-recurse'),
+]
+
+
+class TestTestApplyHazards:
+    """Throwaway test-applies must survive the user's git config: they
+    must not gpg-sign, and must not recurse into submodules."""
+
+    @pytest.mark.parametrize('hazard', TEST_APPLY_HAZARDS)
+    def test_worktree_test_apply(
+        self,
+        gitdir: str,
+        monkeypatch: pytest.MonkeyPatch,
+        add_unpopulated_submodule: Callable[..., str],
+        hazard: str,
     ) -> None:
         """The shared helper behind every modal's test apply."""
+        # Fixtures commit normally, so build the patch before arming
         ambytes = _one_patch_mbox(gitdir)
-        _poison_gpg_signing(monkeypatch)
+        _arm_test_apply_hazard(hazard, gitdir, monkeypatch, add_unpopulated_submodule)
         ok, detail = _test_apply_in_worktree(ambytes, 'master')
-        assert ok, f'test-apply tried to sign: {detail}'
+        assert ok, f'test-apply broke under {hazard}: {detail}'
 
-    def test_take_confirm_test_apply_does_not_sign(
-        self, gitdir: str, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize('hazard', TEST_APPLY_HAZARDS)
+    def test_take_confirm_test_apply(
+        self,
+        gitdir: str,
+        monkeypatch: pytest.MonkeyPatch,
+        add_unpopulated_submodule: Callable[..., str],
+        hazard: str,
     ) -> None:
-        branch = create_review_branch(gitdir, 'sign-take', with_patch=True)
-        _poison_gpg_signing(monkeypatch)
+        """The take confirm dialog's own test apply."""
+        branch = create_review_branch(gitdir, f'take-{hazard}', with_patch=True)
+        _arm_test_apply_hazard(hazard, gitdir, monkeypatch, add_unpopulated_submodule)
         screen = TakeConfirmScreen('linear', 'master', branch)
         ok, detail = screen._test_take()
-        assert ok, f'take test-apply tried to sign: {detail}'
+        assert ok, f'take test-apply broke under {hazard}: {detail}'
 
 
 class TestTakeMergeBase:
@@ -5863,97 +5674,67 @@ class TestTakeMergeUsesPinnedBase:
         assert out.strip() == pinned
 
 
-class TestTestApplySubmoduleRecurse:
-    """The same test-applies must survive the user's submodule.recurse.
+def _fake_tracking_app(
+    gitdir: str, review_branch: str, reviews: bool, checkout: bool
+) -> type:
+    """A TrackingApp stand-in for run_tracking_tui().
 
-    Their scratch worktree is as fresh as any other, so the sparse
-    ``checkout -f`` hits the same missing-submodule-clone fatal and every
-    probe reports a failure that has nothing to do with the patches.
+    Its first run optionally checks out *review_branch* (as an upgrade or
+    a review would), then either quits or asks to review that branch.
+    Every later run quits, so the entry loop ends.
     """
+    runs = {'n': 0}
 
-    def test_worktree_test_apply_ignores_submodule_recurse(
-        self, gitdir: str, add_unpopulated_submodule: Callable[..., str]
-    ) -> None:
-        """The shared helper behind every modal's test apply."""
-        ambytes = _one_patch_mbox(gitdir)
-        add_unpopulated_submodule(gitdir)
-        b4.git_set_config(gitdir, 'submodule.recurse', 'true')
-        ok, detail = _test_apply_in_worktree(ambytes, 'master')
-        assert ok, f'test-apply recursed: {detail}'
+    class _FakeTrackingApp:
+        PATCHWORK_SENTINEL = TrackingApp.PATCHWORK_SENTINEL
+        details_shown = True
 
-    def test_take_confirm_test_apply_ignores_submodule_recurse(
-        self, gitdir: str, add_unpopulated_submodule: Callable[..., str]
-    ) -> None:
-        branch = create_review_branch(gitdir, 'recurse-take', with_patch=True)
-        add_unpopulated_submodule(gitdir)
-        b4.git_set_config(gitdir, 'submodule.recurse', 'true')
-        screen = TakeConfirmScreen('linear', 'master', branch)
-        ok, detail = screen._test_take()
-        assert ok, f'take test-apply recursed: {detail}'
+        def __init__(
+            self, identifier: str, original_branch: Optional[str], **kw: Any
+        ) -> None:
+            pass
+
+        def run(self, mouse: bool = True) -> Optional[str]:
+            runs['n'] += 1
+            if runs['n'] > 1:
+                return None
+            if checkout:
+                b4.git_run_command(gitdir, ['checkout', '-q', '-b', review_branch])
+            return review_branch if reviews else None
+
+    return _FakeTrackingApp
 
 
 class TestTrackingEntryBranchRestore:
     """run_tracking_tui() puts the worktree back on the way out."""
 
-    def test_quitting_after_an_upgrade_restores_the_branch(self, gitdir: str) -> None:
+    @pytest.mark.parametrize('detached', [False, True], ids=['branch', 'detached'])
+    def test_quitting_after_an_upgrade_restores_head(
+        self, gitdir: str, detached: bool
+    ) -> None:
         """The tracking list has actions of its own that move HEAD.
 
         Upgrading a series to a newer revision checks out an upgrade branch
         and renames it onto the review branch.  Quitting from the list then
         went straight out of the loop, past a restore that only ran after a
-        review pass, and left the worktree on the review branch.
+        review pass, and left the worktree on the review branch.  A session
+        that started detached has a commit to go back to, and putting the
+        user on a branch instead is not restoring anything.
         """
-        ecode, _out = b4.git_run_command(gitdir, ['checkout', '-q', '-b', 'work'])
-        assert ecode == 0
-        review_branch = 'b4/review/entry-restore-1'
-
-        class _MovesHeadThenQuits:
-            PATCHWORK_SENTINEL = TrackingApp.PATCHWORK_SENTINEL
-            details_shown = True
-
-            def __init__(
-                self, identifier: str, original_branch: Optional[str], **kw: Any
-            ) -> None:
-                pass
-
-            def run(self, mouse: bool = True) -> Optional[str]:
-                b4.git_run_command(gitdir, ['checkout', '-q', '-b', review_branch])
-                return None
-
-        with patch.object(_entry, 'TrackingApp', _MovesHeadThenQuits):
-            _entry.run_tracking_tui('test-entry-restore')
-
-        assert b4.git_get_current_branch(gitdir) == 'work'
-
-    def test_quitting_after_an_upgrade_restores_a_detached_head(
-        self, gitdir: str
-    ) -> None:
-        """A session that started detached has a commit to go back to, and
-        putting the user on a branch instead is not restoring anything."""
         ecode, out = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
         assert ecode == 0
         start_sha = out.strip()
-        ecode, _out = b4.git_run_command(gitdir, ['checkout', '-q', '--detach'])
+        start = ['--detach'] if detached else ['-b', 'work']
+        ecode, _out = b4.git_run_command(gitdir, ['checkout', '-q', *start])
         assert ecode == 0
-        review_branch = 'b4/review/entry-restore-detached'
+        fake = _fake_tracking_app(
+            gitdir, 'b4/review/entry-restore-1', reviews=False, checkout=True
+        )
 
-        class _MovesHeadThenQuits:
-            PATCHWORK_SENTINEL = TrackingApp.PATCHWORK_SENTINEL
-            details_shown = True
+        with patch.object(_entry, 'TrackingApp', fake):
+            _entry.run_tracking_tui('test-entry-restore')
 
-            def __init__(
-                self, identifier: str, original_branch: Optional[str], **kw: Any
-            ) -> None:
-                pass
-
-            def run(self, mouse: bool = True) -> Optional[str]:
-                b4.git_run_command(gitdir, ['checkout', '-q', '-b', review_branch])
-                return None
-
-        with patch.object(_entry, 'TrackingApp', _MovesHeadThenQuits):
-            _entry.run_tracking_tui('test-entry-restore-detached')
-
-        assert b4.git_get_current_branch(gitdir) is None
+        assert b4.git_get_current_branch(gitdir) == (None if detached else 'work')
         ecode, out = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
         assert ecode == 0
         assert out.strip() == start_sha
@@ -5967,27 +5748,12 @@ class TestTrackingEntryBranchRestore:
         branch restore with it."""
         ecode, _out = b4.git_run_command(gitdir, ['checkout', '-q', '-b', 'work'])
         assert ecode == 0
-        review_branch = 'b4/review/entry-syncfail-1'
-        runs = {'n': 0}
-
-        class _ReviewsThenQuits:
-            PATCHWORK_SENTINEL = TrackingApp.PATCHWORK_SENTINEL
-            details_shown = True
-
-            def __init__(
-                self, identifier: str, original_branch: Optional[str], **kw: Any
-            ) -> None:
-                pass
-
-            def run(self, mouse: bool = True) -> Optional[str]:
-                runs['n'] += 1
-                if runs['n'] > 1:
-                    return None
-                b4.git_run_command(gitdir, ['checkout', '-q', '-b', review_branch])
-                return review_branch
+        fake = _fake_tracking_app(
+            gitdir, 'b4/review/entry-syncfail-1', reviews=True, checkout=True
+        )
 
         with (
-            patch.object(_entry, 'TrackingApp', _ReviewsThenQuits),
+            patch.object(_entry, 'TrackingApp', fake),
             patch.object(_entry, 'ReviewApp'),
             patch.object(
                 b4.review,
@@ -6047,34 +5813,21 @@ class TestTrackingEntryBranchRestore:
         open for the rest of the session."""
         ecode, _out = b4.git_run_command(gitdir, ['checkout', '-q', '-b', 'work'])
         assert ecode == 0
-        review_branch = 'b4/review/entry-dbclose-1'
-        runs = {'n': 0}
         closed: List[bool] = []
 
         class _Conn:
             def close(self) -> None:
                 closed.append(True)
 
-        class _ReviewsThenQuits:
-            PATCHWORK_SENTINEL = TrackingApp.PATCHWORK_SENTINEL
-            details_shown = True
-
-            def __init__(
-                self, identifier: str, original_branch: Optional[str], **kw: Any
-            ) -> None:
-                pass
-
-            def run(self, mouse: bool = True) -> Optional[str]:
-                runs['n'] += 1
-                if runs['n'] > 1:
-                    return None
-                return review_branch
+        fake = _fake_tracking_app(
+            gitdir, 'b4/review/entry-dbclose-1', reviews=True, checkout=False
+        )
 
         def _boom(*args: Any, **kwargs: Any) -> None:
             raise sqlite3.OperationalError('database is locked')
 
         with (
-            patch.object(_entry, 'TrackingApp', _ReviewsThenQuits),
+            patch.object(_entry, 'TrackingApp', fake),
             patch.object(_entry, 'ReviewApp'),
             patch.object(
                 b4.review,
@@ -6124,11 +5877,9 @@ class TestBadCharsGuard:
     ) -> None:
         """The dialog spells out what was found.  'y' proceeds; Enter must
         not be a way to accidentally accept hidden characters."""
-        identifier = 'test-badchars-modal'
-        seed_db(identifier, [])
-        app = TrackingApp(identifier)
+        # The dialog needs no tracking data, so any app can host it
+        app: App[None] = App()
         async with app.run_test(size=(120, 30)) as pilot:
-            await settle_tracking_app(app, pilot)
             result: List[Any] = []
             app.push_screen(BadCharsScreen(self._make_error()), callback=result.append)
             await pilot.pause()
@@ -6255,78 +6006,82 @@ class TestBadCharsGuard:
             assert get_am_ready.call_args.kwargs['allowbadchars'] is True
 
 
-class TestMsgsCell:
-    """Unit tests for the Msgs column split (total / unseen badge / accent)."""
+@pytest.mark.parametrize(
+    'series, expected',
+    [
+        pytest.param({}, ('-', '', False), id='no-count-yet'),
+        pytest.param({'message_count': 0}, ('0', '', False), id='empty-thread'),
+        pytest.param(
+            {'message_count': 21, 'seen_message_count': 21},
+            ('21', '', False),
+            id='all-seen',
+        ),
+        # Nothing seen yet: accent the total instead of repeating it
+        pytest.param(
+            {'message_count': 6, 'seen_message_count': 0},
+            ('6', '', True),
+            id='all-unseen-accents-total',
+        ),
+        pytest.param(
+            {'message_count': 71, 'seen_message_count': 58},
+            ('71', '(13)', False),
+            id='mixed-gets-badge',
+        ),
+        # A stale seen count must not produce a negative badge
+        pytest.param(
+            {'message_count': 4, 'seen_message_count': 9},
+            ('4', '', False),
+            id='seen-ahead-of-total',
+        ),
+    ],
+)
+def test_msgs_cell(series: Dict[str, Any], expected: Tuple[str, str, bool]) -> None:
+    """The Msgs column splits into total, unseen badge and accent flag."""
+    assert _tracking_app.msgs_cell(series) == expected
 
-    def test_no_count_yet(self) -> None:
-        assert _tracking_app.msgs_cell({}) == ('-', '', False)
 
-    def test_empty_thread(self) -> None:
-        assert _tracking_app.msgs_cell({'message_count': 0}) == ('0', '', False)
-
-    def test_all_seen(self) -> None:
-        series = {'message_count': 21, 'seen_message_count': 21}
-        assert _tracking_app.msgs_cell(series) == ('21', '', False)
-
-    def test_all_unseen_accents_the_total(self) -> None:
-        """Nothing seen yet: accent the total instead of repeating it."""
-        series = {'message_count': 6, 'seen_message_count': 0}
-        assert _tracking_app.msgs_cell(series) == ('6', '', True)
-
-    def test_mixed_gets_a_badge(self) -> None:
-        series = {'message_count': 71, 'seen_message_count': 58}
-        assert _tracking_app.msgs_cell(series) == ('71', '(13)', False)
-
-    def test_seen_count_ahead_of_total(self) -> None:
-        """A stale seen count must not produce a negative badge."""
-        series = {'message_count': 4, 'seen_message_count': 9}
-        assert _tracking_app.msgs_cell(series) == ('4', '', False)
-
-
-class TestMsgsWidths:
+@pytest.mark.parametrize(
+    'counts, expected',
+    [
+        pytest.param([], (4, 0), id='empty-list'),
+        pytest.param([(3, 3)], (len('Msgs'), 0), id='minimum-is-header'),
+        # Lorenzo's 71(13) must reserve room for a two-digit badge
+        pytest.param([(43, 42), (71, 58), (1, 1)], (4, 4), id='widest-badge-wins'),
+        pytest.param([(1234, 1234)], (4, 0), id='four-digit-thread'),
+        pytest.param([(1234, 1234), (12345, 12345)], (5, 0), id='five-digit-thread'),
+    ],
+)
+def test_msgs_widths(counts: List[Tuple[int, int]], expected: Tuple[int, int]) -> None:
     """The Msgs column is sized from the whole visible list, not per row."""
-
-    def test_minimum_is_the_header_width(self) -> None:
-        series = [{'message_count': 3, 'seen_message_count': 3}]
-        assert _tracking_app.msgs_widths(series) == (len('Msgs'), 0)
-
-    def test_widest_badge_wins(self) -> None:
-        """Lorenzo's 71(13) must reserve room for a two-digit badge."""
-        series = [
-            {'message_count': 43, 'seen_message_count': 42},  # (1)
-            {'message_count': 71, 'seen_message_count': 58},  # (13)
-            {'message_count': 1, 'seen_message_count': 1},
-        ]
-        assert _tracking_app.msgs_widths(series) == (4, 4)
-
-    def test_four_digit_thread(self) -> None:
-        series = [{'message_count': 1234, 'seen_message_count': 1234}]
-        assert _tracking_app.msgs_widths(series) == (4, 0)
-        series.append({'message_count': 12345, 'seen_message_count': 12345})
-        assert _tracking_app.msgs_widths(series) == (5, 0)
-
-    def test_empty_list(self) -> None:
-        assert _tracking_app.msgs_widths([]) == (4, 0)
+    series = [{'message_count': t, 'seen_message_count': s} for t, s in counts]
+    assert _tracking_app.msgs_widths(series) == expected
 
 
-class TestVersionToken:
+@pytest.mark.parametrize(
+    'series, expected',
+    [
+        pytest.param({'revision': 3}, ('v3', False), id='plain'),
+        pytest.param(
+            {'revision': 3, 'newest_revision': 6, 'has_newer': True},
+            ('v3→v6', True),
+            id='upgrade-available',
+        ),
+        # A stale has_newer with no newer revision stays plain
+        pytest.param(
+            {'revision': 6, 'newest_revision': 6, 'has_newer': True},
+            ('v6', False),
+            id='newest-not-newer',
+        ),
+        pytest.param(
+            {'revision': 2, 'newest_revision': 5},
+            ('v2', False),
+            id='newest-without-has-newer',
+        ),
+    ],
+)
+def test_version_token(series: Dict[str, Any], expected: Tuple[str, bool]) -> None:
     """The subject-prefix version token doubles as the upgrade indicator."""
-
-    def test_plain_version(self) -> None:
-        assert _tracking_app.version_token({'revision': 3}) == ('v3', False)
-
-    def test_upgrade_available(self) -> None:
-        series = {'revision': 3, 'newest_revision': 6, 'has_newer': True}
-        assert _tracking_app.version_token(series) == ('v3→v6', True)
-
-    def test_newest_not_actually_newer(self) -> None:
-        """A stale has_newer with no newer revision stays plain."""
-        series = {'revision': 6, 'newest_revision': 6, 'has_newer': True}
-        assert _tracking_app.version_token(series) == ('v6', False)
-
-    def test_newest_without_has_newer(self) -> None:
-        series = {'revision': 2, 'newest_revision': 5}
-        assert _tracking_app.version_token(series) == ('v2', False)
+    assert _tracking_app.version_token(series) == expected
 
 
 def _rendered_rows(app: TrackingApp) -> List[str]:
@@ -6441,7 +6196,6 @@ class TestListAlignment:
 
         upgradable = next(r for r in rows[1:] if 'PCI' in r)
         plain = next(r for r in rows[1:] if 'docs:' in r)
-        assert '[v1→3,00/18]' not in upgradable
         assert '[v1→v3,00/18]' in upgradable
         # No stray '↑' suffix left in the status column
         assert '↑' not in upgradable
@@ -6504,78 +6258,72 @@ class TestListAlignment:
         assert dimmed == ['(until tag v99.0-never) ']
 
 
-class TestAttestationPasses:
+@pytest.mark.parametrize(
+    'att, passes',
+    [
+        pytest.param(None, False, id='none'),
+        pytest.param('', False, id='empty'),
+        pytest.param('pending', False, id='pending'),
+        pytest.param('none', False, id='sentinel-none'),
+        pytest.param('signed:DKIM/kernel.org', True, id='single-signed'),
+        pytest.param(
+            'signed:openpgp/ljs@kernel.org;signed:DKIM/kernel.org',
+            True,
+            id='all-signed',
+        ),
+        # Lorenzo's case: unimportable PGP key, but DKIM verifies fine
+        pytest.param(
+            'nokey:openpgp/ljs@kernel.org;signed:DKIM/kernel.org',
+            True,
+            id='nokey-alongside-signed',
+        ),
+        # Nothing could be checked, so nothing is claimed
+        pytest.param('nokey:openpgp/ljs@kernel.org', False, id='nokey-only'),
+        # A real failure is not excused by a passing sibling
+        pytest.param(
+            'badsig:openpgp/ljs@kernel.org;signed:DKIM/kernel.org',
+            False,
+            id='badsig-withholds',
+        ),
+        pytest.param(
+            'nokey:openpgp/ljs@kernel.org;badsig:DKIM/kernel.org',
+            False,
+            id='badsig-alongside-nokey',
+        ),
+        pytest.param(
+            'weird:openpgp/ljs@kernel.org;signed:DKIM/kernel.org',
+            False,
+            id='unknown-status-withholds',
+        ),
+        # A key that signed other series counts like a keyring key
+        pytest.param('tofu:ed25519/a@example.org', True, id='tofu'),
+        # A key seen for the first time proves nothing yet
+        pytest.param('tofu-new:ed25519/a@example.org', False, id='tofu-new-alone'),
+        pytest.param(
+            'tofu-new:ed25519/a@example.org;signed:DKIM/example.org',
+            True,
+            id='tofu-new-is-neutral',
+        ),
+        pytest.param(
+            'tofu-changed:ed25519/a@example.org;signed:DKIM/example.org',
+            False,
+            id='tofu-changed',
+        ),
+        pytest.param(
+            'tofu-retired:ed25519/a@example.org;signed:DKIM/example.org',
+            False,
+            id='tofu-retired',
+        ),
+        pytest.param(
+            'tofu-rejected:ed25519/a@example.org;signed:DKIM/example.org',
+            False,
+            id='tofu-rejected',
+        ),
+    ],
+)
+def test_attestation_passes(att: Optional[str], passes: bool) -> None:
     """The A column ignores unverifiable attestations, not failing ones."""
-
-    def test_no_attestation(self) -> None:
-        assert _tracking_app.attestation_passes(None) is False
-        assert _tracking_app.attestation_passes('') is False
-
-    def test_sentinels(self) -> None:
-        assert _tracking_app.attestation_passes('pending') is False
-        assert _tracking_app.attestation_passes('none') is False
-
-    def test_single_signed(self) -> None:
-        assert _tracking_app.attestation_passes('signed:DKIM/kernel.org') is True
-
-    def test_all_signed(self) -> None:
-        att = 'signed:openpgp/ljs@kernel.org;signed:DKIM/kernel.org'
-        assert _tracking_app.attestation_passes(att) is True
-
-    def test_nokey_alongside_signed(self) -> None:
-        """Lorenzo's case: unimportable PGP key, but DKIM verifies fine."""
-        att = 'nokey:openpgp/ljs@kernel.org;signed:DKIM/kernel.org'
-        assert _tracking_app.attestation_passes(att) is True
-
-    def test_nokey_only(self) -> None:
-        """Nothing could be checked, so nothing is claimed."""
-        att = 'nokey:openpgp/ljs@kernel.org'
-        assert _tracking_app.attestation_passes(att) is False
-
-    def test_badsig_withholds_the_mark(self) -> None:
-        """A real failure is not excused by a passing sibling."""
-        att = 'badsig:openpgp/ljs@kernel.org;signed:DKIM/kernel.org'
-        assert _tracking_app.attestation_passes(att) is False
-
-    def test_badsig_alongside_nokey(self) -> None:
-        att = 'nokey:openpgp/ljs@kernel.org;badsig:DKIM/kernel.org'
-        assert _tracking_app.attestation_passes(att) is False
-
-    def test_unknown_status_withholds_the_mark(self) -> None:
-        att = 'weird:openpgp/ljs@kernel.org;signed:DKIM/kernel.org'
-        assert _tracking_app.attestation_passes(att) is False
-
-    @pytest.mark.parametrize(
-        'att,passes',
-        [
-            # A key that signed other series counts like a keyring key
-            pytest.param('tofu:ed25519/a@example.org', True, id='tofu'),
-            # A key seen for the first time proves nothing yet
-            pytest.param('tofu-new:ed25519/a@example.org', False, id='new-alone'),
-            pytest.param(
-                'tofu-new:ed25519/a@example.org;signed:DKIM/example.org',
-                True,
-                id='new-is-neutral',
-            ),
-            pytest.param(
-                'tofu-changed:ed25519/a@example.org;signed:DKIM/example.org',
-                False,
-                id='changed',
-            ),
-            pytest.param(
-                'tofu-retired:ed25519/a@example.org;signed:DKIM/example.org',
-                False,
-                id='retired',
-            ),
-            pytest.param(
-                'tofu-rejected:ed25519/a@example.org;signed:DKIM/example.org',
-                False,
-                id='rejected',
-            ),
-        ],
-    )
-    def test_tofu_statuses(self, att: str, passes: bool) -> None:
-        assert _tracking_app.attestation_passes(att) is passes
+    assert _tracking_app.attestation_passes(att) is passes
 
 
 class TestTofuHelpers:
@@ -6744,8 +6492,11 @@ class TestAttestationColumnRendering:
         async with app.run_test(size=(120, 30)) as pilot:
             await settle_tracking_app(app, pilot)
             lv = app.query_one('#tracking-list', ListView)
+            header = str(static_text(app.query_one('#tracking-header', Static)))
+            # The A column is the first capital A, right after Submitter
+            column = header.index('A')
             marks = {
-                item.series['change_id']: item.render_label().plain[20]
+                item.series['change_id']: item.render_label().plain[column]
                 for item in lv.children
                 if isinstance(item, TrackedSeriesItem)
             }
