@@ -270,7 +270,7 @@ def _run_builtin_checkpatch(msg: EmailMessage, topdir: str) -> List[Dict[str, st
         else:
             # Continuation line — append to previous finding
             if findings:
-                findings[-1]['description'] += ' ' + line
+                findings[-1]['description'] += ' ' + line.strip()
             else:
                 findings.append({'status': 'pass', 'description': line})
             continue

@@ -229,12 +229,13 @@ class TestBuiltinCheckpatch:
         assert results[0]['summary'] == summary
 
     def test_continuation_lines(self) -> None:
-        """A line without a severity tag belongs to the finding above it."""
+        """A line without a severity tag belongs to the finding above it,
+        joined as one sentence: its indentation is layout, not content."""
         output = 'WARNING: first part\n  continuation of warning\n'
         results = self._run(output)
         findings = json.loads(results[0]['details'])
         assert [f['description'] for f in findings] == [
-            'WARNING: first part   continuation of warning'
+            'WARNING: first part continuation of warning'
         ]
 
     def test_not_executable(self) -> None:
