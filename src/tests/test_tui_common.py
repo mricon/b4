@@ -86,6 +86,9 @@ class TestLimitSubstringMatcher:
     """Tests for the dict-field substring matcher factory."""
 
     def test_any_of_fields(self) -> None:
+        """Any listed field may hold the needle.  The field values are
+        lowercased to meet the needle matches_limit() has lowercased:
+        'author' only matches 'Alice Author' that way."""
         match = limit_substring_matcher('subject', 'author')
         assert match(ITEM, 'frobnication') is True
         assert match(ITEM, 'author') is True
@@ -96,12 +99,6 @@ class TestLimitSubstringMatcher:
         assert match(ITEM, 'anything') is False
         # ...but the empty needle is a substring of the empty string.
         assert match(ITEM, '') is True
-
-    def test_field_values_matched_case_insensitively(self) -> None:
-        match = limit_substring_matcher('author')
-        # matches_limit lowercases the needle; the matcher must lowercase
-        # the field value to meet it.
-        assert match(ITEM, 'alice') is True
 
 
 # ---------------------------------------------------------------------------
