@@ -419,15 +419,39 @@ def test_dryrun_does_not_connect_to_smtp(
     assert res['result'] == 'success', res
 
 
-def test_client_bcc_is_off_unless_enabled(endpoint: Endpoint, dev_key: Key) -> None:
-    """Bcc recipients are not in the public archive, which is what makes
-    relay abuse visible, so the operator has to turn them on."""
+@pytest.mark.parametrize(
+    'extra,bcc,message',
+    [
+        # Bcc recipients are not in the public archive, which is what makes
+        # relay abuse visible, so the operator has to turn them on
+        pytest.param(
+            '',
+            ['bob@example.com'],
+            'BCC recipients are not accepted by this endpoint',
+            id='off-unless-enabled',
+        ),
+        pytest.param(
+            'max-client-bcc = 1',
+            ['a@example.com', 'b@example.com'],
+            'Too many BCC recipients (max: 1)',
+            id='over-the-limit',
+        ),
+    ],
+)
+def test_client_bcc_refused(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_key: Key,
+    extra: str,
+    bcc: List[str],
+    message: str,
+) -> None:
+    """A Bcc list the operator did not allow refuses the whole submission,
+    so nothing goes out at all."""
+    endpoint = Endpoint(tmp_path, monkeypatch, tmp_path / 'auth.sqlite3', extra=extra)
     endpoint.add_verified_key(dev_key)
-    res = endpoint.post(
-        action='receive', messages=[patch_message(dev_key)], bcc=['bob@example.com']
-    )
-    assert res['result'] == 'error'
-    assert 'not accepted' in res['message']
+    res = endpoint.post(action='receive', messages=[patch_message(dev_key)], bcc=bcc)
+    assert res == {'result': 'error', 'message': message}
     assert endpoint.mailed == []
 
 
@@ -482,23 +506,6 @@ def test_reflect_ignores_client_bcc(
     recipients, _sent = endpoint.mailed[-1]
     assert list(recipients) == [IDENTITY]
     assert 'Bcc for' not in caplog.text
-
-
-def test_client_bcc_limit(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, dev_key: Key
-) -> None:
-    endpoint = Endpoint(
-        tmp_path, monkeypatch, tmp_path / 'auth.sqlite3', extra='max-client-bcc = 1'
-    )
-    endpoint.add_verified_key(dev_key)
-    res = endpoint.post(
-        action='receive',
-        messages=[patch_message(dev_key)],
-        bcc=['a@example.com', 'b@example.com'],
-    )
-    assert res['result'] == 'error'
-    assert 'Too many BCC recipients (max: 1)' in res['message']
-    assert endpoint.mailed == []
 
 
 @pytest.mark.parametrize('extra', ['', 'max-client-bcc = 2'])
