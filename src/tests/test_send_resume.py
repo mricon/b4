@@ -384,18 +384,28 @@ def run_send(*args: str, no_interactive: bool = False) -> None:
     b4.ez.cmd_send(parsed)
 
 
-@pytest.fixture(params=['branch-description', 'commit', 'tip-commit'])
+# Tests that read, change or reroll the cover letter or the branch run once
+# per cover strategy, because each strategy stores them somewhere else.
+# Tests about SMTP outcomes, prompts and option checks never touch them, so
+# they use the default strategy only.
+ALL_COVER_STRATEGIES = pytest.mark.parametrize(
+    'send_repo', ['branch-description', 'commit', 'tip-commit'], indirect=True
+)
+
+
+@pytest.fixture
 def send_repo(
     gitdir: str, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> Path:
+    strategy = getattr(request, 'param', 'commit')
     b4.MAIN_CONFIG.update(
         {
-            'prep-cover-strategy': request.param,
+            'prep-cover-strategy': strategy,
             'prep-pre-flight-checks': 'disable-all',
         }
     )
     prep_args = ['--no-stdin', 'prep', '-n', 'smtp-resume']
-    if request.param == 'tip-commit':
+    if strategy == 'tip-commit':
         base = b4.git_get_current_branch()
         assert base is not None
         prep_args = ['--no-stdin', 'prep', '-e', base]
@@ -406,7 +416,7 @@ def send_repo(
         Path(gitdir, f'send-{n}.txt').write_text(f'Change {n}\n')
         assert b4.git_run_command(None, ['add', f'send-{n}.txt'])[0] == 0
         assert b4.git_run_command(None, ['commit', '-m', f'Change {n}'])[0] == 0
-    if request.param == 'tip-commit':
+    if strategy == 'tip-commit':
         b4.ez.cmd_prep(b4.command.setup_parser().parse_args(prep_args))
     _cover, tracking = b4.ez.load_cover()
     b4.ez.store_cover(
@@ -437,6 +447,7 @@ def interrupt_send(
     return session, smtp
 
 
+@ALL_COVER_STRATEGIES
 def test_cli_resume_and_reroll(
     send_repo: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -631,7 +642,9 @@ def test_each_retry_requires_confirmation(
     assert pending_session(send_repo) is not None
 
 
-@pytest.mark.parametrize('no_interactive', [False, True])
+@pytest.mark.parametrize(
+    'no_interactive', [False, True], ids=['no-tty', '--no-interactive']
+)
 def test_noninteractive_failure_does_not_prompt_for_retry(
     send_repo: Path, monkeypatch: pytest.MonkeyPatch, no_interactive: bool
 ) -> None:
@@ -690,6 +703,7 @@ def test_journal_failure_never_offers_immediate_retry(
     assert saved is not None and saved.state.in_flight == 1
 
 
+@ALL_COVER_STRATEGIES
 @pytest.mark.parametrize(
     'what', ['dirty', 'cover', 'branch', 'sender', 'excluded', 'transport', 'message']
 )
@@ -755,6 +769,7 @@ def test_fresh_send_is_blocked_while_pending(
     assert len(smtp.calls) == 2
 
 
+@ALL_COVER_STRATEGIES
 @pytest.mark.parametrize('what', ['head', 'cover', 'dirty', 'sender', 'excluded'])
 def test_resume_uses_saved_submission_after_changes(
     send_repo: Path, monkeypatch: pytest.MonkeyPatch, what: str
@@ -844,6 +859,7 @@ def test_resume_export_never_connects_or_updates_progress(
     assert (saved.directory / 'state.json').read_bytes() == before
 
 
+@ALL_COVER_STRATEGIES
 def test_exported_filenames_carry_revision(
     send_repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -906,6 +922,7 @@ def test_series_lock_prevents_parallel_senders(
     assert len(smtp.calls) == 2
 
 
+@ALL_COVER_STRATEGIES
 @pytest.mark.parametrize(
     'failure,revision',
     [
@@ -956,6 +973,7 @@ def test_bookkeeping_failure_is_completed_without_mail(
     assert b4.ez.load_cover()[1]['series']['revision'] == 2
 
 
+@ALL_COVER_STRATEGIES
 def test_interrupted_cover_tracking_update_is_completed_once(
     send_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1038,6 +1056,7 @@ def test_cli_reconciles_uncertain_delivery(
     assert pending_session(send_repo) is None
 
 
+@ALL_COVER_STRATEGIES
 def test_resume_uses_same_state_from_subdirectory(
     send_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1086,10 +1105,12 @@ def test_non_submission_modes_do_not_create_resume_state(
     assert b4.ez.load_cover()[1]['series']['revision'] == 1
 
 
+@ALL_COVER_STRATEGIES
 def test_completed_sends_leave_no_record(
     send_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Sending the same revision again after --force-revision must work."""
+    """A finished send removes its record, so sending the same revision
+    again after --force-revision is not blocked by the earlier send."""
     smtp = FakeSMTP()
     configure_smtp(monkeypatch, smtp)
     run_send('--no-sign')
@@ -1100,6 +1121,7 @@ def test_completed_sends_leave_no_record(
     assert not list(send_repo.glob('v*'))
 
 
+@ALL_COVER_STRATEGIES
 def test_source_change_at_resume_confirmation_only_defers_bookkeeping(
     send_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1317,6 +1339,7 @@ def test_resume_respects_exclusions_in_frozen_headers(
     assert not second.calls
 
 
+@ALL_COVER_STRATEGIES
 def test_source_change_at_send_confirmation_saves_nothing(
     send_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1398,6 +1421,7 @@ def test_cli_permanent_refusal_finishes_with_a_warning(
     assert 'test-override@example.com' in caplog.text
 
 
+@ALL_COVER_STRATEGIES
 @pytest.mark.parametrize(
     'failure,transport',
     [('connect', 'smtp'), ('sender', 'smtp'), ('sender', 'local'), ('sender', 'web')],
@@ -1474,6 +1498,7 @@ def test_submission_that_reached_nobody_does_not_block_a_fresh_send(
     assert not resumed.calls
 
 
+@ALL_COVER_STRATEGIES
 @pytest.mark.parametrize('failure', ['cannot-tag', 'tag-exists'])
 def test_sent_tag_trouble_does_not_block_the_reroll(
     send_repo: Path,
@@ -1510,6 +1535,7 @@ def test_sent_tag_trouble_does_not_block_the_reroll(
     assert expected in caplog.text
 
 
+@ALL_COVER_STRATEGIES
 def test_resend_is_not_blocked_by_an_unfinished_submission(
     send_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
