@@ -825,14 +825,6 @@ def _parse_art_from_message(commit_msg: str) -> Optional[Tuple[int, int, int]]:
     return (acked, reviewed, tested)
 
 
-def _get_art_counts(topdir: str, branch: str) -> Optional[Tuple[int, int, int]]:
-    """Load (Acked, Reviewed, Tested) trailer counts from a review branch."""
-    ecode, out = b4.git_run_command(topdir, ['log', '-1', '--format=%B', branch, '--'])
-    if ecode > 0 or not out:
-        return None
-    return _parse_art_from_message(out)
-
-
 def _get_review_branch_tips(topdir: str) -> Dict[str, str]:
     """Return {branch_short_name: commit_sha} for all b4/review/* branches.
 

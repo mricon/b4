@@ -22,7 +22,12 @@ from b4.review import _review
 from b4.review._review import REVIEW_MAGIC_MARKER, check_series_attestation
 
 from .helpers.mail import AUTHOR, MINIMAL_DIFF, make_msg, series_msgs
-from .helpers.tracking import add_worktree, create_review_branch, seed_db
+from .helpers.tracking import (
+    add_worktree,
+    create_review_branch,
+    make_tracking_data,
+    seed_db,
+)
 
 # The address-helper functions exposed via review_tui live in a module that
 # imports textual at load time, so the tests that exercise them need the [tui]
@@ -2443,158 +2448,145 @@ class TestCollectFollowups:
         assert result == []
 
 
-# -- Tests for _get_art_counts() ---------------------------------------------
+# -- Tests for ART trailer counts ---------------------------------------------
+
+
+def _art_tracking_msg(
+    followups: Optional[List[Dict[str, Any]]] = None,
+    patches: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Build a tracking commit message carrying the given follow-up data."""
+    tracking: Dict[str, Any] = {}
+    if followups is not None:
+        tracking['followups'] = followups
+    if patches is not None:
+        tracking['patches'] = patches
+    return 'Cover letter text\n\n--- b4-review-tracking ---\n' + json.dumps(tracking)
 
 
 @requires_textual
-class TestGetArtCounts:
-    """Tests for _get_art_counts() in _tracking_app."""
+class TestParseArtFromMessage:
+    """The A/R/T column counts trailers from both series and patch follow-ups."""
 
-    @staticmethod
-    def _make_tracking_json(
-        followups: Optional[List[Dict[str, Any]]] = None,
-        patches: Optional[List[Dict[str, Any]]] = None,
-    ) -> str:
-        """Build a tracking commit message with the given followup data."""
-        tracking: Dict[str, Any] = {}
-        if followups is not None:
-            tracking['followups'] = followups
-        if patches is not None:
-            tracking['patches'] = patches
-        return 'Cover letter text\n\n--- b4-review-tracking ---\n' + json.dumps(
-            tracking
-        )
-
-    @mock.patch('b4.git_run_command')
-    def test_counts_all_trailer_types(self, mock_git: mock.Mock) -> None:
-        """Counts Acked-by, Reviewed-by, and Tested-by from followups."""
-        commit_msg = self._make_tracking_json(
-            followups=[
-                {
-                    'trailers': [
-                        'Acked-by: A <a@example.com>',
-                        'Reviewed-by: R <r@example.com>',
+    @pytest.mark.parametrize(
+        'msg, expected',
+        [
+            pytest.param(
+                _art_tracking_msg(
+                    followups=[
+                        {
+                            'trailers': [
+                                'Acked-by: A <a@example.com>',
+                                'Reviewed-by: R <r@example.com>',
+                            ]
+                        }
+                    ],
+                    patches=[
+                        {
+                            'followups': [
+                                {
+                                    'trailers': [
+                                        'Tested-by: T <t@example.com>',
+                                        'Acked-by: B <b@example.com>',
+                                    ]
+                                }
+                            ]
+                        }
+                    ],
+                ),
+                (2, 1, 1),
+                id='series-and-patch-followups',
+            ),
+            pytest.param(
+                _art_tracking_msg(patches=[{'followups': []}]),
+                (0, 0, 0),
+                id='no-followups',
+            ),
+            # Signed-off-by and friends are not review trailers.
+            pytest.param(
+                _art_tracking_msg(
+                    followups=[
+                        {
+                            'trailers': [
+                                'Signed-off-by: S <s@example.com>',
+                                'Reviewed-by: R <r@example.com>',
+                            ]
+                        }
                     ]
-                },
-            ],
+                ),
+                (0, 1, 0),
+                id='non-art-trailers-skipped',
+            ),
+            # make_review_magic_json writes # comment lines into the block.
+            pytest.param(
+                'Cover\n\n--- b4-review-tracking ---\n# comment line\n'
+                + json.dumps(
+                    {'followups': [{'trailers': ['Acked-by: A <a@example.com>']}]}
+                ),
+                (1, 0, 0),
+                id='comment-lines-skipped',
+            ),
+            pytest.param('no marker here', None, id='no-marker'),
+            pytest.param(
+                'text\n\n--- b4-review-tracking ---\n{bad json', None, id='bad-json'
+            ),
+        ],
+    )
+    def test_counts(self, msg: str, expected: Optional[Tuple[int, int, int]]) -> None:
+        from b4.review_tui._tracking_app import _parse_art_from_message
+
+        assert _parse_art_from_message(msg) == expected
+
+
+@requires_textual
+def test_art_counts_batch_reads_every_branch_in_one_call(gitdir: str) -> None:
+    """The tracking list reads A/R/T counts for all review branches through
+    one cat-file --batch call, so each branch must get its own counts back
+    from the shared stream, and branches it cannot count must drop out
+    without upsetting the ones after them."""
+    from b4.review_tui._tracking_app import (
+        _get_art_counts_batch,
+        _get_review_branch_tips,
+    )
+
+    acked = create_review_branch(
+        gitdir,
+        'art-acked',
+        tracking_data=make_tracking_data(
+            'art-acked',
+            followups=[{'trailers': ['Acked-by: A <a@example.com>']}],
+        ),
+    )
+    plain = 'b4/review/art-plain'
+    b4.git_run_command(gitdir, ['branch', plain, 'HEAD'])
+    tested = create_review_branch(
+        gitdir,
+        'art-tested',
+        tracking_data=make_tracking_data(
+            'art-tested',
             patches=[
                 {
                     'followups': [
                         {
                             'trailers': [
                                 'Tested-by: T <t@example.com>',
-                                'Acked-by: B <b@example.com>',
+                                'Reviewed-by: R <r@example.com>',
                             ]
-                        },
-                    ]
-                },
-            ],
-        )
-        mock_git.return_value = (0, commit_msg)
-        from b4.review_tui._tracking_app import _get_art_counts
-
-        result = _get_art_counts('/tmp', 'b4/review/test')
-        assert result == (2, 1, 1)
-
-    @pytest.mark.parametrize(
-        'git_ret',
-        [
-            pytest.param((1, ''), id='git-failure'),
-            pytest.param((0, 'Just a commit message without marker'), id='no-marker'),
-        ],
-    )
-    @mock.patch('b4.git_run_command')
-    def test_returns_none(self, mock_git: mock.Mock, git_ret: Tuple[int, str]) -> None:
-        mock_git.return_value = git_ret
-        from b4.review_tui._tracking_app import _get_art_counts
-
-        assert _get_art_counts('/tmp', 'b4/review/test') is None
-
-    @mock.patch('b4.git_run_command')
-    def test_returns_zeros_without_followups(self, mock_git: mock.Mock) -> None:
-        commit_msg = self._make_tracking_json(patches=[{'followups': []}])
-        mock_git.return_value = (0, commit_msg)
-        from b4.review_tui._tracking_app import _get_art_counts
-
-        assert _get_art_counts('/tmp', 'b4/review/test') == (0, 0, 0)
-
-    @mock.patch('b4.git_run_command')
-    def test_ignores_non_art_trailers(self, mock_git: mock.Mock) -> None:
-        """Trailers like Signed-off-by are not counted."""
-        commit_msg = self._make_tracking_json(
-            followups=[
-                {
-                    'trailers': [
-                        'Signed-off-by: S <s@example.com>',
-                        'Reviewed-by: R <r@example.com>',
-                    ]
-                },
-            ],
-        )
-        mock_git.return_value = (0, commit_msg)
-        from b4.review_tui._tracking_app import _get_art_counts
-
-        assert _get_art_counts('/tmp', 'b4/review/test') == (0, 1, 0)
-
-    @mock.patch('b4.git_run_command')
-    def test_skips_comment_lines_in_json(self, mock_git: mock.Mock) -> None:
-        """Lines starting with # in the JSON block are ignored."""
-        tracking = json.dumps(
-            {'followups': [{'trailers': ['Acked-by: A <a@example.com>']}]}
-        )
-        commit_msg = 'Cover\n\n--- b4-review-tracking ---\n# comment line\n' + tracking
-        mock_git.return_value = (0, commit_msg)
-        from b4.review_tui._tracking_app import _get_art_counts
-
-        assert _get_art_counts('/tmp', 'b4/review/test') == (1, 0, 0)
-
-
-@requires_textual
-class TestParseArtFromMessage:
-    """Tests for the extracted _parse_art_from_message() helper."""
-
-    @staticmethod
-    def _make_msg(
-        followups: Optional[List[Dict[str, Any]]] = None,
-        patches: Optional[List[Dict[str, Any]]] = None,
-    ) -> str:
-        tracking: Dict[str, Any] = {}
-        if followups is not None:
-            tracking['followups'] = followups
-        if patches is not None:
-            tracking['patches'] = patches
-        return 'Cover letter text\n\n--- b4-review-tracking ---\n' + json.dumps(
-            tracking
-        )
-
-    def test_counts_trailers(self) -> None:
-        from b4.review_tui._tracking_app import _parse_art_from_message
-
-        msg = self._make_msg(
-            followups=[
-                {
-                    'trailers': [
-                        'Acked-by: A <a@example.com>',
-                        'Reviewed-by: R <r@example.com>',
+                        }
                     ]
                 }
             ],
-            patches=[{'followups': [{'trailers': ['Tested-by: T <t@example.com>']}]}],
-        )
-        assert _parse_art_from_message(msg) == (1, 1, 1)
+        ),
+    )
+    tips = _get_review_branch_tips(gitdir)
+    # A branch whose tip is gone comes back from cat-file as "missing".
+    shas = {'b4/review/art-gone': '0' * 40, **tips}
 
-    def test_returns_none_without_marker(self) -> None:
-        from b4.review_tui._tracking_app import _parse_art_from_message
-
-        assert _parse_art_from_message('no marker here') is None
-
-    def test_returns_none_on_bad_json(self) -> None:
-        from b4.review_tui._tracking_app import _parse_art_from_message
-
-        assert (
-            _parse_art_from_message('text\n\n--- b4-review-tracking ---\n{bad json')
-            is None
-        )
+    assert _get_art_counts_batch(gitdir, shas) == {
+        acked: (1, 0, 0),
+        tested: (0, 1, 1),
+    }
+    assert plain in tips
 
 
 # -- Tests for note comment stripping ----------------------------------------
