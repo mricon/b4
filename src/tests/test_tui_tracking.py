@@ -31,7 +31,7 @@ from textual.app import App
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widget import Widget
-from textual.widgets import Footer, Input, Label, ListView, Static
+from textual.widgets import Checkbox, Footer, Input, Label, ListView, Static
 from textual.widgets._footer import FooterKey
 
 import b4
@@ -60,6 +60,7 @@ from b4.review_tui._modals import (
     RevisionChoiceScreen,
     SnoozeScreen,
     TakeConfirmScreen,
+    TakeScreen,
     TargetBranchScreen,
     _test_apply_in_worktree,
 )
@@ -5071,6 +5072,55 @@ class TestAmTakeWorktree:
 class TestTakeThankArchiveChain:
     """The take dialog's thank-and-archive checkbox chains into the thank
     flow only when the take leaves the series fully accepted."""
+
+    @pytest.mark.parametrize(
+        'value, checked',
+        [
+            pytest.param(None, False, id='unset'),
+            pytest.param('yes', True, id='yes'),
+            pytest.param('no', False, id='no'),
+            # A typo must not break the take; it falls back to opt-in.
+            pytest.param('perhaps', False, id='invalid'),
+        ],
+    )
+    async def test_config_presets_the_checkbox(
+        self,
+        gitdir: str,
+        monkeypatch: pytest.MonkeyPatch,
+        value: Optional[str],
+        checked: bool,
+    ) -> None:
+        """b4.review-thank-and-archive decides whether the take dialog opens
+        with the checkbox ticked, so a maintainer who always thanks does not
+        have to tick it on every take."""
+        if value is not None:
+            count = int(os.environ.get('GIT_CONFIG_COUNT', '0'))
+            monkeypatch.setenv('GIT_CONFIG_COUNT', str(count + 1))
+            monkeypatch.setenv(f'GIT_CONFIG_KEY_{count}', 'b4.review-thank-and-archive')
+            monkeypatch.setenv(f'GIT_CONFIG_VALUE_{count}', value)
+        identifier = 'test-take-thank-cfg'
+        change_id = 'take-thank-cfg'
+        create_review_branch(gitdir, change_id, identifier=identifier)
+        seed_db(
+            identifier,
+            [
+                {
+                    'change_id': change_id,
+                    'subject': '[PATCH] take thank config',
+                    'status': 'reviewing',
+                    'message_id': 'take-thank-cfg@ex.com',
+                }
+            ],
+        )
+
+        app = TrackingApp(identifier)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle_tracking_app(app, pilot)
+            app.action_take()
+            await pilot.pause()
+            assert isinstance(app.screen, TakeScreen)
+            box = app.screen.query_one('#take-thank-archive', Checkbox)
+            assert box.value is checked
 
     def _run_take_final(
         self,

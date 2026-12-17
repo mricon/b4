@@ -1307,21 +1307,11 @@ class TestTakeScreen:
                 assert screen.base_result == typed
 
     @pytest.mark.asyncio
-    async def test_thank_and_archive_defaults_off(self) -> None:
-        """The thank-and-archive checkbox is opt-in per take by default."""
-        app = ModalTestApp()
-
-        async with app.run_test() as pilot:
-            app.push_screen(
-                TakeScreen('main', 'b4/review/test', num_patches=3, has_cover=True)
-            )
-            await pilot.pause()
-            assert not app.screen.query_one('#take-thank-archive', Checkbox).value
-
-    @pytest.mark.asyncio
-    async def test_thank_and_archive_config_default(self) -> None:
-        """b4.review-thank-and-archive pre-checks the checkbox, and the
-        result attribute follows the widget on confirm."""
+    @pytest.mark.parametrize('preset', [False, True], ids=['preset-off', 'preset-on'])
+    async def test_thank_and_archive_follows_the_checkbox(self, preset: bool) -> None:
+        """The checkbox starts from default_thank_archive (the tracking app
+        maps b4.review-thank-and-archive onto it), and confirming reports
+        what the user left it at, so a per-take change wins over the config."""
         app = ModalTestApp()
 
         async with app.run_test() as pilot:
@@ -1330,12 +1320,18 @@ class TestTakeScreen:
                 'b4/review/test',
                 num_patches=3,
                 has_cover=True,
-                default_thank_archive=True,
+                default_thank_archive=preset,
             )
             app.push_screen(screen)
             await pilot.pause()
-            assert app.screen.query_one('#take-thank-archive', Checkbox).value
-            assert screen.thank_and_archive
+            box = screen.query_one('#take-thank-archive', Checkbox)
+            assert box.value is preset
+            box.value = not preset
+            await pilot.pause()
+            with mock.patch('b4.git_branch_exists', return_value=True):
+                await pilot.press('ctrl+y')
+            await pilot.pause()
+            assert screen.thank_and_archive is (not preset)
 
 
 class TestBaseSelectionScreen:
