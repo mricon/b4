@@ -5686,47 +5686,87 @@ def _is_series_message(msg: EmailMessage) -> bool:
     return not subj.counters_inferred or LoreMessage(msg).has_diff
 
 
-def drop_standalone_patches(msgs: List[EmailMessage], msgid: str) -> List[EmailMessage]:
-    """Leave out the standalone patches that were sent in reply to another
-    series in the thread of *msgid*, along with their replies, because they
-    are series of their own.
+def _subject_owners(msgs: List[EmailMessage]) -> Dict[str, Set[str]]:
+    """The message-ids of the patches and cover letters in *msgs*, by
+    subject."""
+    owners: Dict[str, Set[str]] = dict()
+    for msg in msgs:
+        subj = LoreSubject(msg.get('subject', ''))
+        if not subj.reply:
+            owners.setdefault(subj.subject.lower(), set()).add(
+                LoreMessage.get_clean_msgid(msg) or ''
+            )
+    return owners
 
-    These always stay:
 
-    - *msgid* and everything it was sent in reply to, because the caller
-      asked for that conversation
-    - a patch sent in reply to something that is not a series (a bug
-      report, a discussion), because the thread holds no other series to
-      confuse it with
-    - a patch with the subject of another patch in the thread, because it
-      is a resend, or a new version that was sent without a version tag
+def _starts_separate_series(
+    msg: EmailMessage,
+    msgid_map: Dict[str, EmailMessage],
+    owners: Dict[str, Set[str]],
+) -> bool:
+    """Whether *msg* is a new patch or cover letter sent in reply to another
+    series, which makes it the start of a series of its own.
+
+    It is not, when it was sent in reply to something that is not a series
+    (a bug report, a discussion), because the thread holds no other series
+    to confuse it with.  Nor is it when another patch in the thread has its
+    subject, because then it is a resend, or a new version that was sent
+    without a version tag.
+    """
+    subj = LoreSubject(msg.get('subject', ''))
+    is_cover = (
+        not subj.reply
+        and subj.revision == 1
+        and subj.counter == 0
+        and not subj.counters_inferred
+        and bool(msg.get('References'))
+    )
+    if not is_cover and not _is_standalone_patch(msg, msgid_map):
+        return False
+    if owners.get(subj.subject.lower()) != {LoreMessage.get_clean_msgid(msg)}:
+        return False
+    return any(
+        ref in msgid_map and _is_series_message(msgid_map[ref])
+        for ref in _get_ancestors(msg, msgid_map)
+    )
+
+
+def _separate_series_root(
+    msgid: str, msgid_map: Dict[str, EmailMessage], owners: Dict[str, Set[str]]
+) -> Optional[str]:
+    """The message that starts the series of *msgid*, when that series was
+    sent in reply to another series."""
+    seen: Set[str] = set()
+    cur: Optional[str] = msgid
+    while cur is not None and cur in msgid_map and cur not in seen:
+        seen.add(cur)
+        if _starts_separate_series(msgid_map[cur], msgid_map, owners):
+            return cur
+        cur = LoreMessage.get_clean_msgid(msgid_map[cur], 'In-Reply-To')
+    return None
+
+
+def drop_separate_series(msgs: List[EmailMessage], msgid: str) -> List[EmailMessage]:
+    """Leave out the new patches and series that were sent in reply to
+    another series in the thread of *msgid*, along with their replies,
+    because they are series of their own (see _starts_separate_series()).
+
+    *msgid* and everything it was sent in reply to always stay, because
+    the caller asked for that conversation.
     """
     msgid_map = _map_msgids(msgs)
     keep = {msgid}
     if msgid in msgid_map:
         keep |= _get_ancestors(msgid_map[msgid], msgid_map)
-    subjects: Dict[str, Set[str]] = dict()
-    for msg in msgs:
-        subj = LoreSubject(msg.get('subject', ''))
-        if not subj.reply:
-            subjects.setdefault(subj.subject.lower(), set()).add(
-                LoreMessage.get_clean_msgid(msg) or ''
-            )
+    owners = _subject_owners(msgs)
     dropped: Set[str] = set()
     for msg in msgs:
         c_msgid = LoreMessage.get_clean_msgid(msg)
         if c_msgid is None or c_msgid in keep:
             continue
-        if not _is_standalone_patch(msg, msgid_map):
+        if not _starts_separate_series(msg, msgid_map, owners):
             continue
-        if subjects[LoreSubject(msg.get('subject', '')).subject.lower()] != {c_msgid}:
-            continue
-        if not any(
-            ref in msgid_map and _is_series_message(msgid_map[ref])
-            for ref in _get_ancestors(msg, msgid_map)
-        ):
-            continue
-        logger.debug('Leaving out a separate patch: %s', msg.get('subject', ''))
+        logger.debug('Leaving out a separate series: %s', msg.get('subject', ''))
         dropped.add(c_msgid)
     if not dropped:
         return msgs
@@ -5746,20 +5786,27 @@ def get_strict_thread(
 ) -> Optional[List[EmailMessage]]:
     """Reduce *msgs* to the thread of *msgid*.
 
-    The result is meant for finding a series, so the standalone patches
-    that others sent into the thread are left out. Pass *with_strays* to
-    get the whole conversation instead.
+    The result is meant for finding a series, so the series that others
+    sent into the thread are left out, and a series that was itself sent
+    into another series' thread is cut out of it.  Pass *with_strays* to
+    keep the series that others sent into the thread.
     """
-    # Attempt to automatically recognize the situation when someone posts
-    # a standalone patch or series in the middle of a large discussion for another series.
-    # We recommend dealing with this using --no-parent, but we can also catch this
-    # automatically in certain situations.
+    # We recommend --no-parent for a series posted in the middle of a
+    # discussion for another series, but the common cases are caught here.
+    root = msgid
     if not noparent:
         msgid_map = _map_msgids(msgs)
         if msgid in msgid_map:
             my_msg = msgid_map[msgid]
             my_subj = LoreSubject(my_msg.get('subject', ''))
-            if not my_subj.reply and my_subj.revision == 1 and my_msg.get('References'):
+            sep_root = _separate_series_root(msgid, msgid_map, _subject_owners(msgs))
+            if sep_root is not None:
+                logger.debug('Cutting the series out of the thread at %s', sep_root)
+                root = sep_root
+                noparent = True
+            elif (
+                not my_subj.reply and my_subj.revision == 1 and my_msg.get('References')
+            ):
                 if _is_standalone_patch(my_msg, msgid_map):
                     logger.debug('Auto-noparenting the standalone patch')
                     noparent = True
@@ -5770,13 +5817,13 @@ def get_strict_thread(
                         irt_msg = msgid_map[irt_msgid]
                         irt_subj = LoreSubject(irt_msg.get('subject', ''))
                         if irt_subj.counter == 0:
-                            msgid = irt_msgid
+                            root = irt_msgid
                             noparent = True
 
-    strict = liblore.utils.get_strict_thread(msgs, msgid, noparent=noparent)
+    strict = liblore.utils.get_strict_thread(msgs, root, noparent=noparent)
     if strict is None or with_strays:
         return strict
-    return drop_standalone_patches(strict, msgid)
+    return drop_separate_series(strict, msgid)
 
 
 def mailsplit_bytes(bmbox: bytes, pipesep: Optional[str] = None) -> List[EmailMessage]:

@@ -959,7 +959,9 @@ def test_get_strict_thread_separates_standalone_patch(
     assert {b4.LoreMessage.get_clean_msgid(m) for m in msgs} == expected
 
 
-def _stray_under_series() -> List[email.message.EmailMessage]:
+def _stray_under_series(
+    stray_subject: str = 'foo: stop dma before disabling clk',
+) -> List[email.message.EmailMessage]:
     """An older series with a new patch sent in reply to its cover, and the
     v2 of that new patch, grown into a series, sent in reply to its v1."""
     from .helpers.mail import MINIMAL_DIFF
@@ -982,7 +984,7 @@ def _stray_under_series() -> List[email.message.EmailMessage]:
         ),
         make_msg(
             'stray@x',
-            '[PATCH] foo: stop dma before disabling clk',
+            f'[PATCH] {stray_subject}',
             body=MINIMAL_DIFF,
             in_reply_to='old@x',
             references='<old@x>',
@@ -1004,16 +1006,32 @@ def _stray_under_series() -> List[email.message.EmailMessage]:
 
 
 @pytest.mark.parametrize('fetch', ['v2-cover@x', 'v2-1@x'])
-def test_get_strict_thread_keeps_what_the_fetched_message_replies_to(
-    fetch: str,
+@pytest.mark.parametrize(
+    'stray_subject,expected',
+    [
+        pytest.param(
+            'foo: stop dma before disabling clk',
+            {'stray@x', 'v2-cover@x', 'v2-1@x'},
+            id='standalone-v1',
+        ),
+        # A patch with the subject of one in the older series is a resend
+        # of it, so the whole thread is one series.
+        pytest.param(
+            'foo: fix error path',
+            {'old@x', 'old1@x', 'old2@x', 'stray@x', 'v2-cover@x', 'v2-1@x'},
+            id='resend-v1',
+        ),
+    ],
+)
+def test_get_strict_thread_roots_a_reroll_at_its_standalone_v1(
+    fetch: str, stray_subject: str, expected: Set[str]
 ) -> None:
-    """A standalone patch is not a stranger to the messages sent in reply to
-    it. Fetching one of them must return it and the patch it answers, or a
-    v2 sent under its own v1 could not be fetched at all."""
-    msgs = b4.get_strict_thread(_stray_under_series(), fetch) or []
+    """A v2 sent under its own standalone v1 belongs with that v1, and with
+    nothing of the older series the v1 was sent into. The older series
+    would otherwise be taken for the v1, mixed with the real one."""
+    msgs = b4.get_strict_thread(_stray_under_series(stray_subject), fetch) or []
 
-    msgids = {b4.LoreMessage.get_clean_msgid(m) for m in msgs}
-    assert {'stray@x', 'v2-cover@x', 'v2-1@x'} <= msgids
+    assert {b4.LoreMessage.get_clean_msgid(m) for m in msgs} == expected
 
 
 def test_get_strict_thread_with_strays_keeps_whole_thread() -> None:
@@ -1107,18 +1125,25 @@ def test_get_strict_thread_keeps_patch_sent_to_a_discussion(fetch: str) -> None:
     assert {'fix@x', 'tested@x', 'v2@x'} <= msgids
 
 
+_SINGLE_PATCH_SERIES = {'cover@x', 'p1@x'}
+
+
 @pytest.mark.parametrize(
-    'cover_parent,fetch',
+    'cover_parent,fetch,expected',
     [
-        (None, 'cover@x'),
-        (None, 'p1@x'),
-        # The cover was sent in reply to an older series. Its patch must
-        # bring the cover along, and nothing of the older series.
-        ('old@x', 'p1@x'),
+        (None, 'cover@x', _SINGLE_PATCH_SERIES),
+        (None, 'p1@x', _SINGLE_PATCH_SERIES),
+        # The cover was sent in reply to an older series. The cover and
+        # its patch must bring each other along, and nothing of the older
+        # series...
+        ('old@x', 'cover@x', _SINGLE_PATCH_SERIES),
+        ('old@x', 'p1@x', _SINGLE_PATCH_SERIES),
+        # ...and the older series must not bring them along either.
+        ('old@x', 'old@x', {'old@x', 'old1@x'}),
     ],
 )
 def test_get_strict_thread_keeps_patch_of_single_patch_cover(
-    cover_parent: Optional[str], fetch: str
+    cover_parent: Optional[str], fetch: str, expected: Set[str]
 ) -> None:
     """The patch under a 0/1 cover letter looks like a standalone patch, but
     it belongs to that cover, whichever of the two is fetched."""
@@ -1150,7 +1175,7 @@ def test_get_strict_thread_keeps_patch_of_single_patch_cover(
 
     msgs = b4.get_strict_thread(thread, fetch) or []
 
-    assert {b4.LoreMessage.get_clean_msgid(m) for m in msgs} == {'cover@x', 'p1@x'}
+    assert {b4.LoreMessage.get_clean_msgid(m) for m in msgs} == expected
 
 
 @pytest.mark.parametrize(
