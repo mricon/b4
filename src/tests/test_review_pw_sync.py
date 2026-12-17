@@ -124,16 +124,19 @@ def _sent(fake: _FakePw) -> List[Dict[str, Any]]:
 
 
 class TestPwConfigState:
-    def test_unset_is_none(self) -> None:
-        assert b4.pw_config_state('pw-accept-state') is None
-
-    def test_empty_is_none(self) -> None:
-        b4.MAIN_CONFIG['pw-accept-state'] = ''
-        assert b4.pw_config_state('pw-accept-state') is None
-
-    def test_set(self) -> None:
-        b4.MAIN_CONFIG['pw-review-state'] = 'under-review'
-        assert b4.pw_config_state('pw-review-state') == 'under-review'
+    @pytest.mark.parametrize(
+        'value,expected',
+        [
+            pytest.param(None, None, id='unset'),
+            pytest.param('', None, id='empty'),
+            pytest.param('under-review', 'under-review', id='set'),
+        ],
+    )
+    def test_config_state(self, value: Optional[str], expected: Optional[str]) -> None:
+        """An unset or empty state knob means "leave Patchwork alone"."""
+        if value is not None:
+            b4.MAIN_CONFIG['pw-review-state'] = value
+        assert b4.pw_config_state('pw-review-state') == expected
 
 
 class TestResolvePwSeriesId:
@@ -192,8 +195,23 @@ class TestResolvePwSeriesId:
         assert b4.review.resolve_pw_series_id(IDENTIFIER, CHANGE_ID, 1) == PW_SERIES_ID
 
     def test_revision_defaults_to_newest(self, fake_pw: _FakePw) -> None:
+        """Without a revision, the newest tracked one is looked up, not v1."""
         _seed()
-        assert b4.review.resolve_pw_series_id(IDENTIFIER, CHANGE_ID) == PW_SERIES_ID
+        seed_db(
+            IDENTIFIER,
+            [
+                {
+                    'change_id': CHANGE_ID,
+                    'revision': 2,
+                    'message_id': 'v2cover@example.com',
+                    'status': 'reviewing',
+                }
+            ],
+        )
+        fake_pw.covers['v2cover@example.com'] = PW_SERIES_ID + 1
+        assert b4.review.resolve_pw_series_id(IDENTIFIER, CHANGE_ID) == (
+            PW_SERIES_ID + 1
+        )
 
     def test_patchwork_not_configured(self, fake_pw: _FakePw) -> None:
         b4.MAIN_CONFIG['pw-project'] = ''
@@ -203,18 +221,28 @@ class TestResolvePwSeriesId:
 
 
 class TestPwUpdateTrackedSeries:
-    def test_state_only(self, fake_pw: _FakePw) -> None:
-        _seed()
-        assert b4.review.pw_update_tracked_series(IDENTIFIER, CHANGE_ID, 1, 'accepted')
-        # One PATCH per patch, and 'archived' is left alone.
-        assert _sent(fake_pw) == [{'state': 'accepted'}] * len(PW_PATCH_IDS)
-
-    def test_archived_only(self, fake_pw: _FakePw) -> None:
+    @pytest.mark.parametrize(
+        'state,archived,body',
+        [
+            # 'archived' is left alone when only the state changes
+            pytest.param('accepted', None, {'state': 'accepted'}, id='state-only'),
+            pytest.param(None, True, {'archived': True}, id='archived-only'),
+        ],
+    )
+    def test_sends_only_what_changes(
+        self,
+        fake_pw: _FakePw,
+        state: Optional[str],
+        archived: Optional[bool],
+        body: Dict[str, Any],
+    ) -> None:
+        """One PATCH per Patchwork patch, carrying only the fields asked for,
+        so an update never resets a field someone else set."""
         _seed()
         assert b4.review.pw_update_tracked_series(
-            IDENTIFIER, CHANGE_ID, 1, None, archived=True
+            IDENTIFIER, CHANGE_ID, 1, state, archived=archived
         )
-        assert _sent(fake_pw) == [{'archived': True}] * len(PW_PATCH_IDS)
+        assert _sent(fake_pw) == [body] * len(PW_PATCH_IDS)
 
     def test_nothing_to_change_skips_lookup(self, fake_pw: _FakePw) -> None:
         _seed()
@@ -327,12 +355,34 @@ class TestTuiFetchesKeyBeforeSync:
             PW_PATCH_IDS
         )
 
+    @pytest.mark.parametrize(
+        'review_state,fetched,sent',
+        [
+            pytest.param(
+                'under-review',
+                ['key'],
+                [{'state': 'under-review'}] * len(PW_PATCH_IDS),
+                id='review-state-set',
+            ),
+            # Without pw-review-state a checkout sends nothing to Patchwork,
+            # so it must not cost a passphrase prompt either.
+            pytest.param(None, [], [], id='review-state-unset'),
+        ],
+    )
     def test_checking_out_a_series(
-        self, app: Any, order: List[str], fake_pw: _FakePw
+        self,
+        app: Any,
+        order: List[str],
+        fake_pw: _FakePw,
+        review_state: Optional[str],
+        fetched: List[str],
+        sent: List[Dict[str, Any]],
     ) -> None:
+        """A checkout fetches the key only when it is going to send a state."""
         import b4.review_tui._tracking_app as _tracking_app
 
-        b4.MAIN_CONFIG['pw-review-state'] = 'under-review'
+        if review_state is not None:
+            b4.MAIN_CONFIG['pw-review-state'] = review_state
         lser = mock.Mock(complete=False)
         lser.patches = [mock.Mock(body='body', msgid='patch1@example.com')]
         series = {'change_id': CHANGE_ID, 'revision': 1}
@@ -344,8 +394,8 @@ class TestTuiFetchesKeyBeforeSync:
         ):
             app._do_checkout(lser, series, base_commit='HEAD', ambytes=b'')
         app_exit.assert_called_once()
-        assert order == ['key']
-        assert _sent(fake_pw) == [{'state': 'under-review'}] * len(PW_PATCH_IDS)
+        assert order == fetched
+        assert _sent(fake_pw) == sent
 
     @pytest.mark.parametrize('after_thanks', [False, True])
     def test_archiving_a_series(
@@ -369,26 +419,6 @@ class TestTuiFetchesKeyBeforeSync:
         ):
             app._deliver_queue()
         assert order == ['key', 'deliver']
-
-    def test_no_fetch_when_the_action_leaves_patchwork_alone(
-        self, app: Any, order: List[str], fake_pw: _FakePw
-    ) -> None:
-        """Without pw-review-state a checkout sends nothing to Patchwork,
-        so it must not cost a passphrase prompt either."""
-        import b4.review_tui._tracking_app as _tracking_app
-
-        lser = mock.Mock(complete=False)
-        lser.patches = [mock.Mock(body='body', msgid='patch1@example.com')]
-        series = {'change_id': CHANGE_ID, 'revision': 1}
-        with (
-            mock.patch.object(_tracking_app, 'suspended', contextlib.nullcontext),
-            mock.patch.object(b4, 'git_fetch_am_into_repo'),
-            mock.patch.object(b4.review, 'create_review_branch'),
-            mock.patch.object(app, 'exit'),
-        ):
-            app._do_checkout(lser, series, base_commit='HEAD', ambytes=b'')
-        assert order == []
-        assert fake_pw.patched == []
 
     def test_a_missing_key_is_reported(
         self, app: Any, monkeypatch: pytest.MonkeyPatch
