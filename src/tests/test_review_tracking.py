@@ -60,6 +60,29 @@ def _insert_patches(
     conn.commit()
 
 
+def _enroll(gitdir: str, identifier: Optional[str]) -> None:
+    """Enroll *gitdir* under *identifier*, as "b4 review enroll" does."""
+    review_tracking.cmd_enroll(
+        argparse.Namespace(repo_path=gitdir, identifier=identifier)
+    )
+
+
+def _track_cmdargs(identifier: Optional[str], **kwargs: Any) -> argparse.Namespace:
+    """Build the namespace "b4 review track" hands to cmd_track.
+
+    Mirrors what sp_rev_track defines, so the tests drive the same code path
+    the CLI does, with --no-stdin set so no test reads the real stdin.
+    """
+    defaults: Dict[str, Any] = {
+        'series_id': None,
+        'identifier': identifier,
+        'rethread': None,
+        'no_stdin': True,
+    }
+    defaults.update(kwargs)
+    return argparse.Namespace(**defaults)
+
+
 class TestGetReviewDataDir:
     """Tests for get_review_data_dir()."""
 
@@ -74,15 +97,23 @@ class TestDbOperations:
     """Tests for database operations."""
 
     def test_init_db_creates_schema(self, tmp_path: pytest.TempPathFactory) -> None:
-        """Verify init_db creates the expected schema."""
+        """Verify init_db creates every table, and nothing else.
+
+        Individual columns are exercised by the tests that use them.
+        """
         conn = review_tracking.init_db('test-init')
         cursor = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
         )
         tables = [row[0] for row in cursor.fetchall()]
-        assert 'schema_version' in tables
-        assert 'series' in tables
         conn.close()
+        assert tables == [
+            'landed_patches',
+            'revisions',
+            'schema_version',
+            'series',
+            'series_patches',
+        ]
 
     def test_init_db_sets_version(self, tmp_path: pytest.TempPathFactory) -> None:
         """Verify schema version is set."""
@@ -445,35 +476,33 @@ class TestCmdEnroll:
         metadata_path = os.path.join(gitdir, '.git', 'b4-review', 'metadata.json')
         assert os.path.exists(metadata_path)
 
-    def test_enroll_fails_when_no_path_and_not_in_repo(
-        self, tmp_path: pytest.TempPathFactory
-    ) -> None:
-        """Verify enroll fails when no path and not in a git repo."""
-        # Change to a non-git directory
-        non_git_dir = os.path.join(str(tmp_path), 'not-a-repo')
-        os.makedirs(non_git_dir)
-        oldcwd = os.getcwd()
-        os.chdir(non_git_dir)
-        try:
-            cmdargs = argparse.Namespace(repo_path=None, identifier='test')
-            with pytest.raises(SystemExit) as exc_info:
-                review_tracking.cmd_enroll(cmdargs)
-            assert exc_info.value.code == 1
-        finally:
-            os.chdir(oldcwd)
-
     @pytest.mark.parametrize(
-        'create_dir', [False, True], ids=['nonexistent', 'non-git-dir']
+        'create_dir,pass_path',
+        [
+            pytest.param(False, True, id='nonexistent'),
+            pytest.param(True, True, id='non-git-dir'),
+            # No path given: the current directory is used, and it is not
+            # a git repository either.
+            pytest.param(True, False, id='no-path-cwd-not-a-repo'),
+        ],
     )
     def test_enroll_fails_for_bad_repo_path(
-        self, tmp_path: pytest.TempPathFactory, create_dir: bool
+        self,
+        tmp_path: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        create_dir: bool,
+        pass_path: bool,
     ) -> None:
         """Verify enroll fails for paths that are not git repositories."""
         bad_path = os.path.join(str(tmp_path), 'not-a-repo')
         if create_dir:
             os.makedirs(bad_path)
+        if not pass_path:
+            monkeypatch.chdir(bad_path)
 
-        cmdargs = argparse.Namespace(repo_path=bad_path, identifier='test')
+        cmdargs = argparse.Namespace(
+            repo_path=bad_path if pass_path else None, identifier='test'
+        )
         with pytest.raises(SystemExit) as exc_info:
             review_tracking.cmd_enroll(cmdargs)
         assert exc_info.value.code == 1
@@ -676,8 +705,7 @@ class TestCmdTrack:
     ) -> None:
         """Verify tracking stores the change-id (real or generated) and the
         message-id (cover, else first patch) of the series."""
-        cmdargs_enroll = argparse.Namespace(repo_path=gitdir, identifier='track-test')
-        review_tracking.cmd_enroll(cmdargs_enroll)
+        _enroll(gitdir, 'track-test')
 
         mock_msg = mock.Mock()
         mock_retrieve.return_value = ('test-msgid', [mock_msg])
@@ -688,14 +716,7 @@ class TestCmdTrack:
         mock_mailbox.get_series.return_value = mock_lser
         mock_mailbox_class.return_value = mock_mailbox
 
-        cmdargs = argparse.Namespace(
-            series_id='test-msgid@example.com',
-            identifier='track-test',
-            msgid=None,
-            noparent=False,
-            wantname=None,
-            wantver=None,
-        )
+        cmdargs = _track_cmdargs('track-test', series_id='test-msgid@example.com')
         review_tracking.cmd_track(cmdargs)
 
         conn = review_tracking.get_db('track-test')
@@ -724,8 +745,7 @@ class TestCmdTrack:
         expect_warning: bool,
     ) -> None:
         """Verify a partial import is called out, and a full one stays quiet."""
-        cmdargs_enroll = argparse.Namespace(repo_path=gitdir, identifier='partial-test')
-        review_tracking.cmd_enroll(cmdargs_enroll)
+        _enroll(gitdir, 'partial-test')
 
         mock_retrieve.return_value = ('test-msgid', [mock.Mock()])
 
@@ -735,14 +755,7 @@ class TestCmdTrack:
         mock_mailbox.get_series.return_value = mock_lser
         mock_mailbox_class.return_value = mock_mailbox
 
-        cmdargs = argparse.Namespace(
-            series_id='test-msgid@example.com',
-            identifier='partial-test',
-            msgid=None,
-            noparent=False,
-            wantname=None,
-            wantver=None,
-        )
+        cmdargs = _track_cmdargs('partial-test', series_id='test-msgid@example.com')
         with caplog.at_level(logging.CRITICAL, logger='b4'):
             review_tracking.cmd_track(cmdargs)
 
@@ -773,8 +786,7 @@ class TestCmdTrack:
         the requested version alone never matches the existing v2 -- the
         overlap is recognized through the discovered older sibling.
         """
-        cmdargs_enroll = argparse.Namespace(repo_path=gitdir, identifier='upgrade-test')
-        review_tracking.cmd_enroll(cmdargs_enroll)
+        _enroll(gitdir, 'upgrade-test')
 
         mock_retrieve.return_value = ('test-msgid', [mock.Mock()])
 
@@ -792,14 +804,7 @@ class TestCmdTrack:
         mock_mailbox_class.return_value = mbx_v2
 
         review_tracking.cmd_track(
-            argparse.Namespace(
-                series_id='v2-cover@example.com',
-                identifier='upgrade-test',
-                msgid=None,
-                noparent=False,
-                wantname=None,
-                wantver=None,
-            )
+            _track_cmdargs('upgrade-test', series_id='v2-cover@example.com')
         )
 
         # v3 of the SAME logical series: still no embedded Change-Id, and the
@@ -821,14 +826,7 @@ class TestCmdTrack:
         # "The already tracked series logic kicks in": v3 is recognized as a
         # new version of the existing series rather than tracked afresh.
         review_tracking.cmd_track(
-            argparse.Namespace(
-                series_id='v3-cover@example.com',
-                identifier='upgrade-test',
-                msgid=None,
-                noparent=False,
-                wantname=None,
-                wantver=None,
-            )
+            _track_cmdargs('upgrade-test', series_id='v3-cover@example.com')
         )
 
         conn = review_tracking.get_db('upgrade-test')
@@ -869,9 +867,7 @@ class TestCmdTrack:
         original series is tracked again.
         """
         identifier = 'force-new'
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier=identifier)
-        )
+        _enroll(gitdir, identifier)
         first = self._make_mock_lore_series(change_id='original')
         second = self._make_mock_lore_series(
             revision=2,
@@ -960,9 +956,7 @@ class TestCmdTrack:
         v1), and the user picks the posting to split off by message-id.
         """
         identifier = 'force-new-rev'
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier=identifier)
-        )
+        _enroll(gitdir, identifier)
         revs = {
             1: self._make_mock_lore_series(
                 cover_msgid='v1@example.com', first_patch_msgid='v1-patch@example.com'
@@ -991,128 +985,82 @@ class TestCmdTrack:
         assert [tuple(r) for r in rows] == [(revision, f'v{revision}@example.com')]
 
     def _track(self, series_id: str, identifier: str) -> None:
-        review_tracking.cmd_track(
-            argparse.Namespace(
-                series_id=series_id,
-                identifier=identifier,
-                msgid=None,
-                noparent=False,
-                wantname=None,
-                wantver=None,
-            )
-        )
+        review_tracking.cmd_track(_track_cmdargs(identifier, series_id=series_id))
 
-    @mock.patch('b4.retrieve_messages')
-    @mock.patch('b4.LoreMailbox')
-    def test_track_new_version_of_archived_series_hints_forget(
+    @pytest.mark.parametrize(
+        'identifier,enroll,message',
+        [
+            pytest.param(
+                None,
+                False,
+                'Could not determine project identifier.',
+                id='no-identifier',
+            ),
+            pytest.param(
+                'not-enrolled',
+                False,
+                'Project not enrolled: not-enrolled',
+                id='unenrolled-project',
+            ),
+            pytest.param(
+                'retrieval-fail',
+                True,
+                'Could not retrieve series: test-msgid@example.com',
+                id='retrieval-returns-nothing',
+            ),
+        ],
+    )
+    def test_track_fails(
         self,
-        mock_mailbox_class: mock.Mock,
-        mock_retrieve: mock.Mock,
         gitdir: str,
         caplog: pytest.LogCaptureFixture,
+        identifier: Optional[str],
+        enroll: bool,
+        message: str,
     ) -> None:
-        """A new version folding into an archived series must hint at forget.
+        """Each early refusal of cmd_track exits 1 with its own reason.
 
-        Archived series are not shown in the review TUI, so the usual
-        "upgrade in the TUI" advice points at nothing the maintainer can
-        find (Mark Brown's partially-applied-series report).
+        cmd_track has many exit-1 paths, so the exit code alone cannot tell
+        which guard fired; the CRITICAL line names the one that did.
         """
-        cmdargs_enroll = argparse.Namespace(repo_path=gitdir, identifier='arch-hint')
-        review_tracking.cmd_enroll(cmdargs_enroll)
-        mock_retrieve.return_value = ('test-msgid', [mock.Mock()])
-
-        v1 = self._make_mock_lore_series(
-            revision=1, change_id='cid-arch', cover_msgid='arch-v1@example.com'
-        )
-        mbx_v1 = mock.Mock()
-        mbx_v1.series = {1: v1}
-        mbx_v1.get_series.return_value = v1
-        mock_mailbox_class.return_value = mbx_v1
-        self._track('arch-v1@example.com', 'arch-hint')
-
-        conn = review_tracking.get_db('arch-hint')
-        conn.execute("UPDATE series SET status = 'archived'")
-        conn.commit()
-        conn.close()
-
-        v2 = self._make_mock_lore_series(
-            revision=2, change_id='cid-arch', cover_msgid='arch-v2@example.com'
-        )
-        mbx_v2 = mock.Mock()
-        mbx_v2.series = {1: v1, 2: v2}
-        mbx_v2.get_series.return_value = v2
-        mock_mailbox_class.return_value = mbx_v2
-
-        with caplog.at_level(logging.INFO, logger='b4'):
-            self._track('arch-v2@example.com', 'arch-hint')
-
-        assert 'b4 review forget cid-arch' in caplog.text
-        assert 'Upgrade the series in the review TUI' not in caplog.text
-
-    @mock.patch('b4.review.tracking.resolve_identifier', return_value=None)
-    def test_track_fails_without_identifier(
-        self, mock_resolve: mock.Mock, tmp_path: pytest.TempPathFactory
-    ) -> None:
-        """Verify track fails when no identifier can be resolved."""
-        cmdargs = argparse.Namespace(
-            series_id='test-msgid@example.com',
-            identifier=None,
-            msgid=None,
-            noparent=False,
-            wantname=None,
-            wantver=None,
-        )
-        with pytest.raises(SystemExit) as exc_info:
+        if enroll:
+            _enroll(gitdir, identifier)
+        cmdargs = _track_cmdargs(identifier, series_id='test-msgid@example.com')
+        with (
+            mock.patch('b4.retrieve_messages', return_value=(None, None)),
+            caplog.at_level(logging.CRITICAL, logger='b4'),
+            pytest.raises(SystemExit) as exc_info,
+        ):
             review_tracking.cmd_track(cmdargs)
         assert exc_info.value.code == 1
-
-    @mock.patch('b4.retrieve_messages')
-    def test_track_fails_for_unenrolled_project(
-        self, mock_retrieve: mock.Mock, tmp_path: pytest.TempPathFactory
-    ) -> None:
-        """Verify track fails when project is not enrolled."""
-        cmdargs = argparse.Namespace(
-            series_id='test-msgid@example.com',
-            identifier='not-enrolled',
-            msgid=None,
-            noparent=False,
-            wantname=None,
-            wantver=None,
-        )
-        with pytest.raises(SystemExit) as exc_info:
-            review_tracking.cmd_track(cmdargs)
-        assert exc_info.value.code == 1
-
-    @mock.patch('b4.retrieve_messages')
-    def test_track_fails_when_retrieval_fails(
-        self, mock_retrieve: mock.Mock, gitdir: str
-    ) -> None:
-        """Verify track fails when series retrieval fails."""
-        cmdargs_enroll = argparse.Namespace(
-            repo_path=gitdir, identifier='retrieval-fail'
-        )
-        review_tracking.cmd_enroll(cmdargs_enroll)
-
-        mock_retrieve.return_value = (None, None)
-
-        cmdargs = argparse.Namespace(
-            series_id='test-msgid@example.com',
-            identifier='retrieval-fail',
-            msgid=None,
-            noparent=False,
-            wantname=None,
-            wantver=None,
-        )
-        with pytest.raises(SystemExit) as exc_info:
-            review_tracking.cmd_track(cmdargs)
-        assert exc_info.value.code == 1
+        assert message in caplog.messages
 
 
 class TestRevisions:
     """Tests for revision tracking helpers."""
 
-    def test_add_revision(self, tmp_path: pytest.TempPathFactory) -> None:
-        """Verify a revision can be added and retrieved."""
+    @pytest.mark.parametrize(
+        'extra,source,fingerprint',
+        [
+            # Auto-discovery passes neither, so a plain add is a heuristic guess.
+            pytest.param({}, 'heuristic', None, id='defaults'),
+            pytest.param(
+                {'fingerprint': 'fp-deadbeef', 'source': 'manual'},
+                'manual',
+                'fp-deadbeef',
+                id='explicit-fingerprint-and-source',
+            ),
+        ],
+    )
+    def test_add_revision(
+        self,
+        tmp_path: pytest.TempPathFactory,
+        extra: Dict[str, Any],
+        source: str,
+        fingerprint: Optional[str],
+    ) -> None:
+        """A revision reads back with every field it was added with, and a
+        plain add records a heuristic guess without a fingerprint."""
         conn = review_tracking.init_db('rev-add-test')
         review_tracking.add_revision(
             conn,
@@ -1121,16 +1069,20 @@ class TestRevisions:
             'msgid-v1@example.com',
             subject='Test v1',
             link='https://lore.kernel.org/r/msgid-v1',
+            **extra,
         )
         revs = review_tracking.get_revisions(conn, 'change-abc')
-        assert len(revs) == 1
-        assert revs[0]['change_id'] == 'change-abc'
-        assert revs[0]['revision'] == 1
-        assert revs[0]['message_id'] == 'msgid-v1@example.com'
-        assert revs[0]['subject'] == 'Test v1'
-        assert revs[0]['link'] == 'https://lore.kernel.org/r/msgid-v1'
-        assert revs[0]['found_at'] is not None
         conn.close()
+        assert len(revs) == 1
+        rev = revs[0]
+        assert rev['change_id'] == 'change-abc'
+        assert rev['revision'] == 1
+        assert rev['message_id'] == 'msgid-v1@example.com'
+        assert rev['subject'] == 'Test v1'
+        assert rev['link'] == 'https://lore.kernel.org/r/msgid-v1'
+        assert rev['found_at'] is not None
+        assert rev['source'] == source
+        assert rev['fingerprint'] == fingerprint
 
     def test_add_revision_idempotent(self, tmp_path: pytest.TempPathFactory) -> None:
         """Verify inserting the same revision twice results in one row."""
@@ -1269,6 +1221,7 @@ class TestUpdateSeriesStatus:
     """Tests for update_series_status()."""
 
     def test_updates_existing_series(self, tmp_path: pytest.TempPathFactory) -> None:
+        """The status of a tracked series is overwritten in place."""
         conn = review_tracking.init_db('status-update-test')
         review_tracking.add_series_to_db(
             conn,
@@ -1293,10 +1246,12 @@ class TestUpdateSeriesStatus:
     def test_noop_for_nonexistent_change_id(
         self, tmp_path: pytest.TempPathFactory
     ) -> None:
+        """An unknown change-id is ignored: no error, and no row is created."""
         conn = review_tracking.init_db('status-noop-test')
-        # Should not raise
         review_tracking.update_series_status(conn, 'nonexistent', 'reviewing')
+        count = conn.execute('SELECT COUNT(*) FROM series').fetchone()[0]
         conn.close()
+        assert count == 0
 
 
 class TestGitGetCommonDir:
@@ -1435,6 +1390,9 @@ class TestRescanBranches:
             # The branch of an older, archived revision says nothing about
             # the revision that is waiting now.
             ('waiting', None, 'deadbeef', 'waiting'),
+            # Accepted/thanked series are done with their branch, so a
+            # missing one is expected and must not turn them into 'gone'.
+            ('accepted', None, None, 'accepted'),
         ],
     )
     def test_rescan_marks_gone(
@@ -1445,7 +1403,8 @@ class TestRescanBranches:
         prior_sha: Optional[str],
         expected: str,
     ) -> None:
-        """Verify full rescan marks missing branches as 'gone'."""
+        """Verify full rescan marks missing branches as 'gone', but only for
+        series that are still expected to have one."""
         identifier = 'rescan-gone'
         conn = review_tracking.init_db(identifier)
         revision = 2 if prior_sha else 1
@@ -1505,35 +1464,6 @@ class TestRescanBranches:
         )
         row = cursor.fetchone()
         assert row is None
-        conn.close()
-
-    def test_rescan_preserves_non_active_statuses(self, gitdir: str) -> None:
-        """Verify full rescan does not mark accepted/thanked series as gone."""
-        identifier = 'rescan-preserve'
-        conn = review_tracking.init_db(identifier)
-        # Add an 'accepted' series with no branch — should NOT become 'gone'
-        review_tracking.add_series_to_db(
-            conn,
-            'accepted-change',
-            1,
-            'Accepted',
-            'Author',
-            'a@example.com',
-            '2024-01-15T10:00:00+00:00',
-            'msgid@example.com',
-            3,
-        )
-        review_tracking.update_series_status(conn, 'accepted-change', 'accepted')
-        conn.close()
-
-        review_tracking.rescan_branches(identifier, gitdir)
-
-        conn = review_tracking.get_db(identifier)
-        cursor = conn.execute(
-            'SELECT status FROM series WHERE change_id = ?', ('accepted-change',)
-        )
-        row = cursor.fetchone()
-        assert row['status'] == 'accepted'
         conn.close()
 
     def test_rescan_all_branches(self, gitdir: str) -> None:
@@ -1615,19 +1545,6 @@ class TestRescanBranches:
 
 class TestFollowupCounts:
     """Tests for message_count / seen_message_count tracking."""
-
-    def test_schema_has_followup_columns(
-        self, tmp_path: pytest.TempPathFactory
-    ) -> None:
-        """Verify fresh DB has message_count, seen_message_count, last_update_check, last_activity_at."""
-        conn = review_tracking.init_db('fc-schema-test')
-        cursor = conn.execute('PRAGMA table_info(series)')
-        col_names = {row[1] for row in cursor.fetchall()}
-        assert 'message_count' in col_names
-        assert 'seen_message_count' in col_names
-        assert 'last_update_check' in col_names
-        assert 'last_activity_at' in col_names
-        conn.close()
 
     def test_migration_adds_followup_columns(
         self, tmp_path: pytest.TempPathFactory
@@ -2359,19 +2276,10 @@ class TestBuildReplyFromComments:
 
 
 class TestFormatSnoozeUntil:
-    """Tests for the _format_snooze_until() display helper."""
+    """Tests for the _format_snooze_until() display helper.
 
-    @pytest.mark.parametrize(
-        'value,expected',
-        [
-            pytest.param('2026-04-01', 'until 2026-04-01', id='date-only'),
-            pytest.param('tag:v6.15-rc3', 'until tag v6.15-rc3', id='tag'),
-            pytest.param('NOT_A_DATE', 'NOT_A_DATE', id='invalid-datetime'),
-        ],
-    )
-    def test_literal_values(self, value: str, expected: str) -> None:
-        """Non-datetime values are formatted without computing a countdown."""
-        assert _format_snooze_until(value) == expected
+    Non-datetime values are covered in TestFormatSnoozeShort.test_literal_values.
+    """
 
     def test_expired_datetime(self) -> None:
         """A datetime in the past returns 'expired'."""
@@ -2441,8 +2349,10 @@ class TestFormatSnoozeShort:
         ],
     )
     def test_literal_values(self, value: str, expected: str) -> None:
-        """Non-datetime values match the details-pane wording."""
+        """Non-datetime values need no countdown, so the row and the details
+        pane word them the same way."""
         assert _format_snooze_short(value) == expected
+        assert _format_snooze_until(value) == expected
 
     @pytest.mark.parametrize(
         'value,year',
@@ -2574,28 +2484,6 @@ class TestGetExpiredSnoozedDatetime:
             assert result[0]['change_id'] == 'snooze-id'
         conn.close()
 
-    def test_mixed_date_and_datetime(self) -> None:
-        """Both legacy date-only and new datetime values handled together."""
-        conn = review_tracking.init_db('snooze-mixed')
-        past_dt = (
-            datetime.datetime.now(datetime.timezone.utc)
-            - datetime.timedelta(minutes=30)
-        ).isoformat()
-        yesterday = (
-            datetime.datetime.now(datetime.timezone.utc).date()
-            - datetime.timedelta(days=1)
-        ).isoformat()
-        future_dt = (
-            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5)
-        ).isoformat()
-        self._make_snoozed_series(conn, 'expired-dt', past_dt)
-        self._make_snoozed_series(conn, 'expired-date', yesterday)
-        self._make_snoozed_series(conn, 'still-sleeping', future_dt)
-        expired = review_tracking.get_expired_snoozed(conn)
-        expired_ids = {e['change_id'] for e in expired}
-        assert expired_ids == {'expired-dt', 'expired-date'}
-        conn.close()
-
     def test_get_tag_snoozed(self) -> None:
         """get_tag_snoozed returns only tag: prefixed entries."""
         conn = review_tracking.init_db('snooze-tag-query')
@@ -2635,16 +2523,6 @@ class TestAttestationDb:
             num_patches=2,
         )
 
-    def test_new_series_has_pending_attestation(self) -> None:
-        """Newly added series default to 'pending' attestation."""
-        conn = review_tracking.init_db('att-default')
-        self._add_test_series(conn)
-        row = conn.execute(
-            "SELECT attestation FROM series WHERE change_id = 'att-test-id'"
-        ).fetchone()
-        assert row[0] == 'pending'
-        conn.close()
-
     @pytest.mark.parametrize(
         'value',
         [
@@ -2666,25 +2544,12 @@ class TestAttestationDb:
         assert row[0] == value
         conn.close()
 
-    def test_update_attestation_overwrite(self) -> None:
-        """update_attestation() overwrites a previous value."""
-        ident = 'att-overwrite'
-        conn = review_tracking.init_db(ident)
-        self._add_test_series(conn)
-        conn.close()
-        review_tracking.update_attestation(ident, 'att-test-id', 1, 'none')
-        review_tracking.update_attestation(
-            ident, 'att-test-id', 1, 'signed:DKIM/kernel.org'
-        )
-        conn = review_tracking.get_db(ident)
-        row = conn.execute(
-            "SELECT attestation FROM series WHERE change_id = 'att-test-id'"
-        ).fetchone()
-        assert row[0] == 'signed:DKIM/kernel.org'
-        conn.close()
-
     def test_update_attestation_wrong_revision_no_crash(self) -> None:
-        """update_attestation() for a non-existent revision silently does nothing."""
+        """update_attestation() for a non-existent revision silently does nothing.
+
+        The row it does not touch keeps the 'pending' default a new series
+        starts with.
+        """
         ident = 'att-wrong-rev'
         conn = review_tracking.init_db(ident)
         self._add_test_series(conn)
@@ -3032,22 +2897,6 @@ class TestUpdateSeriesTrackingCounts:
 # ---------------------------------------------------------------------------
 
 
-def _track_cmdargs(identifier: str, **kwargs: Any) -> argparse.Namespace:
-    """Build the namespace "b4 review track" hands to cmd_track.
-
-    Mirrors what sp_rev_track defines, so the tests drive the same code path
-    the CLI does, with --no-stdin set so no test reads the real stdin.
-    """
-    defaults: Dict[str, Any] = {
-        'series_id': None,
-        'identifier': identifier,
-        'rethread': None,
-        'no_stdin': True,
-    }
-    defaults.update(kwargs)
-    return argparse.Namespace(**defaults)
-
-
 class TestCmdTrackCancellation:
     """cmd_track exits with code 130 when the network operation is interrupted."""
 
@@ -3145,16 +2994,6 @@ def _make_legacy_v8_db(identifier: str) -> str:
 class TestRevisionFingerprintSchema:
     """Tier 1: schema-v9 groundwork for manual revision linking."""
 
-    def test_revisions_has_fingerprint_and_source_columns(
-        self, tmp_path: pytest.TempPathFactory
-    ) -> None:
-        """Fresh databases carry fingerprint + source on the revisions table."""
-        conn = review_tracking.init_db('mrl-cols-test')
-        cols = {row[1] for row in conn.execute('PRAGMA table_info(revisions)')}
-        conn.close()
-        assert 'fingerprint' in cols
-        assert 'source' in cols
-
     def test_revisions_fingerprint_is_indexed(
         self, tmp_path: pytest.TempPathFactory
     ) -> None:
@@ -3195,32 +3034,6 @@ class TestRevisionFingerprintSchema:
 class TestRevisionSourceProvenance:
     """Tier 2: add_revision fingerprint/source contract and precedence."""
 
-    def test_add_revision_stores_fingerprint_and_source(
-        self, tmp_path: pytest.TempPathFactory
-    ) -> None:
-        conn = review_tracking.init_db('mrl-store-test')
-        review_tracking.add_revision(
-            conn,
-            'change-abc',
-            4,
-            'v4@example.com',
-            fingerprint='fp-deadbeef',
-            source='manual',
-        )
-        revs = review_tracking.get_revisions(conn, 'change-abc')
-        conn.close()
-        assert revs[0]['fingerprint'] == 'fp-deadbeef'
-        assert revs[0]['source'] == 'manual'
-
-    def test_add_revision_defaults_to_heuristic(
-        self, tmp_path: pytest.TempPathFactory
-    ) -> None:
-        conn = review_tracking.init_db('mrl-default-test')
-        review_tracking.add_revision(conn, 'change-abc', 1, 'v1@example.com')
-        revs = review_tracking.get_revisions(conn, 'change-abc')
-        conn.close()
-        assert revs[0]['source'] == 'heuristic'
-
     @pytest.mark.parametrize(
         'first,second',
         [
@@ -3255,7 +3068,7 @@ class TestRevisionSourceProvenance:
         conn = review_tracking.init_db('mrl-backfill-test')
         review_tracking.add_revision(conn, 'change-abc', 1, 'v1@example.com')
         review_tracking.add_revision(
-            conn, 'change-abc', 1, 'v1@example.com', fingerprint='fp-late'
+            conn, 'change-abc', 1, 'v1-resend@example.com', fingerprint='fp-late'
         )
         revs = review_tracking.get_revisions(conn, 'change-abc')
         conn.close()
@@ -3298,14 +3111,47 @@ class TestFindExistingChangeId:
     through its discovered older siblings, not the requested version itself.
     """
 
-    def test_matches_series_fingerprint(self, tmp_path: pytest.TempPathFactory) -> None:
-        """A discovered revision matches the tracked version's fingerprint.
-
-        The originally-tracked revision's fingerprint lives in the ``series``
-        table (auto-discovered revisions store none), so that is the signal
-        for a thread tracked by the b4 review track / update flow.
-        """
-        conn = review_tracking.init_db('fec-series-fp')
+    @pytest.mark.parametrize(
+        'linked_v1,probes,expected',
+        [
+            # The originally-tracked revision's fingerprint lives in the
+            # series table (auto-discovered revisions store none), so that is
+            # the signal for a thread tracked by the track/update flow.  The
+            # new version is probed first and misses; its discovered older
+            # sibling matches.
+            pytest.param(
+                False,
+                [('fp-v3', 'v3-cover@example.com'), ('fp-v2', 'v2-cover@example.com')],
+                'tracked-cid',
+                id='series-fingerprint',
+            ),
+            # Message-ids are the reliable signal: every auto-discovered
+            # revision records one even though it stores no fingerprint.
+            pytest.param(
+                True,
+                [(None, 'v1-cover@example.com'), (None, 'v3-cover@example.com')],
+                'tracked-cid',
+                id='revision-message-id',
+            ),
+            # An unrelated thread shares neither fingerprint nor message-id.
+            pytest.param(
+                False,
+                [('fp-other', 'other-cover@example.com'), (None, None)],
+                None,
+                id='no-match',
+            ),
+        ],
+    )
+    def test_find_existing_change_id(
+        self,
+        tmp_path: pytest.TempPathFactory,
+        linked_v1: bool,
+        probes: List[Tuple[Optional[str], Optional[str]]],
+        expected: Optional[str],
+    ) -> None:
+        """A tracked v2 is found through any discovered sibling that shares
+        its fingerprint or a recorded message-id, and nothing else matches."""
+        conn = review_tracking.init_db('fec')
         review_tracking.add_series_to_db(
             conn,
             change_id='tracked-cid',
@@ -3318,14 +3164,12 @@ class TestFindExistingChangeId:
             num_patches=1,
             fingerprint='fp-v2',
         )
-        # Probe with the *new* version first (no match), then the discovered
-        # older sibling whose fingerprint is on record.
-        found = review_tracking.find_existing_change_id(
-            conn,
-            [('fp-v3', 'v3-cover@example.com'), ('fp-v2', 'v2-cover@example.com')],
-        )
+        if linked_v1:
+            # Auto-discovered revision: message-id on record, no fingerprint.
+            review_tracking.add_revision(conn, 'tracked-cid', 1, 'v1-cover@example.com')
+        found = review_tracking.find_existing_change_id(conn, probes)
         conn.close()
-        assert found == 'tracked-cid'
+        assert found == expected
 
     def test_message_id_wins_over_colliding_fingerprint(
         self, tmp_path: pytest.TempPathFactory
@@ -3367,58 +3211,6 @@ class TestFindExistingChangeId:
         )
         conn.close()
         assert found == 'series-b'
-
-    def test_matches_revision_message_id(
-        self, tmp_path: pytest.TempPathFactory
-    ) -> None:
-        """A discovered revision matches a recorded revision message-id.
-
-        Message-ids are the reliable signal: every auto-discovered revision
-        records one even though it stores no fingerprint.
-        """
-        conn = review_tracking.init_db('fec-rev-msgid')
-        review_tracking.add_series_to_db(
-            conn,
-            change_id='tracked-cid',
-            revision=2,
-            subject='Tracked v2',
-            sender_name='A',
-            sender_email='a@example.com',
-            sent_at=None,
-            message_id='v2-cover@example.com',
-            num_patches=1,
-            fingerprint='fp-v2',
-        )
-        # Auto-discovered revision: message-id on record, no fingerprint.
-        review_tracking.add_revision(conn, 'tracked-cid', 1, 'v1-cover@example.com')
-        found = review_tracking.find_existing_change_id(
-            conn,
-            [(None, 'v1-cover@example.com'), (None, 'v3-cover@example.com')],
-        )
-        conn.close()
-        assert found == 'tracked-cid'
-
-    def test_no_match_returns_none(self, tmp_path: pytest.TempPathFactory) -> None:
-        """An unrelated thread (no shared fingerprint or message-id) misses."""
-        conn = review_tracking.init_db('fec-miss')
-        review_tracking.add_series_to_db(
-            conn,
-            change_id='tracked-cid',
-            revision=2,
-            subject='Tracked v2',
-            sender_name='A',
-            sender_email='a@example.com',
-            sent_at=None,
-            message_id='v2-cover@example.com',
-            num_patches=1,
-            fingerprint='fp-v2',
-        )
-        found = review_tracking.find_existing_change_id(
-            conn,
-            [('fp-other', 'other-cover@example.com'), (None, None)],
-        )
-        conn.close()
-        assert found is None
 
 
 # ---------------------------------------------------------------------------
@@ -3932,40 +3724,41 @@ class TestLinkRevisionWrapper:
         assert rev2['source'] == 'manual'
 
 
+def _non_patch_email() -> EmailMessage:
+    """A plain discussion message that forms no series."""
+    msg = EmailMessage()
+    msg['From'] = AUTHOR
+    msg['Subject'] = 'Re: some discussion'
+    msg['Message-Id'] = '<x@example.com>'
+    msg.set_content('just words, no patch')
+    return msg
+
+
 class TestFetchSeriesForLink:
-    """Tier 6 support: fetch_series_for_link() builds a series or returns None."""
+    """Tier 6 support: fetch_series_for_link() builds a series or returns None.
 
-    @mock.patch('b4.retrieve_messages')
-    def test_returns_series_on_success(self, mock_retrieve: mock.Mock) -> None:
-        msg = _patch_email('[PATCH v2] foo: fix bar', AUTHOR, '<v2@example.com>')
-        mock_retrieve.return_value = ('v2@example.com', [msg])
-        lser = review_tracking.fetch_series_for_link('v2@example.com')
-        assert lser is not None
-        assert lser.revision == 2
+    The success path is covered through link_revision() in
+    TestLinkRevisionWrapper.
+    """
 
-    @mock.patch('b4.retrieve_messages')
-    def test_returns_none_on_empty_fetch(self, mock_retrieve: mock.Mock) -> None:
-        mock_retrieve.return_value = ('x', [])
-        assert review_tracking.fetch_series_for_link('bogus@msgid') is None
-
-    @mock.patch('b4.retrieve_messages')
-    def test_returns_none_on_fetch_error(self, mock_retrieve: mock.Mock) -> None:
-        """A fetch that raises is swallowed and reported as None."""
-        mock_retrieve.side_effect = RuntimeError('lore unreachable')
-        assert review_tracking.fetch_series_for_link('x@example.com') is None
-
-    @mock.patch('b4.retrieve_messages')
-    def test_returns_none_for_non_patch_messages(
-        self, mock_retrieve: mock.Mock
-    ) -> None:
-        """Messages that don't form a parseable series yield None."""
-        msg = EmailMessage()
-        msg['From'] = AUTHOR
-        msg['Subject'] = 'Re: some discussion'
-        msg['Message-Id'] = '<x@example.com>'
-        msg.set_content('just words, no patch')
-        mock_retrieve.return_value = ('x', [msg])
-        assert review_tracking.fetch_series_for_link('x@example.com') is None
+    @pytest.mark.parametrize(
+        'retrieve',
+        [
+            pytest.param({'return_value': ('x', [])}, id='empty-fetch'),
+            pytest.param(
+                {'side_effect': RuntimeError('lore unreachable')}, id='fetch-raises'
+            ),
+            pytest.param(
+                {'return_value': ('x', [_non_patch_email()])}, id='not-a-series'
+            ),
+        ],
+    )
+    def test_returns_none(self, retrieve: Dict[str, Any]) -> None:
+        """Nothing fetched, a failed fetch, or no parseable series all yield
+        None, so the link flow can report "not found" before touching the
+        database."""
+        with mock.patch('b4.retrieve_messages', **retrieve):
+            assert review_tracking.fetch_series_for_link('x@example.com') is None
 
 
 # ---------------------------------------------------------------------------
@@ -4033,14 +3826,6 @@ def _make_legacy_v9_db(identifier: str) -> str:
 class TestSchemaV10Rethread:
     """Layer 1: per-revision rethread tracking lands in schema v10."""
 
-    def test_revisions_has_is_rethreaded_column(
-        self, tmp_path: pytest.TempPathFactory
-    ) -> None:
-        conn = review_tracking.init_db('rt-up-cols')
-        cols = {row[1] for row in conn.execute('PRAGMA table_info(revisions)')}
-        conn.close()
-        assert 'is_rethreaded' in cols
-
     def test_migration_v9_to_v10_adds_column_and_keeps_rows(
         self, tmp_path: pytest.TempPathFactory
     ) -> None:
@@ -4060,27 +3845,24 @@ class TestSchemaV10Rethread:
 class TestAddRevisionRethreadFlag:
     """Layer 1: add_revision stores the flag and never downgrades it."""
 
-    def test_flag_round_trips(self, tmp_path: pytest.TempPathFactory) -> None:
-        conn = review_tracking.init_db('rt-up-flag')
-        review_tracking.add_revision(
-            conn, 'cid', 2, 'v2@example.com', is_rethreaded=True
-        )
-        revs = review_tracking.get_revisions(conn, 'cid')
-        conn.close()
-        assert revs[0]['is_rethreaded']
-
     def test_flag_not_downgraded_on_readd(
         self, tmp_path: pytest.TempPathFactory
     ) -> None:
+        """The flag is stored, and a later heuristic re-add keeps it.
+
+        A rethreaded revision can only be refetched from its stored patch
+        list, so losing the flag would break its next upgrade.
+        """
         conn = review_tracking.init_db('rt-up-flag-keep')
         review_tracking.add_revision(
             conn, 'cid', 2, 'v2@example.com', is_rethreaded=True
         )
-        # A later heuristic re-add (no flag) must not clear it.
+        stored = review_tracking.get_revisions(conn, 'cid')[0]['is_rethreaded']
         review_tracking.add_revision(conn, 'cid', 2, 'v2@example.com')
         revs = review_tracking.get_revisions(conn, 'cid')
         conn.close()
-        assert revs[0]['is_rethreaded']
+        assert bool(stored) is True
+        assert bool(revs[0]['is_rethreaded']) is True
 
 
 class TestRecordDiscoveredRethreaded:
@@ -4575,9 +4357,12 @@ class TestCmdTrackRethreadUpgrade:
     """Layer 2 (integration): rethreaded vN+1 links onto a tracked vN."""
 
     def test_rethreaded_upgrade_records_patches_and_flag(self, gitdir: str) -> None:
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier='rt-up-track')
-        )
+        """A rethreaded v6 folds into tracked v5 with its patch list and flag.
+
+        Without the stored patches the rethreaded revision could not be
+        refetched on upgrade, since lore has no single thread for it.
+        """
+        _enroll(gitdir, 'rt-up-track')
         # An already-tracked v5 under change-id cid-A.
         conn = review_tracking.get_db('rt-up-track')
         review_tracking.add_series_to_db(
@@ -4639,7 +4424,12 @@ class TestCmdTrackRethreadUpgrade:
         conn.close()
         assert r6 is not None
         assert r6['is_rethreaded']
-        assert len(patches) >= 1
+        # Every present message is stored, the cover at position 0; patches
+        # 2 and 3 are missing from the mocked series.
+        assert [(p['position'], p['message_id']) for p in patches] == [
+            (0, 'v6-cover@example.com'),
+            (1, 'v6-p1@example.com'),
+        ]
         assert cids == {'cid-A'}
 
 
@@ -5303,8 +5093,7 @@ class TestCmdForget:
     """Tests for cmd_forget()."""
 
     def _enroll_and_seed(self, gitdir: str, identifier: str) -> None:
-        cmdargs = argparse.Namespace(repo_path=gitdir, identifier=identifier)
-        review_tracking.cmd_enroll(cmdargs)
+        _enroll(gitdir, identifier)
         conn = review_tracking.get_db(identifier)
         review_tracking.add_series_to_db(
             conn,
@@ -5347,21 +5136,36 @@ class TestCmdForget:
         conn.close()
         return counts
 
+    @pytest.mark.parametrize(
+        'answer,series_id',
+        [
+            # The series row records the v1 message-id; v2 is only in the
+            # revisions table, so both lookups are exercised.
+            pytest.param('y', 'gone-v2@example.com', id='revision-msgid'),
+            pytest.param('yes', 'gone-v1@example.com', id='series-msgid'),
+        ],
+    )
     def test_forget_confirmed(
-        self, gitdir: str, monkeypatch: pytest.MonkeyPatch
+        self,
+        gitdir: str,
+        monkeypatch: pytest.MonkeyPatch,
+        answer: str,
+        series_id: str,
     ) -> None:
-        """Confirming erases every record of the series, and only that one."""
+        """Confirming erases every record of the series and its leftover
+        review branch, and nothing of any other series."""
         self._enroll_and_seed(gitdir, 'forget-yes')
-        monkeypatch.setattr('builtins.input', lambda _prompt: 'y')
-        cmdargs = argparse.Namespace(
-            series_id='gone-v2@example.com', identifier='forget-yes'
-        )
+        ecode, _ = b4.git_run_command(gitdir, ['branch', 'b4/review/cid-gone'])
+        assert ecode == 0
+        monkeypatch.setattr('builtins.input', lambda _prompt: answer)
+        cmdargs = argparse.Namespace(series_id=series_id, identifier='forget-yes')
         review_tracking.cmd_forget(cmdargs)
         assert self._rows_left('forget-yes', 'cid-gone') == {
             'series': 0,
             'revisions': 0,
             'series_patches': 0,
         }
+        assert not b4.git_branch_exists(gitdir, 'b4/review/cid-gone')
         assert self._rows_left('forget-yes', 'cid-keep')['series'] == 1
 
     def test_forget_declined(
@@ -5396,21 +5200,6 @@ class TestCmdForget:
         with pytest.raises(SystemExit) as excinfo:
             review_tracking.cmd_forget(cmdargs)
         assert excinfo.value.code == 1
-
-    def test_forget_deletes_review_branch(
-        self, gitdir: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A leftover review branch is deleted along with the records."""
-        self._enroll_and_seed(gitdir, 'forget-branch')
-        ecode, _ = b4.git_run_command(gitdir, ['branch', 'b4/review/cid-gone'])
-        assert ecode == 0
-        monkeypatch.setattr('builtins.input', lambda _prompt: 'yes')
-        cmdargs = argparse.Namespace(
-            series_id='gone-v1@example.com', identifier='forget-branch'
-        )
-        review_tracking.cmd_forget(cmdargs)
-        assert not b4.git_branch_exists(gitdir, 'b4/review/cid-gone')
-        assert self._rows_left('forget-branch', 'cid-gone')['series'] == 0
 
     def test_forget_refuses_checked_out_branch(
         self, gitdir: str, monkeypatch: pytest.MonkeyPatch
@@ -5773,9 +5562,7 @@ class TestCmdTrackRetrievalFailure:
         self, gitdir: str, caplog: pytest.LogCaptureFixture
     ) -> None:
         """conftest pins b4.can_network off, as --offline-mode does."""
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier='track-offline')
-        )
+        _enroll(gitdir, 'track-offline')
 
         with caplog.at_level(logging.CRITICAL, logger='b4'):
             with pytest.raises(SystemExit) as excinfo:
@@ -5797,9 +5584,7 @@ class TestCmdTrackRetrievalFailure:
         is -- and the handler must pass that text through rather than
         substitute a report of its own.
         """
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier='track-nombox')
-        )
+        _enroll(gitdir, 'track-nombox')
         missing = tmp_path / 'nonexistent.mbox'
 
         with mock.patch(
@@ -5820,9 +5605,7 @@ class TestCmdTrackRetrievalFailure:
         request; leaving it behind would have the next Ctrl-C in the process
         cancel a request that is no longer running.
         """
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier='track-sigint')
-        )
+        _enroll(gitdir, 'track-sigint')
         before = signal.getsignal(signal.SIGINT)
 
         with pytest.raises(SystemExit):
@@ -5832,9 +5615,7 @@ class TestCmdTrackRetrievalFailure:
 
     def test_unrelated_exceptions_still_propagate(self, gitdir: str) -> None:
         """Only LookupError is turned into an exit; nothing else is swallowed."""
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier='track-propagate')
-        )
+        _enroll(gitdir, 'track-propagate')
 
         with mock.patch(
             'b4.retrieve_messages', side_effect=RuntimeError('something else')
@@ -5853,9 +5634,7 @@ class TestCmdTrackRetrievalFailure:
         handler around the whole retrieval would have turned into "CRITICAL:
         list index out of range" and exit 1.
         """
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier='track-lookup')
-        )
+        _enroll(gitdir, 'track-lookup')
         monkeypatch.setattr(b4, 'can_network', True)
         msgs = series_msgs('lookup', AUTHOR, 1, 2)
 
@@ -5890,49 +5669,53 @@ class TestGetCurrentRevisionState:
         conn.commit()
         return conn
 
-    def test_live_revision_wins_over_an_archived_one(self) -> None:
-        """The archived leftover of an upgrade never speaks for the series."""
-        conn = self._seed('state-live', [(2, 'archived'), (3, 'reviewing')])
-        assert review_tracking.get_current_revision_state(conn, 'cid') == (
-            'reviewing',
-            3,
-        )
-        conn.close()
-
-    def test_live_revision_wins_even_when_it_is_the_older_one(self) -> None:
-        """Highest live, not highest revision: v3 can be abandoned before v2."""
-        conn = self._seed('state-older', [(2, 'reviewing'), (3, 'archived')])
-        assert review_tracking.get_current_revision_state(conn, 'cid') == (
-            'reviewing',
-            2,
-        )
-        conn.close()
-
-    def test_newest_of_several_live_revisions_wins(self) -> None:
-        """Among live rows the newest revision is the one being worked on."""
-        conn = self._seed('state-newest', [(2, 'reviewing'), (3, 'replied')])
-        assert review_tracking.get_current_revision_state(conn, 'cid') == ('replied', 3)
-        conn.close()
-
-    def test_snoozed_counts_as_live(self) -> None:
-        """The TUI hides only archived rows, so a snoozed series is still shown."""
-        conn = self._seed('state-snoozed', [(2, 'archived'), (3, 'snoozed')])
-        assert review_tracking.get_current_revision_state(conn, 'cid') == ('snoozed', 3)
-        conn.close()
-
-    def test_newest_archived_stands_in_when_all_are_archived(self) -> None:
-        """A wholly archived series is described by its last revision."""
-        conn = self._seed('state-dead', [(2, 'archived'), (3, 'archived')])
-        assert review_tracking.get_current_revision_state(conn, 'cid') == (
-            'archived',
-            3,
-        )
-        conn.close()
-
-    def test_null_status_reads_as_new_and_counts_as_live(self) -> None:
-        """A row with no status is not archived, and reports the column default."""
-        conn = self._seed('state-null', [(2, 'archived'), (3, None)])
-        assert review_tracking.get_current_revision_state(conn, 'cid') == ('new', 3)
+    @pytest.mark.parametrize(
+        'rows,expected',
+        [
+            # The archived leftover of an upgrade never speaks for the series.
+            pytest.param(
+                [(2, 'archived'), (3, 'reviewing')],
+                ('reviewing', 3),
+                id='live-beats-archived',
+            ),
+            # Highest live, not highest revision: v3 can be abandoned before v2.
+            pytest.param(
+                [(2, 'reviewing'), (3, 'archived')],
+                ('reviewing', 2),
+                id='older-live-wins',
+            ),
+            # Among live rows the newest revision is the one being worked on.
+            pytest.param(
+                [(2, 'reviewing'), (3, 'replied')],
+                ('replied', 3),
+                id='newest-live-wins',
+            ),
+            # The TUI hides only archived rows, so a snoozed series is shown.
+            pytest.param(
+                [(2, 'archived'), (3, 'snoozed')],
+                ('snoozed', 3),
+                id='snoozed-is-live',
+            ),
+            # A wholly archived series is described by its last revision.
+            pytest.param(
+                [(2, 'archived'), (3, 'archived')],
+                ('archived', 3),
+                id='all-archived',
+            ),
+            # A row with no status is not archived, and reports the default.
+            pytest.param(
+                [(2, 'archived'), (3, None)],
+                ('new', 3),
+                id='null-status-is-new-and-live',
+            ),
+        ],
+    )
+    def test_current_revision_state(
+        self, rows: List[Tuple[int, Optional[str]]], expected: Tuple[str, int]
+    ) -> None:
+        """The live revision with the highest number stands for the series."""
+        conn = self._seed('state', rows)
+        assert review_tracking.get_current_revision_state(conn, 'cid') == expected
         conn.close()
 
     def test_untracked_change_id_is_unknown(self) -> None:
@@ -5995,9 +5778,7 @@ class TestCmdTrackAlreadyTrackedState:
         earlier rowid and the lower key in the UNIQUE (change_id, revision)
         index that serves the lookup.
         """
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier=identifier)
-        )
+        _enroll(gitdir, identifier)
         conn = review_tracking.get_db(identifier)
         for revision in (2, 3):
             review_tracking.add_series_to_db(
@@ -6036,42 +5817,51 @@ class TestCmdTrackAlreadyTrackedState:
         ):
             review_tracking.cmd_track(cmdargs)
 
-    def test_live_revision_is_reported_not_the_archived_leftover(
-        self, gitdir: str, caplog: pytest.LogCaptureFixture
+    @pytest.mark.parametrize(
+        ('v3_status', 'advice'),
+        [
+            # v3 is under review, so re-tracking at v4 offers the TUI upgrade.
+            pytest.param(
+                'reviewing',
+                ['  Upgrade the series in the review TUI to the new version.'],
+                id='live',
+            ),
+            # With every revision archived the TUI shows nothing, so the
+            # advice is to forget it (Mark Brown's partially-applied-series
+            # report: the TUI advice pointed at nothing he could find).
+            pytest.param(
+                'archived',
+                [
+                    '  This series is archived and not shown in the TUI.',
+                    f'  Use "b4 review forget {CHANGE_ID}" to erase it and'
+                    ' track afresh.',
+                ],
+                id='archived',
+            ),
+        ],
+    )
+    def test_new_revision_reports_the_live_revision(
+        self,
+        gitdir: str,
+        caplog: pytest.LogCaptureFixture,
+        v3_status: str,
+        advice: List[str],
     ) -> None:
-        """v3 is under review, so re-tracking at v4 offers the TUI upgrade."""
-        identifier = 'state-live-track'
-        self._seed_upgraded_series(gitdir, identifier, 'reviewing')
+        """Re-tracking at v4 names the live revision and gives advice to match.
+
+        Forgetting erases the rows and deletes the review branch, so it is
+        offered only when the TUI no longer shows the series.
+        """
+        identifier = f'state-new-track-{v3_status}'
+        self._seed_upgraded_series(gitdir, identifier, v3_status)
 
         with caplog.at_level(logging.INFO, logger='b4'):
             self._track(identifier, revision=4)
 
-        assert (
-            f'Series already tracked as {self.CHANGE_ID} (status: reviewing, v3)'
-            in caplog.text
-        )
-        assert 'Recorded new revision(s): v4' in caplog.text
-        assert 'Upgrade the series in the review TUI' in caplog.text
-        assert 'This series is archived' not in caplog.text
-        assert 'review forget' not in caplog.text
-
-    def test_wholly_archived_series_still_gets_the_forget_advice(
-        self, gitdir: str, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """With every revision archived the TUI shows nothing, so forget it."""
-        identifier = 'state-dead-track'
-        self._seed_upgraded_series(gitdir, identifier, 'archived')
-
-        with caplog.at_level(logging.INFO, logger='b4'):
-            self._track(identifier, revision=4)
-
-        assert (
-            f'Series already tracked as {self.CHANGE_ID} (status: archived, v3)'
-            in caplog.text
-        )
-        assert 'This series is archived and not shown in the TUI.' in caplog.text
-        assert f'Use "b4 review forget {self.CHANGE_ID}"' in caplog.text
-        assert 'Upgrade the series in the review TUI' not in caplog.text
+        header = f'Series already tracked as {self.CHANGE_ID} (status: {v3_status}, v3)'
+        assert header in caplog.messages
+        report = caplog.messages[caplog.messages.index(header) :]
+        assert report == [header, '  Recorded new revision(s): v4', *advice]
 
     @pytest.mark.parametrize(
         ('v3_status', 'advice', 'not_advice'),
@@ -6122,9 +5912,7 @@ class TestCmdTrackRethreadOffline:
     def test_refuses_without_querying_lore(
         self, gitdir: str, caplog: pytest.LogCaptureFixture
     ) -> None:
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier='rt-offline')
-        )
+        _enroll(gitdir, 'rt-offline')
         cmdargs = _track_cmdargs(
             'rt-offline', rethread=['one@example.com', 'two@example.com']
         )
@@ -6166,20 +5954,8 @@ class TestRetrieveSeriesMessagesOffline:
             'is_rethreaded': True,
         }
 
-    def test_refuses_without_querying_lore(self) -> None:
-        """Not one of the stored patches is fetched before the refusal."""
-        series = self._seed('rt-offline-fetch')
-
-        with mock.patch('b4.get_pi_thread_by_msgid') as mock_thread:
-            with pytest.raises(
-                LookupError, match='Cannot retrieve threads from remote in offline mode'
-            ):
-                b4.review.retrieve_series_messages(series, 'rt-offline-fetch')
-
-        mock_thread.assert_not_called()
-
     def test_refusal_matches_the_normal_path_word_for_word(self) -> None:
-        """Callers must not be able to tell the two paths apart.
+        """Both paths refuse before any fetch, in the same words.
 
         Nothing downstream should come to treat an offline rethreaded series
         as a different kind of failure from an offline ordinary one, and the
@@ -6188,14 +5964,17 @@ class TestRetrieveSeriesMessagesOffline:
         series = self._seed('rt-offline-same')
         seen: List[str] = []
 
-        for is_rethreaded in (True, False):
-            with pytest.raises(LookupError) as exc_info:
-                b4.review.retrieve_series_messages(
-                    {**series, 'is_rethreaded': is_rethreaded}, 'rt-offline-same'
-                )
-            seen.append(str(exc_info.value))
+        with mock.patch('b4.get_pi_thread_by_msgid') as mock_thread:
+            for is_rethreaded in (True, False):
+                with pytest.raises(LookupError) as exc_info:
+                    b4.review.retrieve_series_messages(
+                        {**series, 'is_rethreaded': is_rethreaded}, 'rt-offline-same'
+                    )
+                seen.append(str(exc_info.value))
 
         assert seen == ['Cannot retrieve threads from remote in offline mode'] * 2
+        # Not one of the stored patches is fetched before the refusal.
+        mock_thread.assert_not_called()
 
 
 def _parse_b4_args(argv: List[str]) -> argparse.Namespace:
@@ -6219,36 +5998,32 @@ class TestCmdTrackHonoursNoStdin:
     the caller had asked it to leave alone.
     """
 
-    def test_no_stdin_leaves_the_pipe_alone(
-        self, gitdir: str, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier='nostdin-gate')
-        )
-        cmdargs = _parse_b4_args(
-            ['--no-stdin', 'review', 'track', '-i', 'nostdin-gate']
-        )
+    @staticmethod
+    def _parsed_no_stdin(identifier: str) -> argparse.Namespace:
+        return _parse_b4_args(['--no-stdin', 'review', 'track', '-i', identifier])
 
-        with mock.patch(
-            'b4.get_msgid_from_stdin', return_value='piped@example.com'
-        ) as mock_stdin:
-            with caplog.at_level(logging.CRITICAL, logger='b4'):
-                with pytest.raises(SystemExit) as excinfo:
-                    review_tracking.cmd_track(cmdargs)
-
-        mock_stdin.assert_not_called()
-        assert excinfo.value.code == 1
-        assert 'No series identifier provided' in caplog.text
-
-    def test_a_hand_assembled_namespace_leaves_the_pipe_alone(
-        self, gitdir: str, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A namespace without no_stdin defaults to True here too."""
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier='nostdin-gate-default')
-        )
-        cmdargs = _track_cmdargs('nostdin-gate-default')
+    @staticmethod
+    def _hand_built(identifier: str) -> argparse.Namespace:
+        cmdargs = _track_cmdargs(identifier)
         delattr(cmdargs, 'no_stdin')
+        return cmdargs
+
+    @pytest.mark.parametrize(
+        'build',
+        [
+            pytest.param('_parsed_no_stdin', id='no-stdin-flag'),
+            # A namespace without no_stdin defaults to True here too.
+            pytest.param('_hand_built', id='hand-built-namespace'),
+        ],
+    )
+    def test_the_pipe_is_left_alone(
+        self, gitdir: str, caplog: pytest.LogCaptureFixture, build: str
+    ) -> None:
+        """With --no-stdin, or a namespace built by code, stdin is never read
+        and the missing series identifier is reported instead."""
+        identifier = f'nostdin-gate{build}'
+        _enroll(gitdir, identifier)
+        cmdargs = getattr(self, build)(identifier)
 
         with mock.patch(
             'b4.get_msgid_from_stdin', return_value='piped@example.com'
@@ -6259,15 +6034,13 @@ class TestCmdTrackHonoursNoStdin:
 
         mock_stdin.assert_not_called()
         assert excinfo.value.code == 1
-        assert 'No series identifier provided' in caplog.text
+        assert 'No series identifier provided' in caplog.messages
 
     def test_stdin_is_still_read_without_no_stdin(
         self, gitdir: str, caplog: pytest.LogCaptureFixture
     ) -> None:
         """The gate must not cost the piped-message workflow its input."""
-        review_tracking.cmd_enroll(
-            argparse.Namespace(repo_path=gitdir, identifier='nostdin-open')
-        )
+        _enroll(gitdir, 'nostdin-open')
         cmdargs = _parse_b4_args(['review', 'track', '-i', 'nostdin-open'])
 
         with mock.patch(
