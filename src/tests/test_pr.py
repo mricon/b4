@@ -195,15 +195,23 @@ def test_repo_ref_returns_none_when_unresolved(monkeypatch: pytest.MonkeyPatch) 
 # ---------------------------------------------------------------------------
 # fetch_remote: validation and the actual fetch
 # ---------------------------------------------------------------------------
-def test_fetch_remote_into_fetch_head(prremote: Dict[str, str]) -> None:
+@pytest.mark.parametrize(
+    'ty_track', [pytest.param(True, id='ty-track'), pytest.param(False, id='skip-ty')]
+)
+def test_fetch_remote_into_fetch_head(prremote: Dict[str, str], ty_track: bool) -> None:
+    """The tip lands in FETCH_HEAD, with a ty record unless told otherwise.
+
+    The record is what lets "b4 ty" thank the sender later.
+    """
     _msg, lmsg = _make_lmsg(prremote)
-    ecode = b4.pr.fetch_remote(None, lmsg, check_sig=False)
+    ecode = b4.pr.fetch_remote(None, lmsg, check_sig=False, ty_track=ty_track)
     assert ecode == 0
     fetched = b4.git_get_command_lines(None, ['rev-parse', 'FETCH_HEAD'])[0]
     assert fetched == prremote['tip']
-    # The fetch also records a ty tracking file for the tip.
     prfile = os.path.join(b4.get_data_dir(), f'{prremote["tip"]}.pr')
-    assert os.path.exists(prfile)
+    assert os.path.exists(prfile) is ty_track
+    if not ty_track:
+        return
     with open(prfile, encoding='utf-8') as fh:
         data = json.load(fh)
     assert data['msgid'] == 'pull-1@example.com'
@@ -235,14 +243,6 @@ def test_fetch_remote_rejects_bad_pr_data(
     setattr(lmsg, attr, value)
     ecode = b4.pr.fetch_remote(None, lmsg, check_sig=False)
     assert ecode == 1
-
-
-def test_fetch_remote_skip_ty(prremote: Dict[str, str]) -> None:
-    _msg, lmsg = _make_lmsg(prremote)
-    ecode = b4.pr.fetch_remote(None, lmsg, check_sig=False, ty_track=False)
-    assert ecode == 0
-    prfile = os.path.join(b4.get_data_dir(), f'{prremote["tip"]}.pr')
-    assert not os.path.exists(prfile)
 
 
 # ---------------------------------------------------------------------------
@@ -307,18 +307,6 @@ def test_main_present_only_in_unrelated_branch_still_fetches(
     assert os.path.exists(os.path.join(b4.get_data_dir(), f'{prremote["tip"]}.pr'))
 
 
-def test_main_not_present_fetches(
-    prremote: Dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    msg, lmsg = _make_lmsg(prremote)
-    _patch_main_lookups(monkeypatch, msg, lmsg)
-    cmdargs = _parse_main_args([])
-    b4.pr.main(cmdargs)
-    fetched = b4.git_get_command_lines(None, ['rev-parse', 'FETCH_HEAD'])[0]
-    assert fetched == prremote['tip']
-    assert os.path.exists(os.path.join(b4.get_data_dir(), f'{prremote["tip"]}.pr'))
-
-
 def test_main_fetch_into_branch(
     prremote: Dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -345,11 +333,10 @@ def test_main_no_pr_info_errors(monkeypatch: pytest.MonkeyPatch) -> None:
 # explode: turning a pull request into a patch series
 # ---------------------------------------------------------------------------
 def test_explode_generates_patches(prremote: Dict[str, str]) -> None:
+    """A pull request explodes into one patch per commit it brings in."""
     _msg, lmsg = _make_lmsg(prremote)
     msgs = b4.pr.explode(None, lmsg)
-    assert len(msgs) >= 1
-    subjects = ' '.join((m.get('Subject') or '') for m in msgs)
-    assert 'pull-file' in subjects.lower()
+    assert [m.get('Subject') for m in msgs] == ['[PATCH] Add pull-file']
 
 
 # ---------------------------------------------------------------------------
@@ -442,7 +429,8 @@ def test_main_thanks_record_and_pw_review_state(
     """The .pr record follows the knob; the Patchwork update never does.
 
     already_present covers the early exit for a pull request that is
-    already in the tree, which records state without fetching.
+    already in the tree, which records state without fetching; otherwise
+    the pull request is fetched into FETCH_HEAD.
     """
     b4.MAIN_CONFIG['thanks-record'] = cfg_val
     tip = (
@@ -459,6 +447,8 @@ def test_main_thanks_record_and_pw_review_state(
         assert e.value.code == 1
     else:
         b4.pr.main(cmdargs)
+        fetched = b4.git_get_command_lines(None, ['rev-parse', 'FETCH_HEAD'])[0]
+        assert fetched == prremote['tip']
 
     prfile = os.path.join(b4.get_data_dir(), f'{lmsg.pr_tip_commit}.pr')
     assert os.path.exists(prfile) is expect_record
