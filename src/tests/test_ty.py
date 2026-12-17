@@ -3,7 +3,7 @@ import logging
 import os
 import pathlib
 from email.message import EmailMessage
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
 import pytest
@@ -51,17 +51,31 @@ def test_render_ty_review_layout() -> None:
     sections = _review_sections()
     buf = b4.ty.render_ty_review(sections)
     text = buf.decode('utf-8')
-    assert '+ [PATCH 0/2] Add frobnicator support' in text
-    assert '+ [GIT PULL] frobnicator updates' in text
-    # Details are '#' comments, not markable item lines.
-    assert '    # From: Foo Bar <foo@example.com>' in text
-    assert '    # Sent: Mon, 1 Jan 2026 00:00:00 +0000' in text
-    assert '    # Link: https://lore.kernel.org/r/cover-1@example.com' in text
-    # The resolved commit-ids sit between '---' separators, Applied at the end.
-    assert '    # ---' in text
-    assert '    # [1/2] commit-id: 1a2b3c4d5e6f' in text
-    assert '    # merge-commit: 9f8e7d6c5b4a' in text
-    assert '    # Applied: Wed, 3 Jan 2026 12:00:00 -0500' in text
+    # The help text at the top is left out: only the item layout matters here.
+    items = ''.join(
+        line for line in text.splitlines(keepends=True) if not line.startswith('#')
+    )
+    assert items == (
+        '+ [PATCH 0/2] Add frobnicator support\n'
+        '    # From: Foo Bar <foo@example.com>\n'
+        '    # Sent: Mon, 1 Jan 2026 00:00:00 +0000\n'
+        '    # Link: https://lore.kernel.org/r/cover-1@example.com\n'
+        '    # ---\n'
+        '    # [1/2] commit-id: 1a2b3c4d5e6f\n'
+        '    # [2/2] commit-id: 2b3c4d5e6f70\n'
+        '    # ---\n'
+        '    # Applied: Wed, 3 Jan 2026 12:00:00 -0500\n'
+        '\n'
+        '+ [GIT PULL] frobnicator updates\n'
+        '    # From: Bar Foo <bar@example.com>\n'
+        '    # Sent: Tue, 2 Jan 2026 00:00:00 +0000\n'
+        '    # Link: https://lore.kernel.org/r/pull-2@example.com\n'
+        '    # ---\n'
+        '    # merge-commit: 9f8e7d6c5b4a\n'
+        '    # ---\n'
+        '    # Applied: Thu, 4 Jan 2026 09:30:00 -0500\n'
+        '\n'
+    )
     # A freshly rendered buffer skips nothing.
     assert b4.ty.parse_ty_review(buf, sections) == set()
 
@@ -829,60 +843,52 @@ def test_generate_thanks_unreadable_template(
 
 
 @pytest.mark.parametrize(
-    'conf,flag,orig_cc,expected',
+    'conf,flag,orig,expected',
     [
         # Out of the box we are left out, even when the original Cc'd us
-        (None, False, 'test@example.com, o@example.com', ['o@example.com']),
-        ('never', False, 'TEST@example.com, o@example.com', ['o@example.com']),
-        ('never', False, '', []),
+        (None, False, {'cc': 'test@example.com, o@example.com'}, ['o@example.com']),
+        ('never', False, {'cc': 'TEST@example.com, o@example.com'}, ['o@example.com']),
+        ('never', False, {'cc': ''}, []),
         # "no" neither adds us nor takes us out
-        ('no', False, '', []),
+        ('no', False, {'cc': ''}, []),
         (
             'no',
             False,
-            'test@example.com, o@example.com',
+            {'cc': 'test@example.com, o@example.com'},
             ['test@example.com', 'o@example.com'],
         ),
         # "yes" or --me-too: a copy lands in our inbox even when the
         # original never Cc'd us, which is the point of asking for one
-        ('yes', False, '', ['test@example.com']),
-        ('never', True, '', ['test@example.com']),
+        ('yes', False, {'cc': ''}, ['test@example.com']),
+        ('never', True, {'cc': ''}, ['test@example.com']),
         # Asked for twice, or already Cc'd: still only one copy
-        ('yes', True, '', ['test@example.com']),
+        ('yes', True, {'cc': ''}, ['test@example.com']),
         (
             'yes',
             False,
-            'TEST@example.com, o@example.com',
+            {'cc': 'TEST@example.com, o@example.com'},
             ['TEST@example.com', 'o@example.com'],
         ),
+        # Being in To already counts as having a copy, so no Cc is added
+        ('yes', False, {'to': 'list@example.com, test@example.com'}, []),
     ],
 )
 def test_make_reply_me_too(
     monkeypatch: pytest.MonkeyPatch,
     conf: Optional[str],
     flag: bool,
-    orig_cc: str,
+    orig: Dict[str, str],
     expected: List[str],
 ) -> None:
     """b4.ty-me-too adds, keeps or drops our address; --me-too means yes."""
     if conf is not None:
         monkeypatch.setitem(b4.MAIN_CONFIG, 'ty-me-too', conf)
     jsondata = _am_jsondata('0123456789abcdef0123456789abcdef01234567')
-    jsondata['cc'] = orig_cc
+    jsondata.update(orig)
     cmdargs = mock.Mock(metoo=flag, since=None)
     msg = b4.ty.make_reply('Thanks!', jsondata, None, cmdargs)
     ccs = [addr for _, addr in email.utils.getaddresses(msg.get_all('cc', []))]
     assert ccs == expected
-
-
-def test_make_reply_me_too_already_in_to(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Being in To already counts as having a copy, so no Cc is added."""
-    monkeypatch.setitem(b4.MAIN_CONFIG, 'ty-me-too', 'yes')
-    jsondata = _am_jsondata('0123456789abcdef0123456789abcdef01234567')
-    jsondata['to'] = 'list@example.com, test@example.com'
-    cmdargs = mock.Mock(metoo=False, since=None)
-    msg = b4.ty.make_reply('Thanks!', jsondata, None, cmdargs)
-    assert msg['Cc'] is None
 
 
 def test_make_reply_me_too_never_keeps_us_as_addressee() -> None:
@@ -950,102 +956,124 @@ def test_generate_am_thanks_subset(
     assert thanks_line + between + '[1/1] frobnicate\n' in body
 
 
+_QUEUE_SHA = '9a8b' * 10
+_B4_REPO = 'https://git.kernel.org/pub/scm/utils/b4/b4.git'
+_B4_CHECKURL = f'{_B4_REPO}/commit/?id={_QUEUE_SHA}'
+_SHORTLINK = f'https://git.kernel.org/username/c/{_QUEUE_SHA[:12]}'
+_SPI_REPO = 'https://example.com/spi.git'
+_QUEUE_HEADERS = ('X-Check-URL', 'X-Check-Commit', 'X-Check-Repo', 'X-Check-Branch')
+
+
+@pytest.fixture
+def queue_repo(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> str:
+    """A fresh repository as the cwd; the thanks queue lives in its .git."""
+    repo = str(tmp_path / 'repo')
+    _init_repo(repo)
+    monkeypatch.chdir(repo)
+    return repo
+
+
+def _queue_test_message(
+    change_id: str = 'test-change-id',
+    revision: int = 1,
+    checkurl: str = _B4_CHECKURL,
+    **kwargs: Any,
+) -> None:
+    """Queue a minimal thanks message; *kwargs* go to queue_message()."""
+    msg = EmailMessage()
+    msg['Subject'] = 'Re: [PATCH] test'
+    msg.set_content('Thanks!')
+    b4.ty.queue_message(msg, checkurl, change_id, revision, **kwargs)
+
+
+def _queued(change_id: str = 'test-change-id', revision: int = 1) -> EmailMessage:
+    """Parse a queued message, which must exist."""
+    qdir = b4.ty._get_queue_dir()
+    parsed = b4.ty._parse_queue_file(os.path.join(qdir, f'{change_id}-v{revision}.msg'))
+    assert parsed is not None
+    return parsed
+
+
+@pytest.mark.parametrize(
+    'checkurl,kwargs,check_repo_config,expected',
+    [
+        # Commit and repository both come from a full commit URL
+        pytest.param(
+            _B4_CHECKURL,
+            {},
+            None,
+            [_B4_CHECKURL, _QUEUE_SHA, _B4_REPO, None],
+            id='derived-from-url',
+        ),
+        # A shortlink holds neither: the repo comes from
+        # b4.thanks-check-repo and the commit from checkcommit
+        pytest.param(
+            _SHORTLINK,
+            {'checkcommit': _QUEUE_SHA},
+            'https://example.com/r.git',
+            [_SHORTLINK, _QUEUE_SHA, 'https://example.com/r.git', None],
+            id='shortlink-mask',
+        ),
+        # Explicit checkrepo/checkbranch are recorded verbatim, bypassing
+        # mask derivation entirely
+        pytest.param(
+            _SHORTLINK,
+            {
+                'checkcommit': _QUEUE_SHA,
+                'checkrepo': _SPI_REPO,
+                'checkbranch': 'for-next',
+            },
+            None,
+            [_SHORTLINK, _QUEUE_SHA, _SPI_REPO, 'for-next'],
+            id='explicit-repo-and-branch',
+        ),
+    ],
+)
 def test_queue_message_check_headers(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch,
+    queue_repo: str,
+    checkurl: str,
+    kwargs: Dict[str, Any],
+    check_repo_config: Optional[str],
+    expected: List[Optional[str]],
 ) -> None:
-    """Queueing records X-Check-Commit/X-Check-Repo alongside X-Check-URL."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
-    fullsha = 'ab12' * 10
-    checkurl = f'https://git.kernel.org/pub/scm/utils/b4/b4.git/commit/?id={fullsha}'
-    msg = EmailMessage()
-    msg['Subject'] = 'Re: [PATCH] test'
-    msg.set_content('Thanks!')
-    b4.ty.queue_message(msg, checkurl, 'test-change-id', 1)
-    qdir = b4.ty._get_queue_dir()
-    parsed = b4.ty._parse_queue_file(os.path.join(qdir, 'test-change-id-v1.msg'))
-    assert parsed is not None
-    assert parsed['X-Check-URL'] == checkurl
-    assert parsed['X-Check-Commit'] == fullsha
-    assert parsed['X-Check-Repo'] == 'https://git.kernel.org/pub/scm/utils/b4/b4.git'
+    """Queueing records where delivery must look for the commit: the
+    X-Check-* headers name the commit, repository and branch to check."""
+    if check_repo_config is not None:
+        monkeypatch.setitem(b4.MAIN_CONFIG, 'thanks-check-repo', check_repo_config)
+    _queue_test_message(checkurl=checkurl, **kwargs)
+    parsed = _queued()
+    assert [parsed[hdr] for hdr in _QUEUE_HEADERS] == expected
 
 
-def test_queue_message_shortlink_mask(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+@pytest.mark.parametrize(
+    'checkurl,kwargs,expected_call',
+    [
+        pytest.param(_B4_CHECKURL, {}, (_QUEUE_SHA, _B4_REPO, ''), id='repo-from-url'),
+        # With a recorded branch, reachability is checked from exactly the
+        # branch the thanks message names
+        pytest.param(
+            _SHORTLINK,
+            {
+                'checkcommit': _QUEUE_SHA,
+                'checkrepo': _SPI_REPO,
+                'checkbranch': 'for-next',
+            },
+            (_QUEUE_SHA, _SPI_REPO, 'for-next'),
+            id='recorded-branch',
+        ),
+    ],
+)
+def test_process_queue_holds_unpublished(
+    monkeypatch: pytest.MonkeyPatch,
+    queue_repo: str,
+    checkurl: str,
+    kwargs: Dict[str, Any],
+    expected_call: Tuple[str, str, str],
 ) -> None:
-    """With a shortlink mask the repo comes from b4.thanks-check-repo and
-    the commit from the explicit checkcommit argument."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
-    monkeypatch.setitem(
-        b4.MAIN_CONFIG, 'thanks-check-repo', 'https://example.com/r.git'
-    )
-    fullsha = 'cd34' * 10
-    msg = EmailMessage()
-    msg['Subject'] = 'Re: [PATCH] test'
-    msg.set_content('Thanks!')
-    checkurl = f'https://git.kernel.org/username/c/{fullsha[:12]}'
-    b4.ty.queue_message(msg, checkurl, 'test-change-id', 2, checkcommit=fullsha)
-    qdir = b4.ty._get_queue_dir()
-    parsed = b4.ty._parse_queue_file(os.path.join(qdir, 'test-change-id-v2.msg'))
-    assert parsed is not None
-    assert parsed['X-Check-Commit'] == fullsha
-    assert parsed['X-Check-Repo'] == 'https://example.com/r.git'
-
-
-def test_queue_message_explicit_repo_and_branch(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Explicit checkrepo/checkbranch are recorded verbatim, bypassing
-    mask derivation entirely."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
-    fullsha = 'fa11' * 10
-    msg = EmailMessage()
-    msg['Subject'] = 'Re: [PATCH] test'
-    msg.set_content('Thanks!')
-    checkurl = f'https://git.kernel.org/username/c/{fullsha[:12]}'
-    b4.ty.queue_message(
-        msg,
-        checkurl,
-        'test-change-id',
-        3,
-        checkcommit=fullsha,
-        checkrepo='https://example.com/spi.git',
-        checkbranch='for-next',
-    )
-    qdir = b4.ty._get_queue_dir()
-    parsed = b4.ty._parse_queue_file(os.path.join(qdir, 'test-change-id-v3.msg'))
-    assert parsed is not None
-    assert parsed['X-Check-Commit'] == fullsha
-    assert parsed['X-Check-Repo'] == 'https://example.com/spi.git'
-    assert parsed['X-Check-Branch'] == 'for-next'
-
-
-def test_process_queue_passes_branch(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Delivery verifies reachability from the exact branch the thanks
-    message names, when the queue entry recorded one."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
-    fullsha = 'ba55' * 10
-    msg = EmailMessage()
-    msg['Subject'] = 'Re: [PATCH] test'
-    msg.set_content('Thanks!')
-    b4.ty.queue_message(
-        msg,
-        f'https://git.kernel.org/username/c/{fullsha[:12]}',
-        'test-change-id',
-        1,
-        checkcommit=fullsha,
-        checkrepo='https://example.com/spi.git',
-        checkbranch='for-next',
-    )
+    """A queued message whose commit is not reachable on the public repo
+    stays queued, and the reachability check gets the recorded values."""
+    _queue_test_message(checkurl=checkurl, **kwargs)
 
     calls: List[Tuple[str, str, str]] = []
 
@@ -1056,82 +1084,47 @@ def test_process_queue_passes_branch(
         return False
 
     monkeypatch.setattr(b4, 'commit_reachable_on_remote', fake_reachable)
-    delivered, pending, dseries = b4.ty.process_queue()
-    assert (delivered, pending, dseries) == (0, 1, [])
-    assert calls == [(fullsha, 'https://example.com/spi.git', 'for-next')]
-
-
-def test_process_queue_holds_unpublished(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A queued message whose commit is not reachable on the public repo
-    stays queued, and the reachability check gets the header values."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
-    fullsha = 'ef56' * 10
-    checkurl = f'https://git.kernel.org/pub/scm/utils/b4/b4.git/commit/?id={fullsha}'
-    msg = EmailMessage()
-    msg['Subject'] = 'Re: [PATCH] test'
-    msg.set_content('Thanks!')
-    b4.ty.queue_message(msg, checkurl, 'test-change-id', 1)
-
-    calls: List[Tuple[str, str]] = []
-
-    def fake_reachable(
-        commit: str, repo_url: str, branch: str = '', gitdir: Optional[str] = None
-    ) -> Optional[bool]:
-        calls.append((commit, repo_url))
-        return False
-
-    monkeypatch.setattr(b4, 'commit_reachable_on_remote', fake_reachable)
-    delivered, pending, dseries = b4.ty.process_queue()
-    assert (delivered, pending, dseries) == (0, 1, [])
-    assert calls == [(fullsha, 'https://git.kernel.org/pub/scm/utils/b4/b4.git')]
+    assert b4.ty.process_queue() == (0, 1, [])
+    assert calls == [expected_call]
     qdir = b4.ty._get_queue_dir()
     assert os.path.exists(os.path.join(qdir, 'test-change-id-v1.msg'))
 
 
 def test_queue_message_atomic_write(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, queue_repo: str
 ) -> None:
-    """Queue files appear atomically: no temp leftovers in the queue dir."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
-    msg = EmailMessage()
-    msg['Subject'] = 'Re: [PATCH] test'
-    msg.set_content('Thanks!')
-    b4.ty.queue_message(msg, 'https://example.com/c/abcdef123456', 'cid', 1)
+    """A queue file appears whole or not at all.
+
+    Delivery may scan the queue at any moment, so a write that fails part
+    way must not leave a .msg behind for it to send.
+    """
+
+    def fail_rename(src: str, dst: str) -> None:
+        raise OSError('disk full')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'rename', fail_rename)
+        with pytest.raises(OSError, match='disk full'):
+            _queue_test_message('cid')
     qdir = b4.ty._get_queue_dir()
-    entries = os.listdir(qdir)
-    assert 'cid-v1.msg' in entries
-    assert not [f for f in entries if f.endswith('.tmp')]
+    assert [f for f in os.listdir(qdir) if f.endswith('.msg')] == []
+
+    # The next attempt replaces whatever the failed one left behind
+    _queue_test_message('cid')
+    assert os.listdir(qdir) == ['cid-v1.msg']
 
 
-def _queue_test_message(
-    change_id: str = 'test-change-id',
-    revision: int = 1,
-    archive_after: bool = False,
-) -> str:
-    """Queue a minimal thanks message; returns the expected full sha."""
-    fullsha = '9a8b' * 10
-    checkurl = f'https://git.kernel.org/pub/scm/utils/b4/b4.git/commit/?id={fullsha}'
-    msg = EmailMessage()
-    msg['Subject'] = 'Re: [PATCH] test'
-    msg.set_content('Thanks!')
-    b4.ty.queue_message(msg, checkurl, change_id, revision, archive_after=archive_after)
-    return fullsha
+def _always_reachable(
+    commit: str, repo_url: str, branch: str = '', gitdir: Optional[str] = None
+) -> bool:
+    return True
 
 
 def test_process_queue_lock_held(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, queue_repo: str
 ) -> None:
     """A second delivery run must fail fast while the lock is held, and
     succeed normally once it is released."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
     _queue_test_message()
     monkeypatch.setattr(
         b4,
@@ -1146,19 +1139,12 @@ def test_process_queue_lock_held(
 
 
 def test_process_queue_check_only(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, queue_repo: str
 ) -> None:
     """check_only reports what would be delivered without sending or
     moving anything."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
     _queue_test_message()
-    monkeypatch.setattr(
-        b4,
-        'commit_reachable_on_remote',
-        lambda commit, repo_url, branch='', gitdir=None: True,
-    )
+    monkeypatch.setattr(b4, 'commit_reachable_on_remote', _always_reachable)
 
     def _no_send(dryrun: bool = False) -> Tuple[None, str]:
         raise AssertionError('check_only must not open an smtp connection')
@@ -1170,42 +1156,34 @@ def test_process_queue_check_only(
     )
     assert (delivered, pending) == (1, 0)
     assert dseries == [('test-change-id', 1)]
-    assert 'Would deliver: Re: [PATCH] test' in statuses
+    assert statuses == ['Checking: Re: [PATCH] test', 'Would deliver: Re: [PATCH] test']
     qdir = b4.ty._get_queue_dir()
     assert os.path.exists(os.path.join(qdir, 'test-change-id-v1.msg'))
 
 
 def test_process_queue_explicit_topdir(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, queue_repo: str
 ) -> None:
     """The queue of an explicitly-given repository is processed even when
     the current directory is not inside it (cron -i __all__)."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
     _queue_test_message()
-    monkeypatch.setattr(
-        b4,
-        'commit_reachable_on_remote',
-        lambda commit, repo_url, branch='', gitdir=None: True,
-    )
+    monkeypatch.setattr(b4, 'commit_reachable_on_remote', _always_reachable)
     outside = tmp_path / 'elsewhere'
     outside.mkdir()
     monkeypatch.chdir(str(outside))
     assert b4.ty.get_queued_count() == 0
-    assert b4.ty.get_queued_count(topdir=repo) == 1
-    delivered, pending, _dseries = b4.ty.process_queue(check_only=True, topdir=repo)
+    assert b4.ty.get_queued_count(topdir=queue_repo) == 1
+    delivered, pending, _dseries = b4.ty.process_queue(
+        check_only=True, topdir=queue_repo
+    )
     assert (delivered, pending) == (1, 0)
 
 
 def test_process_queue_finalizes_thanked(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, queue_repo: str
 ) -> None:
     """Delivering a queued message marks the series 'thanked' in the
     tracking database."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
     _add_tracked_series('cronproj')
 
     _queue_test_message()
@@ -1264,14 +1242,9 @@ def _mock_delivery(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(b4, 'send_mail', lambda *args, **kwargs: 1)
 
 
-def test_queue_message_archive_after_header(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
+def test_queue_message_archive_after_header(queue_repo: str) -> None:
     """archive_after rides on the queued message as an internal header;
     without it the header is absent."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
     qdir = b4.ty._get_queue_dir()
 
     _queue_test_message('plain-cid')
@@ -1286,13 +1259,10 @@ def test_queue_message_archive_after_header(
 
 
 def test_process_queue_archives_after_send(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, queue_repo: str
 ) -> None:
     """A delivered message with the archive-after flag archives the series,
     and the internal header does not leak into the sent mail."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
     _add_tracked_series('cronproj')
     _queue_test_message(archive_after=True)
     _mock_delivery(monkeypatch)
@@ -1310,20 +1280,37 @@ def test_process_queue_archives_after_send(
     )
     assert (delivered, pending) == (1, 0)
     assert _series_status('cronproj') == 'archived'
-    assert 'Re: [PATCH] test + archived' in statuses
+    assert statuses == ['Checking: Re: [PATCH] test', 'Re: [PATCH] test + archived']
     assert len(sent_msgs) == 1
     assert 'X-B4-Archive-After-Send' not in sent_msgs[0]
 
 
-def test_process_queue_keeps_series_with_newer_revision(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+@pytest.mark.parametrize(
+    'seed,reason',
+    [
+        # A newer revision is known by delivery time
+        pytest.param(
+            {'revisions': [1, 2]}, 'newer revision available', id='newer-revision'
+        ),
+        # The status drifted away from 'accepted' between queueing and
+        # delivery (e.g. back to reviewing)
+        pytest.param(
+            {'status': 'reviewing'},
+            'series status changed since queueing',
+            id='status-drift',
+        ),
+    ],
+)
+def test_process_queue_keeps_series_when_archive_is_unsafe(
+    monkeypatch: pytest.MonkeyPatch,
+    queue_repo: str,
+    seed: Dict[str, Any],
+    reason: str,
 ) -> None:
-    """The archive is skipped when a newer revision is known by delivery
-    time; the series stays 'thanked' for the maintainer to deal with."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
-    _add_tracked_series('cronproj', revisions=[1, 2])
+    """The archive-after-send is skipped when the maintainer may still
+    need the series; it stays 'thanked' for them to deal with, and the
+    progress line says why."""
+    _add_tracked_series('cronproj', **seed)
     _queue_test_message(archive_after=True)
     _mock_delivery(monkeypatch)
 
@@ -1333,41 +1320,17 @@ def test_process_queue_keeps_series_with_newer_revision(
     )
     assert delivered == 1
     assert _series_status('cronproj') == 'thanked'
-    assert 'Re: [PATCH] test (not archived: newer revision available)' in statuses
-
-
-def test_process_queue_keeps_series_after_status_drift(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """The archive is skipped when the series status drifted away from
-    'accepted' between queueing and delivery (e.g. back to reviewing)."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
-    _add_tracked_series('cronproj', status='reviewing')
-    _queue_test_message(archive_after=True)
-    _mock_delivery(monkeypatch)
-
-    statuses: List[str] = []
-    delivered, _pending, _dseries = b4.ty.process_queue(
-        identifier='cronproj', progress_cb=lambda c, t, s: statuses.append(s)
-    )
-    assert delivered == 1
-    assert _series_status('cronproj') != 'archived'
-    assert (
-        'Re: [PATCH] test (not archived: series status changed since queueing)'
-        in statuses
-    )
+    assert statuses == [
+        'Checking: Re: [PATCH] test',
+        f'Re: [PATCH] test (not archived: {reason})',
+    ]
 
 
 def test_process_queue_does_not_resurrect_archived(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, queue_repo: str
 ) -> None:
     """Delivering a queued thanks for a series that was manually archived
     in the meantime must not flip it back to 'thanked'."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
     _add_tracked_series('cronproj', status='archived')
     _queue_test_message()
     _mock_delivery(monkeypatch)
@@ -1378,14 +1341,11 @@ def test_process_queue_does_not_resurrect_archived(
 
 
 def test_process_queue_skips_archive_when_checked_out(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, queue_repo: str
 ) -> None:
     """A checked-out review branch is left alone by delivery cleanup:
     no tracking-commit write, no archive.  The DB still records
     'thanked' — the fact of the sent thanks."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
     _commit_empty('base')
     _add_tracked_series('cronproj')
     review_branch = 'b4/review/test-change-id'
@@ -1398,24 +1358,24 @@ def test_process_queue_skips_archive_when_checked_out(
     with mock.patch('b4.review.update_tracking_status') as mock_uts:
         delivered, _pending, _dseries = b4.ty.process_queue(
             identifier='cronproj',
-            topdir=repo,
+            topdir=queue_repo,
             progress_cb=lambda c, t, s: statuses.append(s),
         )
     assert delivered == 1
     mock_uts.assert_not_called()
     assert _series_status('cronproj') == 'thanked'
-    assert 'Re: [PATCH] test (not archived: branch is checked out)' in statuses
+    assert statuses == [
+        'Checking: Re: [PATCH] test',
+        'Re: [PATCH] test (not archived: branch is checked out)',
+    ]
     assert b4.git_branch_exists(None, review_branch)
 
 
 def test_process_queue_updates_parked_branch(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, queue_repo: str
 ) -> None:
     """Control: with the review branch parked, delivery still writes the
     'thanked' status to its tracking commit."""
-    repo = str(tmp_path / 'repo')
-    _init_repo(repo)
-    monkeypatch.chdir(repo)
     _commit_empty('base')
     _add_tracked_series('cronproj')
     review_branch = 'b4/review/test-change-id'
@@ -1426,7 +1386,7 @@ def test_process_queue_updates_parked_branch(
 
     with mock.patch('b4.review.update_tracking_status') as mock_uts:
         delivered, _pending, _dseries = b4.ty.process_queue(
-            identifier='cronproj', topdir=repo
+            identifier='cronproj', topdir=queue_repo
         )
     assert delivered == 1
     mock_uts.assert_called_once()
