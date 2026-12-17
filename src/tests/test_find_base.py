@@ -185,16 +185,19 @@ class TestCheckAppliesClean:
         assert got == [[a], [], [a, b, c], [b, c]]
 
     def test_matches_an_older_commit(self, repo: Dict[str, str]) -> None:
+        """A series made on c2 applies there, but not on master.
+
+        On master b.txt has changed since and c.txt is gone.
+        """
         path = repo['repo']
-        lser = _series(
-            [
-                ('a.txt', _blob(path, repo['c2'], 'a.txt')),
-                ('b.txt', _blob(path, repo['c2'], 'b.txt')),
-                ('c.txt', _blob(path, repo['c2'], 'c.txt')),
-            ]
-        )
+        indexes = [
+            ('a.txt', _blob(path, repo['c2'], 'a.txt')),
+            ('b.txt', _blob(path, repo['c2'], 'b.txt')),
+            ('c.txt', _blob(path, repo['c2'], 'c.txt')),
+        ]
+        lser = _series(indexes)
         assert lser.check_applies_clean(path, repo['c2']) == (3, [])
-        assert len(lser.check_applies_clean(path, 'HEAD')[1]) == 2
+        assert lser.check_applies_clean(path, 'HEAD') == (3, indexes[1:])
 
 
 class TestGitMapBlobsToCommits:
