@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import copy
 import email.message
 import email.utils
@@ -8,7 +9,7 @@ import json
 import logging
 import mailbox
 import os
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, Generator, Iterator, List, Optional, Tuple, Union
 from unittest import mock
 
 import pytest
@@ -27,6 +28,7 @@ from .helpers.tracking import (
     create_review_branch,
     make_tracking_data,
     seed_db,
+    seed_series,
 )
 
 # The address-helper functions exposed via review_tui live in a module that
@@ -130,21 +132,61 @@ class TestRenderQuotedDiffWithComments:
                 assert not out_line.startswith('> ')
                 assert not out_line.startswith('| ')
 
-    def test_external_comment_uses_pipe_prefix(self) -> None:
-        """External comments are prefixed with '| '."""
-        all_reviews: Dict[str, Any] = {
-            'other@example.com': {
-                'name': 'Other',
-                'comments': [
-                    {'path': 'b/lib/helpers.c', 'line': 12, 'text': 'Looks wrong.'},
-                ],
-            },
+    @pytest.mark.parametrize(
+        'path,line,render_kwargs,provenance,expected_block',
+        [
+            pytest.param(
+                'b/lib/helpers.c',
+                12,
+                {},
+                None,
+                '> +\tptr = kzalloc(sizeof(*ptr), GFP_KERNEL);\n'
+                '\n'
+                '| Other <other@example.com>:\n'
+                '|\n'
+                '| Looks wrong.\n'
+                '\n'
+                '> +\tptr->field = value;\n',
+                id='diff-line',
+            ),
+            pytest.param(
+                ':message',
+                1,
+                {'commit_msg': 'Subject\n\nFirst body line.'},
+                'https://lore.kernel.org/test',
+                '> First body line.\n'
+                '\n'
+                '| Other <other@example.com>:\n'
+                '|\n'
+                '| Looks wrong.\n'
+                '|\n'
+                '| via: https://lore.kernel.org/test\n'
+                '\n',
+                id='commit-msg-line-with-provenance',
+            ),
+        ],
+    )
+    def test_external_comment_uses_pipe_prefix(
+        self,
+        path: str,
+        line: int,
+        render_kwargs: Dict[str, Any],
+        provenance: Optional[str],
+        expected_block: str,
+    ) -> None:
+        """Another reviewer's comment is rendered read-only behind '| ',
+        attributed, with its provenance, right under the line it is about,
+        so it cannot be mistaken for text the maintainer will send."""
+        other: Dict[str, Any] = {
+            'name': 'Other',
+            'comments': [{'path': path, 'line': line, 'text': 'Looks wrong.'}],
         }
+        if provenance:
+            other['provenance'] = provenance
         result = review._render_quoted_diff_with_comments(
-            SIMPLE_DIFF, all_reviews, 'me@example.com'
+            SIMPLE_DIFF, {'other@example.com': other}, 'me@example.com', **render_kwargs
         )
-        assert '| Looks wrong.' in result
-        assert '| Other <other@example.com>:' in result
+        assert expected_block in result
 
     def test_mixed_own_and_external(self) -> None:
         """Own and external comments at the same position."""
@@ -175,37 +217,17 @@ class TestRenderQuotedDiffWithComments:
         # already enough to separate it from the external review.
         assert lines[own_index + 1 : external_index] == ['']
 
-    def test_cross_file_comments(self) -> None:
-        """Comments in different files render correctly."""
-        all_reviews: Dict[str, Any] = {
-            'me@example.com': {
-                'name': 'Me',
-                'comments': [
-                    {'path': 'b/src/a.c', 'line': 6, 'text': 'Comment in a.c'},
-                    {'path': 'b/src/b.c', 'line': 2, 'text': 'Comment in b.c'},
-                ],
-            },
-        }
-        result = review._render_quoted_diff_with_comments(
-            TWO_FILE_DIFF, all_reviews, 'me@example.com'
-        )
-        assert 'Comment in a.c' in result
-        assert 'Comment in b.c' in result
-
     def test_editor_instructions_at_top(self) -> None:
-        """Rendered output starts with # instruction lines."""
+        """The buffer opens with a block of # instruction lines that runs up to
+        the first quoted line, and none of it comes back as a comment."""
         result = review._render_quoted_diff_with_comments(
             SIMPLE_DIFF, {}, 'me@example.com'
         )
         lines = result.splitlines()
-        # First non-empty line should be an instruction
-        assert lines[0].startswith('# ')
-        # Instructions end before the first quoted diff line
-        instruction_lines = [line for line in lines if line.startswith('#')]
-        assert len(instruction_lines) >= 3
-        # _extract_editor_comments should strip them
-        comments = review._extract_editor_comments(result)
-        assert not any(c['text'].startswith('#') for c in comments)
+        first_quote = next(i for i, line in enumerate(lines) if line.startswith('>'))
+        assert first_quote >= 3
+        assert all(line.startswith('#') for line in lines[:first_quote])
+        assert review._extract_editor_comments(result) == []
 
     def test_commit_msg_quoted_before_diff(self) -> None:
         """Commit message body is quoted before the diff when provided."""
@@ -223,27 +245,6 @@ class TestRenderQuotedDiffWithComments:
         body_idx = lines.index('> This is the body.')
         diff_idx = next(i for i, line in enumerate(lines) if 'diff --git' in line)
         assert body_idx < diff_idx
-
-    def test_commit_msg_external_comment(self) -> None:
-        """External comments on commit message lines use | prefix."""
-        all_reviews: Dict[str, Any] = {
-            'other@example.com': {
-                'name': 'Other',
-                'provenance': 'https://lore.kernel.org/test',
-                'comments': [
-                    {'path': ':message', 'line': 1, 'text': 'Ext msg comment'},
-                ],
-            },
-        }
-        result = review._render_quoted_diff_with_comments(
-            SIMPLE_DIFF,
-            all_reviews,
-            'me@example.com',
-            commit_msg='Subject\n\nFirst body line.',
-        )
-        assert '| Ext msg comment' in result
-        assert '| Other <other@example.com>:' in result
-        assert '| via: https://lore.kernel.org/test' in result
 
     def test_preamble_comment_rendered(self) -> None:
         """Preamble comments (line 0) are rendered before the commit message."""
@@ -335,32 +336,11 @@ class TestExtractEditorComments:
             '>  \treturn 0;\n'
         )
         comments = review._extract_editor_comments(edited)
-        assert len(comments) == 1
-        assert '#define arm_smmu_kdump_is_attach_deferred NULL' in comments[0]['text']
-        # The leading header is still gone.
-        assert '# Review patch for' not in comments[0]['text']
-
-    def test_instruction_lines_stripped(self) -> None:
-        """Lines starting with # are ignored."""
-        edited = (
-            '# Review patch for: test\n'
-            '#\n'
-            '> diff --git a/lib/helpers.c b/lib/helpers.c\n'
-            '> --- a/lib/helpers.c\n'
-            '> +++ b/lib/helpers.c\n'
-            '> @@ -10,6 +10,8 @@ void setup(struct ctx *ctx)\n'
-            '>  \tint ret;\n'
-            '>  \n'
-            '> +\tptr = kzalloc(sizeof(*ptr), GFP_KERNEL);\n'
-            '\n'
-            'My comment.\n'
-            '\n'
-            '> +\tptr->field = value;\n'
-            '>  \treturn 0;\n'
-        )
-        comments = review._extract_editor_comments(edited)
-        assert len(comments) == 1
-        assert comments[0]['text'] == 'My comment.'
+        # The leading instruction header is gone, the maintainer's own
+        # #define line is kept verbatim.
+        assert [c['text'] for c in comments] == [
+            'I had written\n\n#define arm_smmu_kdump_is_attach_deferred NULL'
+        ]
 
     def test_pipe_prefix_lines_stripped(self) -> None:
         """Lines starting with | are ignored (external comments)."""
@@ -422,40 +402,86 @@ class TestExtractEditorComments:
 class TestQuotedEditorRoundTrip:
     """Tests for render → edit → extract round-trip."""
 
-    def test_single_comment_round_trip(self) -> None:
-        """A single comment survives render → extract."""
-        comments = [{'path': 'b/lib/helpers.c', 'line': 12, 'text': 'Check this'}]
+    @pytest.mark.parametrize(
+        'diff,comments,render_kwargs',
+        [
+            pytest.param(
+                SIMPLE_DIFF,
+                [{'path': 'b/lib/helpers.c', 'line': 12, 'text': 'Check this'}],
+                {},
+                id='diff-line',
+            ),
+            pytest.param(
+                TWO_FILE_DIFF,
+                [
+                    {'path': 'b/src/a.c', 'line': 6, 'text': 'Note A'},
+                    {'path': 'b/src/b.c', 'line': 2, 'text': 'Note B'},
+                ],
+                {},
+                id='two-files',
+            ),
+            pytest.param(
+                SIMPLE_DIFF,
+                [{'path': ':message', 'line': 1, 'text': 'Body comment'}],
+                {'commit_msg': 'Subject\n\nFirst body line.\nSecond line.'},
+                id='commit-msg-line',
+            ),
+            pytest.param(
+                SIMPLE_DIFF,
+                [{'path': ':message', 'line': 0, 'text': 'General note'}],
+                {'commit_msg': 'Subject\n\nBody line.'},
+                id='commit-msg-preamble',
+            ),
+            pytest.param(
+                SIMPLE_DIFF,
+                [{'path': _review.BASEMENT_PATH, 'line': 2, 'text': 'Re: v2 note'}],
+                {'basement': 'Changelog:\nv2: fixed the thing'},
+                id='basement-line',
+            ),
+            pytest.param(
+                SIMPLE_DIFF,
+                [{'path': _review.BASEMENT_PATH, 'line': 0, 'text': 'Overall note'}],
+                {'basement': 'Some rationale here.'},
+                id='basement-preamble',
+            ),
+            pytest.param(
+                SIMPLE_DIFF,
+                [
+                    {'path': ':message', 'line': 1, 'text': 'Msg comment'},
+                    {
+                        'path': _review.BASEMENT_PATH,
+                        'line': 1,
+                        'text': 'Basement comment',
+                    },
+                    {'path': 'b/lib/helpers.c', 'line': 12, 'text': 'Diff comment'},
+                ],
+                {
+                    'commit_msg': 'Subject\n\nFirst body line.',
+                    'basement': 'Rationale for this approach.',
+                },
+                id='message-basement-and-diff',
+            ),
+        ],
+    )
+    def test_comments_round_trip(
+        self,
+        diff: str,
+        comments: List[Dict[str, Any]],
+        render_kwargs: Dict[str, Any],
+    ) -> None:
+        """Every comment kind survives render -> extract with its path, line
+        and text intact, so reopening the editor never moves or loses what
+        the maintainer wrote."""
         all_reviews: Dict[str, Any] = {
             'me@example.com': {'name': 'Me', 'comments': comments},
         }
         rendered = review._render_quoted_diff_with_comments(
-            SIMPLE_DIFF, all_reviews, 'me@example.com'
+            diff, all_reviews, 'me@example.com', **render_kwargs
         )
         extracted = review._extract_editor_comments(rendered)
-        assert len(extracted) == 1
-        assert extracted[0]['path'] == 'b/lib/helpers.c'
-        assert extracted[0]['line'] == 12
-        assert extracted[0]['text'] == 'Check this'
-
-    def test_multiple_comments_round_trip(self) -> None:
-        """Multiple comments in different files survive round-trip."""
-        comments_a = [{'path': 'b/src/a.c', 'line': 6, 'text': 'Note A'}]
-        comments_b = [{'path': 'b/src/b.c', 'line': 2, 'text': 'Note B'}]
-        all_reviews: Dict[str, Any] = {
-            'me@example.com': {
-                'name': 'Me',
-                'comments': comments_a + comments_b,
-            },
-        }
-        rendered = review._render_quoted_diff_with_comments(
-            TWO_FILE_DIFF, all_reviews, 'me@example.com'
-        )
-        extracted = review._extract_editor_comments(rendered)
-        assert len(extracted) == 2
-        assert extracted[0]['path'] == 'b/src/a.c'
-        assert extracted[0]['text'] == 'Note A'
-        assert extracted[1]['path'] == 'b/src/b.c'
-        assert extracted[1]['text'] == 'Note B'
+        assert [(c['path'], c['line'], c['text']) for c in extracted] == [
+            (c['path'], c['line'], c['text']) for c in comments
+        ]
 
     def test_double_round_trip_stable(self) -> None:
         """Two round-trips produce the same comments."""
@@ -476,11 +502,7 @@ class TestQuotedEditorRoundTrip:
         )
         extracted2 = review._extract_editor_comments(rendered2)
 
-        assert len(extracted1) == len(extracted2)
-        for c1, c2 in zip(extracted1, extracted2):
-            assert c1['path'] == c2['path']
-            assert c1['line'] == c2['line']
-            assert c1['text'] == c2['text']
+        assert extracted2 == extracted1
 
     def test_external_comments_preserved_through_round_trip(self) -> None:
         """External | comments don't leak into extracted comments."""
@@ -502,130 +524,9 @@ class TestQuotedEditorRoundTrip:
             SIMPLE_DIFF, all_reviews, 'me@example.com'
         )
         extracted = review._extract_editor_comments(rendered)
-        assert len(extracted) == 1
-        assert extracted[0]['text'] == 'My note'
-
-    def test_commit_message_comment_round_trip(self) -> None:
-        """Comments on commit message lines survive render → extract."""
-        comments = [{'path': ':message', 'line': 1, 'text': 'Body comment'}]
-        all_reviews: Dict[str, Any] = {
-            'me@example.com': {'name': 'Me', 'comments': comments},
-        }
-        rendered = review._render_quoted_diff_with_comments(
-            SIMPLE_DIFF,
-            all_reviews,
-            'me@example.com',
-            commit_msg='Subject\n\nFirst body line.\nSecond line.',
-        )
-        extracted = review._extract_editor_comments(rendered)
-        msg_comments = [c for c in extracted if c['path'] == ':message']
-        assert len(msg_comments) == 1
-        assert msg_comments[0]['text'] == 'Body comment'
-        assert msg_comments[0]['line'] == 1
-
-    def test_preamble_comment_round_trip(self) -> None:
-        """Preamble comments (line 0) survive render → extract."""
-        comments = [{'path': ':message', 'line': 0, 'text': 'General note'}]
-        all_reviews: Dict[str, Any] = {
-            'me@example.com': {'name': 'Me', 'comments': comments},
-        }
-        rendered = review._render_quoted_diff_with_comments(
-            SIMPLE_DIFF,
-            all_reviews,
-            'me@example.com',
-            commit_msg='Subject\n\nBody line.',
-        )
-        extracted = review._extract_editor_comments(rendered)
-        preamble = [c for c in extracted if c['path'] == ':message' and c['line'] == 0]
-        assert len(preamble) == 1
-        assert preamble[0]['text'] == 'General note'
-
-    def test_mixed_commit_msg_and_diff_round_trip(self) -> None:
-        """Both commit message and diff comments survive round-trip."""
-        comments = [
-            {'path': ':message', 'line': 1, 'text': 'Msg comment'},
-            {'path': 'b/lib/helpers.c', 'line': 12, 'text': 'Diff comment'},
+        assert [(c['path'], c['line'], c['text']) for c in extracted] == [
+            ('b/lib/helpers.c', 12, 'My note')
         ]
-        all_reviews: Dict[str, Any] = {
-            'me@example.com': {'name': 'Me', 'comments': comments},
-        }
-        rendered = review._render_quoted_diff_with_comments(
-            SIMPLE_DIFF,
-            all_reviews,
-            'me@example.com',
-            commit_msg='Subject\n\nFirst body line.',
-        )
-        extracted = review._extract_editor_comments(rendered)
-        msg_c = [c for c in extracted if c['path'] == ':message']
-        diff_c = [c for c in extracted if c['path'] != ':message']
-        assert len(msg_c) == 1
-        assert msg_c[0]['text'] == 'Msg comment'
-        assert len(diff_c) == 1
-        assert diff_c[0]['text'] == 'Diff comment'
-
-    def test_basement_comment_round_trip(self) -> None:
-        """Comments on basement lines survive render → extract."""
-        comments = [{'path': _review.BASEMENT_PATH, 'line': 2, 'text': 'Re: v2 note'}]
-        all_reviews: Dict[str, Any] = {
-            'me@example.com': {'name': 'Me', 'comments': comments},
-        }
-        rendered = review._render_quoted_diff_with_comments(
-            SIMPLE_DIFF,
-            all_reviews,
-            'me@example.com',
-            basement='Changelog:\nv2: fixed the thing',
-        )
-        extracted = review._extract_editor_comments(rendered)
-        bas_comments = [c for c in extracted if c['path'] == _review.BASEMENT_PATH]
-        assert len(bas_comments) == 1
-        assert bas_comments[0]['text'] == 'Re: v2 note'
-        assert bas_comments[0]['line'] == 2
-
-    def test_basement_preamble_comment_round_trip(self) -> None:
-        """Preamble comments (line 0) on the basement survive round-trip."""
-        comments = [{'path': _review.BASEMENT_PATH, 'line': 0, 'text': 'Overall note'}]
-        all_reviews: Dict[str, Any] = {
-            'me@example.com': {'name': 'Me', 'comments': comments},
-        }
-        rendered = review._render_quoted_diff_with_comments(
-            SIMPLE_DIFF,
-            all_reviews,
-            'me@example.com',
-            basement='Some rationale here.',
-        )
-        extracted = review._extract_editor_comments(rendered)
-        preamble = [
-            c
-            for c in extracted
-            if c['path'] == _review.BASEMENT_PATH and c['line'] == 0
-        ]
-        assert len(preamble) == 1
-        assert preamble[0]['text'] == 'Overall note'
-
-    def test_message_and_basement_and_diff_round_trip(self) -> None:
-        """Commit message, basement and diff comments all survive together."""
-        comments = [
-            {'path': ':message', 'line': 1, 'text': 'Msg comment'},
-            {'path': _review.BASEMENT_PATH, 'line': 1, 'text': 'Basement comment'},
-            {'path': 'b/lib/helpers.c', 'line': 12, 'text': 'Diff comment'},
-        ]
-        all_reviews: Dict[str, Any] = {
-            'me@example.com': {'name': 'Me', 'comments': comments},
-        }
-        rendered = review._render_quoted_diff_with_comments(
-            SIMPLE_DIFF,
-            all_reviews,
-            'me@example.com',
-            commit_msg='Subject\n\nFirst body line.',
-            basement='Rationale for this approach.',
-        )
-        extracted = review._extract_editor_comments(rendered)
-        msg_c = [c for c in extracted if c['path'] == ':message']
-        bas_c = [c for c in extracted if c['path'] == _review.BASEMENT_PATH]
-        diff_c = [c for c in extracted if c['path'] == 'b/lib/helpers.c']
-        assert len(msg_c) == 1 and msg_c[0]['text'] == 'Msg comment'
-        assert len(bas_c) == 1 and bas_c[0]['text'] == 'Basement comment'
-        assert len(diff_c) == 1 and diff_c[0]['text'] == 'Diff comment'
 
     def test_basement_comment_survives_trimmed_divider(self) -> None:
         """A basement comment is still tagged :basement if the maintainer
@@ -655,6 +556,76 @@ class TestQuotedEditorRoundTrip:
 
 class TestBuildReplyFromComments:
     """Tests for _build_reply_from_comments()."""
+
+    # A 40-line added hunk, long enough to need context limiting.
+    _LONG_DIFF = (
+        'diff --git a/foo.py b/foo.py\n'
+        '--- a/foo.py\n'
+        '+++ b/foo.py\n'
+        '@@ -0,0 +1,40 @@\n' + ''.join(f'+line{i}\n' for i in range(1, 41))
+    )
+
+    @staticmethod
+    def _windowed(*parts: Union[int, Tuple[int, int], str]) -> str:
+        """Build the expected reply for _LONG_DIFF: an int is a skip marker
+        for that many lines, a (first, last) pair quotes those added lines,
+        and a string is a comment."""
+        out = [
+            '> diff --git a/foo.py b/foo.py',
+            '> --- a/foo.py',
+            '> +++ b/foo.py',
+            '> @@ -0,0 +1,40 @@',
+        ]
+        for part in parts:
+            if isinstance(part, int):
+                out.append(f'> [ ... skip {part} lines ... ]')
+            elif isinstance(part, tuple):
+                out.extend(f'> +line{i}' for i in range(part[0], part[1] + 1))
+            else:
+                out.extend(['', part, ''])
+        return '\n'.join(out[:-1]) + '\n'
+
+    @pytest.mark.parametrize(
+        'lines,parts',
+        [
+            # Within five lines of the hunk start: quoted from the top.
+            pytest.param([3], ((1, 3), 'c3'), id='near-hunk-start'),
+            # Fewer than three lines before the window are quoted rather
+            # than replaced by a marker.
+            pytest.param([8], ((1, 8), 'c8'), id='short-gap-quoted'),
+            # Five lines of context, and a marker for everything above.
+            pytest.param([20], (14, (15, 20), 'c20'), id='distant-comment'),
+            pytest.param(
+                [2, 30],
+                ((1, 2), 'c2', 22, (25, 30), 'c30'),
+                id='marker-between-comments',
+            ),
+            pytest.param(
+                [20, 40],
+                (14, (15, 20), 'c20', 14, (35, 40), 'c40'),
+                id='marker-before-each',
+            ),
+            # Close comments share context: no second marker, and no line is
+            # quoted twice.
+            pytest.param(
+                [20, 22],
+                (14, (15, 20), 'c20', (21, 22), 'c22'),
+                id='adjacent-comments',
+            ),
+            pytest.param([8, 10], ((1, 8), 'c8', (9, 10), 'c10'), id='shared-context'),
+        ],
+    )
+    def test_context_is_limited_around_comments(
+        self, lines: List[int], parts: Tuple[Union[int, Tuple[int, int], str], ...]
+    ) -> None:
+        """Only a few lines above each comment are quoted, and a skip marker
+        stands in for longer stretches, so a reply to one line of a long
+        hunk does not quote the whole hunk back at the author."""
+        comments = [
+            {'path': 'b/foo.py', 'line': line, 'text': f'c{line}'} for line in lines
+        ]
+        result = b4.review._build_reply_from_comments(self._LONG_DIFF, comments, [])
+        assert result == self._windowed(*parts)
 
     _QUOTED_HEAD = (
         '> diff --git a/lib/helpers.c b/lib/helpers.c\n'
@@ -752,21 +723,17 @@ index abc..def 100644
         assert '> Line three.' in result
 
     def test_commit_msg_preamble_comment(self) -> None:
-        """Preamble comments (line 0) appear before quoted content."""
+        """A preamble comment (line 0) opens the reply, ahead of quoted
+        content, even when it was added after a comment on a later line."""
         commit_msg = 'Subject\n\nBody line.'
         comments = [
+            {'path': ':message', 'line': 1, 'text': 'On the body.'},
             {'path': ':message', 'line': 0, 'text': 'General feedback.'},
         ]
         result = review._build_reply_from_comments(
             '', comments, [], commit_msg=commit_msg
         )
-        lines = result.splitlines()
-        assert 'General feedback.' in lines
-        # Preamble should come before any quoted line
-        feedback_idx = lines.index('General feedback.')
-        quoted_lines = [i for i, line in enumerate(lines) if line.startswith('>')]
-        if quoted_lines:
-            assert feedback_idx < quoted_lines[0]
+        assert result == 'General feedback.\n\n> Body line.\n\nOn the body.\n'
 
     def test_commit_msg_no_separator_without_diff(self) -> None:
         """No stray > separator when there is no diff content."""
@@ -859,135 +826,215 @@ class TestTrimQuotedReply:
     dropping the run of quoted diff below the maintainer's last comment.
     """
 
-    def test_strips_scaffolding(self) -> None:
-        buf = '# instructions\nMy comment.\n> +code\n| Other <o@x.com>:\n| their note\n'
-        out = review._trim_quoted_reply(buf)
-        assert '# instructions' not in out
-        assert 'Other <o@x.com>' not in out
-        assert 'their note' not in out
-        assert 'My comment.' in out
-
-    def test_keeps_hash_lines_the_maintainer_wrote(self) -> None:
-        # Only the leading instruction header is scaffolding.  A # further
-        # down is the maintainer's own text and must be sent verbatim.
-        buf = (
-            '# instructions\n'
-            '# more instructions\n'
-            '\n'
-            'I had written\n'
-            '\n'
-            '#define arm_smmu_kdump_is_attach_deferred NULL\n'
-            '\n'
-            'and it went missing.\n'
-        )
-        out = review._trim_quoted_reply(buf)
-        assert '# instructions' not in out
-        assert '# more instructions' not in out
-        assert '#define arm_smmu_kdump_is_attach_deferred NULL' in out
-        assert out.rstrip().endswith('and it went missing.')
-
-    def test_hash_header_only_stripped_when_leading(self) -> None:
-        # With no header at the top, a # first line is the maintainer's own
-        # -- but a run below any other text is never treated as a header.
-        buf = 'Some prose.\n#define FOO 1\n#define BAR 2\n'
-        out = review._trim_quoted_reply(buf)
-        assert '#define FOO 1' in out
-        assert '#define BAR 2' in out
-
-    def test_drops_trailing_quoted_below_last_comment(self) -> None:
-        buf = (
-            'Looks good here.\n'
-            '> +relevant line\n'
-            '\n'
-            'Please fix this.\n'
-            '\n'
-            '> @@ -50,5 +50,5 @@\n'
-            '> +trailing\n'
-            '> +untouched diff\n'
-        )
-        out = review._trim_quoted_reply(buf)
-        # Everything up to and including the last comment is verbatim.
-        assert 'Looks good here.' in out
-        assert '> +relevant line' in out  # quoted above a later comment kept
-        assert 'Please fix this.' in out
-        # The quoted tail after the last comment is gone.
-        assert '> +trailing' not in out
-        assert '> +untouched diff' not in out
-        assert '@@ -50' not in out
-        assert out.rstrip().endswith('Please fix this.')
-
-    def test_keeps_quoted_between_comments_verbatim(self) -> None:
-        # Quoted code sitting between two comments is NOT trimmed — only the
-        # trailing run below the last comment is.
-        buf = 'First.\n> a\n> b\n> c\n> d\n> e\n> f\nSecond.\n> g\n'
-        out = review._trim_quoted_reply(buf)
-        for q in ['> a', '> b', '> c', '> d', '> e', '> f']:
-            assert q in out
-        assert '> g' not in out  # trailing quoted dropped
-        assert out.rstrip().endswith('Second.')
-
-    def test_trailer_at_bottom_keeps_quoted_above(self) -> None:
-        # When a trailer is the last line, nothing trails it, so the quoted
-        # diff above it is kept verbatim.
-        buf = 'Comment.\n> +x\n> +y\nReviewed-by: Me <me@x.com>'
-        out = review._trim_quoted_reply(buf)
-        assert '> +x' in out and '> +y' in out
-        assert out.rstrip().endswith('Reviewed-by: Me <me@x.com>')
-
-    def test_only_quoted_is_all_trailing(self) -> None:
-        # No comments at all → the whole quoted body is trailing → dropped.
-        buf = '> diff --git a/f b/f\n> @@ -1,2 +1,2 @@\n> +new\n'
-        assert review._trim_quoted_reply(buf).strip() == ''
-
-    def test_empty_buffer(self) -> None:
-        assert review._trim_quoted_reply('') == ''
-
-    def test_removes_external_gaps_inside_quoted_diff(self) -> None:
-        buffer = (
-            '> first quoted line\n'
-            '\n'
-            '| sashiko.dev <sashiko@sashiko.dev>:\n'
-            '|\n'
-            '| An external finding.\n'
-            '|\n'
-            '| via: https://sashiko.dev/#/message/example\n'
-            '\n'
-            '> second quoted line\n'
-            '\n'
-            '| another reviewer <reviewer@example.com>:\n'
-            '|\n'
-            '| Another external finding.\n'
-            '\n'
-            '> third quoted line\n'
-            'My maintainer comment.\n'
-        )
-        assert review._trim_quoted_reply(buffer) == (
-            '> first quoted line\n'
-            '> second quoted line\n'
-            '> third quoted line\n'
-            'My maintainer comment.'
-        )
+    @pytest.mark.parametrize(
+        'buf,expected',
+        [
+            pytest.param(
+                '# instructions\nMy comment.\n> +code\n| Other <o@x.com>:\n'
+                '| their note\n',
+                'My comment.',
+                id='strips-scaffolding',
+            ),
+            # Only the leading instruction header is scaffolding.  A # further
+            # down is the maintainer's own text and must be sent verbatim.
+            # The blank line under the header survives; callers strip it.
+            pytest.param(
+                '# instructions\n'
+                '# more instructions\n'
+                '\n'
+                'I had written\n'
+                '\n'
+                '#define arm_smmu_kdump_is_attach_deferred NULL\n'
+                '\n'
+                'and it went missing.\n',
+                '\nI had written\n\n#define arm_smmu_kdump_is_attach_deferred NULL\n'
+                '\nand it went missing.',
+                id='keeps-hash-lines-the-maintainer-wrote',
+            ),
+            # With no header at the top, a # first line is the maintainer's
+            # own -- and a run below any other text is never a header.
+            pytest.param(
+                'Some prose.\n#define FOO 1\n#define BAR 2\n',
+                'Some prose.\n#define FOO 1\n#define BAR 2',
+                id='hash-header-only-stripped-when-leading',
+            ),
+            # Quoted context above a later comment is kept; the quoted tail
+            # after the last comment is gone.
+            pytest.param(
+                'Looks good here.\n'
+                '> +relevant line\n'
+                '\n'
+                'Please fix this.\n'
+                '\n'
+                '> @@ -50,5 +50,5 @@\n'
+                '> +trailing\n'
+                '> +untouched diff\n',
+                'Looks good here.\n> +relevant line\n\nPlease fix this.',
+                id='drops-trailing-quoted-below-last-comment',
+            ),
+            # Quoted code sitting between two comments is NOT trimmed.
+            pytest.param(
+                'First.\n> a\n> b\n> c\n> d\n> e\n> f\nSecond.\n> g\n',
+                'First.\n> a\n> b\n> c\n> d\n> e\n> f\nSecond.',
+                id='keeps-quoted-between-comments-verbatim',
+            ),
+            # When a trailer is the last line, nothing trails it, so the
+            # quoted diff above it is kept verbatim.
+            pytest.param(
+                'Comment.\n> +x\n> +y\nReviewed-by: Me <me@x.com>',
+                'Comment.\n> +x\n> +y\nReviewed-by: Me <me@x.com>',
+                id='trailer-at-bottom-keeps-quoted-above',
+            ),
+            # No comments at all: the whole quoted body is trailing.
+            pytest.param(
+                '> diff --git a/f b/f\n> @@ -1,2 +1,2 @@\n> +new\n',
+                '',
+                id='only-quoted-is-all-trailing',
+            ),
+            pytest.param('', '', id='empty-buffer'),
+            # External review blocks inside one quoted run leave no gaps.
+            pytest.param(
+                '> first quoted line\n'
+                '\n'
+                '| sashiko.dev <sashiko@sashiko.dev>:\n'
+                '|\n'
+                '| An external finding.\n'
+                '|\n'
+                '| via: https://sashiko.dev/#/message/example\n'
+                '\n'
+                '> second quoted line\n'
+                '\n'
+                '| another reviewer <reviewer@example.com>:\n'
+                '|\n'
+                '| Another external finding.\n'
+                '\n'
+                '> third quoted line\n'
+                'My maintainer comment.\n',
+                '> first quoted line\n'
+                '> second quoted line\n'
+                '> third quoted line\n'
+                'My maintainer comment.',
+                id='removes-external-gaps-inside-quoted-diff',
+            ),
+        ],
+    )
+    def test_trim(self, buf: str, expected: str) -> None:
+        """The buffer is sent verbatim apart from scaffolding and the quoted
+        tail, so each case pins the exact text that would go out."""
+        assert review._trim_quoted_reply(buf) == expected
 
 
 class TestSnipMarker:
     """Tests for resolving hand-typed quoted-context snip markers."""
 
-    def test_discards_quote_run_above_and_keeps_quote_below(self) -> None:
-        lines = [
-            'My first note.',
-            '> first quoted line',
-            '> second quoted line',
-            '',
-            '>--cut--',
-            '> quoted context below the marker',
-            'My second note.',
-        ]
-        assert _review._apply_snip_markers(lines) == [
-            'My first note.',
-            '> [ ... 2 lines skipped ... ]',
-            '> quoted context below the marker',
-            'My second note.',
-        ]
+    @pytest.mark.parametrize(
+        'lines,expected',
+        [
+            pytest.param(
+                [
+                    'My first note.',
+                    '> first quoted line',
+                    '> second quoted line',
+                    '',
+                    '>--cut--',
+                    '> quoted context below the marker',
+                    'My second note.',
+                ],
+                [
+                    'My first note.',
+                    '> [ ... 2 lines skipped ... ]',
+                    '> quoted context below the marker',
+                    'My second note.',
+                ],
+                id='discards-quote-run-above-keeps-quote-below',
+            ),
+            pytest.param(
+                [
+                    'My first paragraph.',
+                    'My second paragraph.',
+                    '',
+                    '> first quoted line',
+                    '',
+                    '> second quoted line',
+                    '>--cut--',
+                    '> quoted context below the marker',
+                    'My later note.',
+                ],
+                [
+                    'My first paragraph.',
+                    'My second paragraph.',
+                    '',
+                    '> [ ... 2 lines skipped ... ]',
+                    '> quoted context below the marker',
+                    'My later note.',
+                ],
+                id='keeps-maintainer-spacing-before-first-quote',
+            ),
+            pytest.param(
+                ['', '>--cut--', 'My note.'],
+                ['', 'My note.'],
+                id='nothing-to-discard-at-start',
+            ),
+            pytest.param(
+                ['My note.', '', '>--cut--', '> quote below', 'Another note.'],
+                ['My note.', '', '> quote below', 'Another note.'],
+                id='nothing-to-discard-after-note',
+            ),
+            pytest.param(
+                [
+                    'My note.',
+                    '> one more quoted line',
+                    '> [ ... 42 lines skipped ... ]',
+                    '>--cut--',
+                    '> kept below',
+                    'Later note.',
+                ],
+                [
+                    'My note.',
+                    '> [ ... 43 lines skipped ... ]',
+                    '> kept below',
+                    'Later note.',
+                ],
+                id='coalesces-existing-breadcrumb-count',
+            ),
+            # Also covers both accepted spellings: ">--cut--" and the
+            # "> >--cut--" an editor makes when it re-quotes the marker.
+            pytest.param(
+                [
+                    'First comment.',
+                    '> first run',
+                    '>--cut--',
+                    '> kept after first marker',
+                    'Adopted reviewer comment.',
+                    '> second run one',
+                    '> second run two',
+                    '> >--cut--',
+                    '> kept after second marker',
+                    'Final comment.',
+                ],
+                [
+                    'First comment.',
+                    '> [ ... 1 lines skipped ... ]',
+                    '> kept after first marker',
+                    'Adopted reviewer comment.',
+                    '> [ ... 2 lines skipped ... ]',
+                    '> kept after second marker',
+                    'Final comment.',
+                ],
+                id='multiple-markers-never-cross-comment-boundaries',
+            ),
+            pytest.param(
+                ['My note.', '> quoted', 'Do not treat >--cut-- here as a marker.'],
+                ['My note.', '> quoted', 'Do not treat >--cut-- here as a marker.'],
+                id='marker-substring-is-not-a-directive',
+            ),
+        ],
+    )
+    def test_apply_snip_markers(self, lines: List[str], expected: List[str]) -> None:
+        """A marker line drops the quoted run above it, back to the last
+        comment, and leaves a breadcrumb with the count; anything that is
+        not a marker line alone is left exactly as typed."""
+        assert _review._apply_snip_markers(lines) == expected
 
     def test_snip_removes_external_comment_separators(self) -> None:
         buffer = (
@@ -1036,95 +1083,6 @@ class TestSnipMarker:
             '> quoted context below the marker\n'
             'My second note.'
         )
-
-    def test_snip_keeps_maintainer_spacing_before_first_quote(self) -> None:
-        lines = [
-            'My first paragraph.',
-            'My second paragraph.',
-            '',
-            '> first quoted line',
-            '',
-            '> second quoted line',
-            '>--cut--',
-            '> quoted context below the marker',
-            'My later note.',
-        ]
-        assert _review._apply_snip_markers(lines) == [
-            'My first paragraph.',
-            'My second paragraph.',
-            '',
-            '> [ ... 2 lines skipped ... ]',
-            '> quoted context below the marker',
-            'My later note.',
-        ]
-
-    @pytest.mark.parametrize(
-        ('lines', 'expected'),
-        [
-            (['', '>--cut--', 'My note.'], ['', 'My note.']),
-            (
-                ['My note.', '', '>--cut--', '> quote below', 'Another note.'],
-                ['My note.', '', '> quote below', 'Another note.'],
-            ),
-        ],
-    )
-    def test_marker_with_nothing_to_discard(
-        self, lines: List[str], expected: List[str]
-    ) -> None:
-        assert _review._apply_snip_markers(lines) == expected
-
-    def test_coalesces_existing_breadcrumb_count(self) -> None:
-        lines = [
-            'My note.',
-            '> one more quoted line',
-            '> [ ... 42 lines skipped ... ]',
-            '>--cut--',
-            '> kept below',
-            'Later note.',
-        ]
-        assert _review._apply_snip_markers(lines) == [
-            'My note.',
-            '> [ ... 43 lines skipped ... ]',
-            '> kept below',
-            'Later note.',
-        ]
-
-    def test_multiple_markers_never_cross_comment_boundaries(self) -> None:
-        lines = [
-            'First comment.',
-            '> first run',
-            '>--cut--',
-            '> kept after first marker',
-            'Adopted reviewer comment.',
-            '> second run one',
-            '> second run two',
-            '> >--cut--',
-            '> kept after second marker',
-            'Final comment.',
-        ]
-        assert _review._apply_snip_markers(lines) == [
-            'First comment.',
-            '> [ ... 1 lines skipped ... ]',
-            '> kept after first marker',
-            'Adopted reviewer comment.',
-            '> [ ... 2 lines skipped ... ]',
-            '> kept after second marker',
-            'Final comment.',
-        ]
-
-    @pytest.mark.parametrize('marker', ['>--cut--', '> >--cut--'])
-    def test_accepted_spellings_resolve_identically(self, marker: str) -> None:
-        lines = ['My note.', '> one', '> two', marker, '> kept', 'Later note.']
-        assert _review._apply_snip_markers(lines) == [
-            'My note.',
-            '> [ ... 2 lines skipped ... ]',
-            '> kept',
-            'Later note.',
-        ]
-
-    def test_marker_substring_is_not_a_directive(self) -> None:
-        lines = ['My note.', '> quoted', 'Do not treat >--cut-- here as a marker.']
-        assert _review._apply_snip_markers(lines) == lines
 
     def test_trim_composes_scaffolding_snip_and_trailing_quote(self) -> None:
         buffer = (
@@ -1250,22 +1208,43 @@ class TestParseReplyTrailers:
 class TestReplyTrailerEditing:
     """Tests for _insert_trailer_in_reply() / _remove_trailer_from_reply()."""
 
-    def test_insert_appends_as_block(self) -> None:
-        buf = 'Thanks!\n'
-        out = review._insert_trailer_in_reply(buf, 'Reviewed-by: Me <me@x.com>')
-        assert out == 'Thanks!\n\nReviewed-by: Me <me@x.com>'
-
-    def test_insert_before_signature(self) -> None:
-        buf = 'Thanks!\n-- \nmy sig\n'
-        out = review._insert_trailer_in_reply(buf, 'Acked-by: Me <me@x.com>')
-        lines = out.split('\n')
-        assert lines.index('Acked-by: Me <me@x.com>') < lines.index('-- ')
-
-    def test_insert_groups_with_existing_trailers(self) -> None:
-        buf = 'Thanks!\n\nReviewed-by: Me <me@x.com>'
-        out = review._insert_trailer_in_reply(buf, 'Tested-by: Me <me@x.com>')
-        # No blank line inserted between the two trailers.
-        assert 'Reviewed-by: Me <me@x.com>\nTested-by: Me <me@x.com>' in out
+    @pytest.mark.parametrize(
+        'buf,trailer,expected',
+        [
+            pytest.param(
+                'Thanks!\n',
+                'Reviewed-by: Me <me@x.com>',
+                'Thanks!\n\nReviewed-by: Me <me@x.com>',
+                id='appends-as-block',
+            ),
+            pytest.param(
+                'Thanks!\n-- \nmy sig\n',
+                'Acked-by: Me <me@x.com>',
+                'Thanks!\n\nAcked-by: Me <me@x.com>\n-- \nmy sig\n',
+                id='before-signature',
+            ),
+            # No blank line inserted between the two trailers.
+            pytest.param(
+                'Thanks!\n\nReviewed-by: Me <me@x.com>',
+                'Tested-by: Me <me@x.com>',
+                'Thanks!\n\nReviewed-by: Me <me@x.com>\nTested-by: Me <me@x.com>',
+                id='groups-with-existing-trailers',
+            ),
+            # A buffer stored by an older b4 may carry editor CRLF endings;
+            # the rebuild canonicalizes them instead of mixing LF into CRLF.
+            pytest.param(
+                'Thanks!\r\n\r\nAcked-by: Me <me@x.com>\r\n',
+                'Tested-by: Me <me@x.com>',
+                'Thanks!\n\nAcked-by: Me <me@x.com>\nTested-by: Me <me@x.com>',
+                id='normalizes-crlf-buffer',
+            ),
+        ],
+    )
+    def test_insert(self, buf: str, trailer: str, expected: str) -> None:
+        """A trailer is added as a block of its own, grouped with trailers
+        already there and kept above the signature, since the buffer is
+        sent exactly as it reads."""
+        assert review._insert_trailer_in_reply(buf, trailer) == expected
 
     def test_insert_before_trailing_quote(self) -> None:
         buf = 'Please fix this.\n\n> context left below my message\n> +old code\n'
@@ -1301,46 +1280,43 @@ class TestReplyTrailerEditing:
         # context before the external finding survive send-time trimming.
         assert review._trim_quoted_reply(out) == 'Please fix this.\n\n' + trailer
 
-    def test_remove_drops_matching_bare_line(self) -> None:
-        buf = 'Thanks!\n\nReviewed-by: Me <me@x.com>\nAcked-by: Me <me@x.com>'
-        out = review._remove_trailer_from_reply(buf, 'reviewed-by')
-        assert 'Reviewed-by' not in out
-        assert 'Acked-by: Me <me@x.com>' in out
-
-    def test_remove_leaves_quoted_trailer_alone(self) -> None:
-        buf = '> Reviewed-by: Quoted <q@x.com>\nReviewed-by: Me <me@x.com>'
-        out = review._remove_trailer_from_reply(buf, 'reviewed-by')
-        assert '> Reviewed-by: Quoted <q@x.com>' in out
-        assert 'Reviewed-by: Me <me@x.com>' not in out.replace(
-            '> Reviewed-by: Quoted <q@x.com>', ''
-        )
-
-    def test_remove_collapses_blank_gap(self) -> None:
-        # A trailer alone between blank lines takes one of the blanks with
-        # it, so no doubled gap is left where it used to be.
-        buf = 'Intro.\n\nReviewed-by: Me <me@x.com>\n\nMore text.\n'
-        out = review._remove_trailer_from_reply(buf, 'reviewed-by')
-        assert out == 'Intro.\n\nMore text.\n'
-
     @pytest.mark.parametrize(
-        'buf',
+        'buf,expected',
         [
-            pytest.param('Thanks!\n\nReviewed-by: Me <me@x.com>\n', id='lf'),
+            pytest.param(
+                'Thanks!\n\nReviewed-by: Me <me@x.com>\nAcked-by: Me <me@x.com>',
+                'Thanks!\n\nAcked-by: Me <me@x.com>',
+                id='drops-matching-bare-line',
+            ),
+            pytest.param(
+                '> Reviewed-by: Quoted <q@x.com>\nReviewed-by: Me <me@x.com>',
+                '> Reviewed-by: Quoted <q@x.com>',
+                id='leaves-quoted-trailer-alone',
+            ),
+            # A trailer alone between blank lines takes one of the blanks
+            # with it, so no doubled gap is left where it used to be.
+            pytest.param(
+                'Intro.\n\nReviewed-by: Me <me@x.com>\n\nMore text.\n',
+                'Intro.\n\nMore text.\n',
+                id='collapses-blank-gap',
+            ),
+            pytest.param(
+                'Thanks!\n\nReviewed-by: Me <me@x.com>\n',
+                'Thanks!\n',
+                id='at-end-leaves-no-trailing-gap',
+            ),
             # Normalizes a CRLF buffer too.
-            pytest.param('Thanks!\r\n\r\nReviewed-by: Me <me@x.com>\r\n', id='crlf'),
+            pytest.param(
+                'Thanks!\r\n\r\nReviewed-by: Me <me@x.com>\r\n',
+                'Thanks!\n',
+                id='at-end-leaves-no-trailing-gap-crlf',
+            ),
         ],
     )
-    def test_remove_at_end_leaves_no_trailing_gap(self, buf: str) -> None:
-        out = review._remove_trailer_from_reply(buf, 'reviewed-by')
-        assert out == 'Thanks!\n'
-
-    def test_insert_normalizes_crlf_buffer(self) -> None:
-        # A buffer stored by an older b4 may carry editor CRLF endings;
-        # the rebuild canonicalizes them instead of mixing LF into CRLF.
-        buf = 'Thanks!\r\n\r\nAcked-by: Me <me@x.com>\r\n'
-        out = review._insert_trailer_in_reply(buf, 'Tested-by: Me <me@x.com>')
-        assert '\r' not in out
-        assert 'Acked-by: Me <me@x.com>\nTested-by: Me <me@x.com>' in out
+    def test_remove(self, buf: str, expected: str) -> None:
+        """Only the maintainer's own bare trailer line goes, quoted copies
+        stay, and no stray blank lines are left behind."""
+        assert review._remove_trailer_from_reply(buf, 'reviewed-by') == expected
 
 
 class TestSyncReplyTrailers:
@@ -1352,49 +1328,66 @@ class TestSyncReplyTrailers:
 
     IDENTITY = 'Me <me@x.com>'
 
-    def test_unmanaged_trailer_survives_menu_toggle(self) -> None:
-        # Reported by Matthieu Baerts: a hand-typed Fixes: line was deleted
-        # when Reviewed-by was added via the trailer menu.
-        buf = (
-            'Please add a Fixes tag. Here I guess it should be:\n'
-            '\n'
-            'Fixes: 1234567890ab ("some patch")\n'
-        )
-        out = review._sync_reply_trailers(buf, ['Reviewed-by'], self.IDENTITY)
-        assert 'Fixes: 1234567890ab ("some patch")' in out
-        assert f'Reviewed-by: {self.IDENTITY}' in out
-
-    def test_untoggle_removes_managed_trailer(self) -> None:
-        buf = 'Looks good.\n\nReviewed-by: Me <me@x.com>\n'
-        out = review._sync_reply_trailers(buf, [], self.IDENTITY)
-        assert 'Reviewed-by' not in out
-        assert 'Looks good.' in out
-
-    def test_nack_supersedes_managed_keeps_unmanaged(self) -> None:
-        buf = (
-            'This breaks things.\n'
-            '\n'
-            'Fixes: 1234567890ab ("some patch")\n'
-            'Reviewed-by: Me <me@x.com>\n'
-        )
-        out = review._sync_reply_trailers(
-            buf, ['Reviewed-by', 'NACKed-by'], self.IDENTITY
-        )
-        assert 'Reviewed-by' not in out
-        assert 'Fixes: 1234567890ab ("some patch")' in out
-        assert f'NACKed-by: {self.IDENTITY}' in out
-
-    def test_noop_selection_keeps_buffer_verbatim(self) -> None:
-        buf = 'Prose here.\n\nFixes: 1234567890ab ("x")\nAcked-by: Me <me@x.com>\n'
-        out = review._sync_reply_trailers(buf, ['Acked-by'], self.IDENTITY)
-        assert out == buf
-
-    def test_crlf_buffer_healed(self) -> None:
-        buf = 'Thanks!\r\n\r\nFixes: 1234567890ab ("x")\r\n'
-        out = review._sync_reply_trailers(buf, ['Reviewed-by'], self.IDENTITY)
-        assert '\r' not in out
-        assert 'Fixes: 1234567890ab ("x")' in out
-        assert f'Reviewed-by: {self.IDENTITY}' in out
+    @pytest.mark.parametrize(
+        'buf,selected,expected',
+        [
+            # Reported by Matthieu Baerts: a hand-typed Fixes: line was
+            # deleted when Reviewed-by was added via the trailer menu.
+            pytest.param(
+                'Please add a Fixes tag. Here I guess it should be:\n'
+                '\n'
+                'Fixes: 1234567890ab ("some patch")\n',
+                ['Reviewed-by'],
+                'Please add a Fixes tag. Here I guess it should be:\n'
+                '\n'
+                'Fixes: 1234567890ab ("some patch")\n'
+                'Reviewed-by: Me <me@x.com>',
+                id='unmanaged-trailer-survives-menu-toggle',
+            ),
+            pytest.param(
+                'Looks good.\n\nReviewed-by: Me <me@x.com>\n',
+                [],
+                'Looks good.\n',
+                id='untoggle-removes-managed-trailer',
+            ),
+            pytest.param(
+                'This breaks things.\n'
+                '\n'
+                'Fixes: 1234567890ab ("some patch")\n'
+                'Reviewed-by: Me <me@x.com>\n',
+                ['Reviewed-by', 'NACKed-by'],
+                'This breaks things.\n'
+                '\n'
+                'Fixes: 1234567890ab ("some patch")\n'
+                'NACKed-by: Me <me@x.com>',
+                id='nack-supersedes-managed-keeps-unmanaged',
+            ),
+            pytest.param(
+                'Prose here.\n\nFixes: 1234567890ab ("x")\nAcked-by: Me <me@x.com>\n',
+                ['Acked-by'],
+                'Prose here.\n\nFixes: 1234567890ab ("x")\nAcked-by: Me <me@x.com>\n',
+                id='noop-selection-keeps-buffer-verbatim',
+            ),
+            pytest.param(
+                'Thanks!\r\n\r\nFixes: 1234567890ab ("x")\r\n',
+                ['Reviewed-by'],
+                'Thanks!\n\nFixes: 1234567890ab ("x")\nReviewed-by: Me <me@x.com>',
+                id='crlf-buffer-healed-on-insert',
+            ),
+            # Nothing is added or removed here, so only the sync's own
+            # normalization can heal the line endings.
+            pytest.param(
+                'Thanks!\r\n\r\nFixes: 1234567890ab ("x")\r\nAcked-by: Me <me@x.com>\r\n',
+                ['Acked-by'],
+                'Thanks!\n\nFixes: 1234567890ab ("x")\nAcked-by: Me <me@x.com>\n',
+                id='crlf-buffer-healed-without-change',
+            ),
+        ],
+    )
+    def test_sync(self, buf: str, selected: List[str], expected: str) -> None:
+        """The buffer after a menu change is exactly the old one with the
+        menu-managed trailers added or removed, and nothing else touched."""
+        assert review._sync_reply_trailers(buf, selected, self.IDENTITY) == expected
 
 
 class TestTrailersAfterSend:
@@ -1458,219 +1451,135 @@ class TestTrailersAfterSend:
         assert review._merge_sent_trailers(my_review, new) == expected
 
 
-class TestBuildReviewEmailReplyPath:
-    """The verbatim reply path must not relocate or duplicate trailers."""
-
-    @staticmethod
-    def _series() -> Dict[str, Any]:
-        return {
-            'subject': 'Test patch',
-            'fromname': 'Author',
-            'fromemail': 'author@example.com',
-            'header-info': {
-                'msgid': 'test-msgid@example.com',
-                'to': 'maintainer@example.com',
-                'cc': '',
-                'references': '',
-                'sentdate': 'Mon, 01 Jan 2024 00:00:00 +0000',
-            },
-        }
-
-    @mock.patch('b4.get_email_signature', return_value='sig')
-    @mock.patch(
-        'b4.get_user_config',
-        return_value={'name': 'Reviewer', 'email': 'reviewer@example.com'},
-    )
-    def test_inline_trailer_not_duplicated(
-        self, _cfg: mock.Mock, _sig: mock.Mock
-    ) -> None:
-        reply = 'Looks good, thanks.\n\nReviewed-by: Me <me@example.com>\n'
-        rev = {
-            'reply': reply,
-            'trailers': ['Reviewed-by: Me <me@example.com>'],
-        }
-        msg = review._build_review_email(self._series(), None, rev, '', '', None)
-        assert msg is not None
-        raw = msg.get_payload(decode=True)
-        assert isinstance(raw, bytes)
-        body = raw.decode()
-        assert body.count('Reviewed-by: Me <me@example.com>') == 1
-
-    @mock.patch('b4.get_email_signature', return_value='sig')
-    @mock.patch(
-        'b4.get_user_config',
-        return_value={'name': 'Reviewer', 'email': 'reviewer@example.com'},
-    )
-    def test_prose_colon_not_relocated(self, _cfg: mock.Mock, _sig: mock.Mock) -> None:
-        reply = (
-            'You need to Cc\n'
-            'stable: without that fix things break.\n'
-            '\n'
-            'Reviewed-by: Me <me@example.com>\n'
-        )
-        rev = {'reply': reply, 'trailers': ['Reviewed-by: Me <me@example.com>']}
-        msg = review._build_review_email(self._series(), None, rev, '', '', None)
-        assert msg is not None
-        raw = msg.get_payload(decode=True)
-        assert isinstance(raw, bytes)
-        body = raw.decode()
-        # The "stable:" line stays in place, once, right after the Cc line.
-        assert body.count('stable: without that fix things break.') == 1
-        cc_idx = body.index('You need to Cc')
-        stable_idx = body.index('stable: without that fix things break.')
-        rvb_idx = body.index('Reviewed-by: Me <me@example.com>')
-        assert cc_idx < stable_idx < rvb_idx
-
-    @mock.patch('b4.get_email_signature', return_value='sig')
-    @mock.patch(
-        'b4.get_user_config',
-        return_value={'name': 'Reviewer', 'email': 'reviewer@example.com'},
-    )
-    def test_trailing_quoted_dropped_in_email(
-        self, _cfg: mock.Mock, _sig: mock.Mock
-    ) -> None:
-        # Quoted diff left below the last comment is dropped from the mail.
-        reply = 'Please fix.\n\n> @@ -1,3 +1,3 @@\n> +a\n> +b\n'
-        rev = {'reply': reply}
-        msg = review._build_review_email(self._series(), None, rev, '', '', None)
-        assert msg is not None
-        raw = msg.get_payload(decode=True)
-        assert isinstance(raw, bytes)
-        body = raw.decode()
-        assert 'Please fix.' in body
-        assert '> +a' not in body and '> +b' not in body
+def _review_series(
+    fromname: str = 'Author',
+    fromemail: str = 'author@example.com',
+    **header_overrides: Any,
+) -> Dict[str, Any]:
+    """Return the series fields _build_review_email() reads, for a patch
+    sent to maintainer@example.com; *header_overrides* replace header-info
+    values."""
+    header_info: Dict[str, Any] = {
+        'msgid': 'test-msgid@example.com',
+        'to': 'maintainer@example.com',
+        'cc': '',
+        'references': '',
+        'sentdate': 'Mon, 01 Jan 2024 00:00:00 +0000',
+    }
+    header_info.update(header_overrides)
+    return {
+        'subject': 'Test patch',
+        'fromname': fromname,
+        'fromemail': fromemail,
+        'header-info': header_info,
+    }
 
 
-@mock.patch('b4.get_email_signature', return_value='sig')
-@mock.patch(
-    'b4.get_user_config',
-    return_value={'name': 'Reviewer', 'email': 'reviewer@example.com'},
-)
+def _email_body(msg: Optional[email.message.EmailMessage]) -> str:
+    """Return the decoded body of a built review email."""
+    assert msg is not None
+    raw = msg.get_payload(decode=True)
+    assert isinstance(raw, bytes)
+    return raw.decode()
+
+
+@pytest.fixture
+def reviewer_env() -> Iterator[None]:
+    """Run as the same reviewer, with a stub signature, for every test
+    that builds a review email."""
+    with (
+        mock.patch('b4.get_email_signature', return_value='sig'),
+        mock.patch(
+            'b4.get_user_config',
+            return_value={'name': 'Reviewer', 'email': 'reviewer@example.com'},
+        ),
+    ):
+        yield
+
+
+@pytest.mark.usefixtures('reviewer_env')
 class TestReviewReplyTemplate:
     """Tests for review-reply-template wrapping in _build_review_email()."""
 
     @staticmethod
-    def _series() -> Dict[str, Any]:
-        return {
-            'subject': 'Test patch',
-            'fromname': 'Jane Developer',
-            'fromemail': 'jane@example.com',
-            'header-info': {
-                'msgid': 'test-msgid@example.com',
-                'to': 'maintainer@example.com',
-                'cc': '',
-                'references': '',
-                'sentdate': 'Mon, 01 Jan 2024 00:00:00 +0000',
-            },
-        }
+    def _template(tmp_path: Any, content: str) -> str:
+        tptfile = tmp_path / 'reply-template'
+        tptfile.write_text(content, encoding='utf-8')
+        return str(tptfile)
 
     @staticmethod
-    def _body(rev: Dict[str, Any], tpt_content: Optional[str], tmp_path: Any) -> str:
-        """Build a review email with the given template and return its body."""
-        config: Dict[str, Any] = {'review-reply-template': None}
-        if tpt_content is not None:
-            tptfile = tmp_path / 'reply-template'
-            tptfile.write_text(tpt_content, encoding='utf-8')
-            config['review-reply-template'] = str(tptfile)
+    def _body(
+        rev: Dict[str, Any],
+        tpt_path: Optional[str],
+        fromname: str = 'Jane Developer',
+    ) -> str:
+        """Build a review email with the template at *tpt_path* and return
+        its body."""
+        series = _review_series(fromname=fromname, fromemail='jane@example.com')
+        config = {'review-reply-template': tpt_path}
         with mock.patch('b4.get_main_config', return_value=config):
-            msg = review._build_review_email(
-                TestReviewReplyTemplate._series(), None, rev, '', '', None
+            return _email_body(
+                review._build_review_email(series, None, rev, '', '', None)
             )
-        assert msg is not None
-        raw = msg.get_payload(decode=True)
-        assert isinstance(raw, bytes)
-        return raw.decode()
 
-    def test_template_wraps_reply(
-        self, _cfg: mock.Mock, _sig: mock.Mock, tmp_path: Any
-    ) -> None:
-        tpt = (
+    def test_template_wraps_reply(self, tmp_path: Any) -> None:
+        """The greeting and sign-off go around the reply, comment lines in
+        the template are dropped, and the signature still comes last."""
+        tpt = self._template(
+            tmp_path,
             '# This comment line must be removed\n'
             'Hi ${firstname},\n'
             '\n'
             '${reply}\n'
             '\n'
             'Cheers,\n'
-            '${myname}\n'
+            '${myname}\n',
         )
-        body = self._body({'reply': 'Looks good.\n'}, tpt, tmp_path)
-        assert body.startswith('Hi Jane,')
-        assert 'Looks good.' in body
-        assert 'Cheers,\nReviewer' in body
-        assert '# This comment line must be removed' not in body
-        # Template order: greeting, reply, sign-off, auto-appended signature
-        assert (
-            body.index('Hi Jane,')
-            < body.index('Looks good.')
-            < body.index('Cheers,')
-            < body.index('\n-- \nsig')
-        )
+        body = self._body({'reply': 'Looks good.\n'}, tpt)
+        assert body == 'Hi Jane,\n\nLooks good.\n\nCheers,\nReviewer\n\n-- \nsig'
 
     @pytest.mark.parametrize(
         'tpt_content',
         [
             pytest.param(None, id='no-template-configured'),
             pytest.param('Hi ${firstname},\n', id='no-reply-placeholder-ignored'),
+            pytest.param('', id='missing-template-file-ignored'),
         ],
     )
     def test_reply_left_unwrapped(
-        self,
-        _cfg: mock.Mock,
-        _sig: mock.Mock,
-        tmp_path: Any,
-        tpt_content: Optional[str],
+        self, tmp_path: Any, tpt_content: Optional[str]
     ) -> None:
-        body = self._body({'reply': 'Looks good.\n'}, tpt_content, tmp_path)
-        assert body.startswith('Looks good.')
-        assert 'Hi ' not in body
+        """A template that is not configured, not usable or not there must
+        not lose the reply: it goes out as written."""
+        if tpt_content is None:
+            tpt_path = None
+        elif tpt_content:
+            tpt_path = self._template(tmp_path, tpt_content)
+        else:
+            tpt_path = str(tmp_path / 'nonexistent')
+        body = self._body({'reply': 'Looks good.\n'}, tpt_path)
+        assert body == 'Looks good.\n\n-- \nsig'
 
-    def test_missing_template_file_ignored(
-        self, _cfg: mock.Mock, _sig: mock.Mock, tmp_path: Any
-    ) -> None:
-        config = {'review-reply-template': str(tmp_path / 'nonexistent')}
-        with mock.patch('b4.get_main_config', return_value=config):
-            msg = review._build_review_email(
-                self._series(), None, {'reply': 'Looks good.\n'}, '', '', None
-            )
-        assert msg is not None
-        raw = msg.get_payload(decode=True)
-        assert isinstance(raw, bytes)
-        assert raw.decode().startswith('Looks good.')
+    def test_firstname_falls_back_to_localpart(self, tmp_path: Any) -> None:
+        """Without a sender name, ${firstname} uses the address local part."""
+        tpt = self._template(tmp_path, 'Hi ${firstname},\n\n${reply}\n')
+        body = self._body({'reply': 'Looks good.\n'}, tpt, fromname='')
+        assert body == 'Hi jane,\n\nLooks good.\n\n-- \nsig'
 
-    def test_firstname_falls_back_to_localpart(
-        self, _cfg: mock.Mock, _sig: mock.Mock, tmp_path: Any
-    ) -> None:
-        tpt = 'Hi ${firstname},\n\n${reply}\n'
-        series = self._series()
-        series['fromname'] = ''
-        tptfile = tmp_path / 'reply-template'
-        tptfile.write_text(tpt, encoding='utf-8')
-        config = {'review-reply-template': str(tptfile)}
-        with mock.patch('b4.get_main_config', return_value=config):
-            msg = review._build_review_email(
-                series, None, {'reply': 'Looks good.\n'}, '', '', None
-            )
-        assert msg is not None
-        raw = msg.get_payload(decode=True)
-        assert isinstance(raw, bytes)
-        assert raw.decode().startswith('Hi jane,')
+    def test_signature_placeholder_no_double_append(self, tmp_path: Any) -> None:
+        """A template that places ${signature} itself does not get a second
+        signature appended."""
+        tpt = self._template(tmp_path, '${reply}\n\nCheers,\n-- \n${signature}\n')
+        body = self._body({'reply': 'Looks good.\n'}, tpt)
+        assert body == 'Looks good.\n\nCheers,\n-- \nsig'
 
-    def test_signature_placeholder_no_double_append(
-        self, _cfg: mock.Mock, _sig: mock.Mock, tmp_path: Any
-    ) -> None:
-        tpt = '${reply}\n\nCheers,\n-- \n${signature}\n'
-        body = self._body({'reply': 'Looks good.\n'}, tpt, tmp_path)
-        assert body.count('sig') == 1
-        assert body.count('-- ') == 1
-
-    def test_trailer_only_reply_wrapped(
-        self, _cfg: mock.Mock, _sig: mock.Mock, tmp_path: Any
-    ) -> None:
-        tpt = 'Hi ${firstname},\n\n${reply}\n\nCheers,\n'
+    def test_trailer_only_reply_wrapped(self, tmp_path: Any) -> None:
+        """With no typed reply, the auto-composed attribution and trailers
+        land inside ${reply}."""
+        tpt = self._template(tmp_path, 'Hi ${firstname},\n\n${reply}\n\nCheers,\n')
         rev = {'trailers': ['Reviewed-by: Me <me@example.com>']}
-        body = self._body(rev, tpt, tmp_path)
+        body = self._body(rev, tpt)
         assert body.startswith('Hi Jane,')
-        # Auto-composed content (attribution + trailers) lands inside ${reply}
         assert 'wrote:' in body
         assert 'Reviewed-by: Me <me@example.com>' in body
         assert body.index('Hi Jane,') < body.index('wrote:')
@@ -1711,37 +1620,34 @@ class TestLinesToHeader:
     """Tests for review_tui._lines_to_header()."""
 
     @pytest.mark.parametrize(
-        'text',
+        'text,expected',
         [
-            pytest.param('', id='empty-string'),
-            pytest.param('   \n  ', id='whitespace-only'),
+            pytest.param('', '', id='empty-string'),
+            pytest.param('   \n  ', '', id='whitespace-only'),
+            pytest.param(
+                'user@example.com', 'user@example.com', id='single-bare-email'
+            ),
+            pytest.param(
+                'Alice <alice@example.com>',
+                'Alice <alice@example.com>',
+                id='single-named-address',
+            ),
+            pytest.param(
+                'Alice <alice@example.com>\nbob@example.com',
+                'Alice <alice@example.com>, bob@example.com',
+                id='multiple-lines',
+            ),
+            pytest.param(
+                'alice@example.com\n\nbob@example.com\n',
+                'alice@example.com, bob@example.com',
+                id='blank-lines-ignored',
+            ),
         ],
     )
-    def test_blank_input_gives_empty_header(self, text: str) -> None:
-        assert review_tui._lines_to_header(text) == ''
-
-    def test_single_bare_email(self) -> None:
-        result = review_tui._lines_to_header('user@example.com')
-        assert 'user@example.com' in result
-
-    def test_single_named_address(self) -> None:
-        result = review_tui._lines_to_header('Alice <alice@example.com>')
-        assert 'alice@example.com' in result
-        assert 'Alice' in result
-
-    def test_multiple_lines(self) -> None:
-        text = 'Alice <alice@example.com>\nbob@example.com'
-        result = review_tui._lines_to_header(text)
-        assert 'alice@example.com' in result
-        assert 'bob@example.com' in result
-        # Should be comma-separated
-        assert ',' in result
-
-    def test_blank_lines_ignored(self) -> None:
-        text = 'alice@example.com\n\nbob@example.com\n'
-        result = review_tui._lines_to_header(text)
-        assert 'alice@example.com' in result
-        assert 'bob@example.com' in result
+    def test_lines_to_header(self, text: str, expected: str) -> None:
+        """One address per line becomes one comma-separated header, with
+        blank lines dropped, since that header is what the email carries."""
+        assert review_tui._lines_to_header(text) == expected
 
 
 @requires_textual
@@ -2041,37 +1947,9 @@ class TestEnsureTrailersInBody:
 # -- Tests for _build_review_email() ------------------------------------------
 
 
+@pytest.mark.usefixtures('reviewer_env')
 class TestBuildReviewEmail:
     """Tests for _build_review_email() header and body construction."""
-
-    @pytest.fixture(autouse=True)
-    def _reviewer_env(self) -> Iterator[None]:
-        """Every test runs as the same reviewer with a stub signature."""
-        with (
-            mock.patch('b4.get_email_signature', return_value='sig'),
-            mock.patch(
-                'b4.get_user_config',
-                return_value={'name': 'Reviewer', 'email': 'reviewer@example.com'},
-            ),
-        ):
-            yield
-
-    @staticmethod
-    def _make_series(**header_overrides: str) -> Dict[str, Any]:
-        header_info: Dict[str, str] = {
-            'msgid': 'test-msgid@example.com',
-            'to': 'maintainer@example.com',
-            'cc': '',
-            'references': '',
-            'sentdate': 'Mon, 01 Jan 2024 00:00:00 +0000',
-        }
-        header_info.update(header_overrides)
-        return {
-            'subject': 'Test patch',
-            'fromname': 'Author',
-            'fromemail': 'author@example.com',
-            'header-info': header_info,
-        }
 
     @staticmethod
     def _make_review(**overrides: object) -> Dict[str, Any]:
@@ -2085,7 +1963,7 @@ class TestBuildReviewEmail:
         review_data: Optional[Dict[str, Any]] = None,
     ) -> Optional[email.message.EmailMessage]:
         if series is None:
-            series = self._make_series()
+            series = _review_series()
         if review_data is None:
             review_data = self._make_review()
         return review._build_review_email(series, None, review_data, 'cover', '', None)
@@ -2095,7 +1973,7 @@ class TestBuildReviewEmail:
         assert msg is None
 
     def test_returns_none_when_no_msgid(self) -> None:
-        msg = self._build(self._make_series(msgid=''))
+        msg = self._build(_review_series(msgid=''))
         assert msg is None
 
     @pytest.mark.parametrize(
@@ -2106,36 +1984,36 @@ class TestBuildReviewEmail:
         ],
     )
     def test_subject_gets_single_re_prefix(self, subject: str, expected: str) -> None:
-        series = self._make_series()
+        series = _review_series()
         series['subject'] = subject
         msg = self._build(series)
         assert msg is not None
         assert msg['Subject'] == expected
 
-    def test_reply_to_used_as_to(self) -> None:
-        series = self._make_series(**{'reply-to': 'list@lists.example.com'})
-        msg = self._build(series)
+    @pytest.mark.parametrize(
+        'references,expected',
+        [
+            pytest.param('', '<test-msgid@example.com>', id='no-existing-references'),
+            pytest.param(
+                '<prev@example.com>',
+                '<prev@example.com> <test-msgid@example.com>',
+                id='appended-to-existing',
+            ),
+        ],
+    )
+    def test_threading_headers(self, references: str, expected: str) -> None:
+        """The reply threads under the message it answers, keeping the
+        thread's earlier References in front."""
+        msg = self._build(_review_series(references=references))
         assert msg is not None
-        assert 'list@lists.example.com' in msg['To']
-
-    def test_threading_headers_without_existing_references(self) -> None:
-        msg = self._build()
-        assert msg is not None
-        assert msg['References'] == '<test-msgid@example.com>'
+        assert msg['References'] == expected
         assert msg['In-Reply-To'] == '<test-msgid@example.com>'
 
-    def test_references_appended_to_existing(self) -> None:
-        series = self._make_series(references='<prev@example.com>')
-        msg = self._build(series)
-        assert msg is not None
-        assert '<prev@example.com>' in msg['References']
-        assert '<test-msgid@example.com>' in msg['References']
-
     def test_from_header_is_reviewer(self) -> None:
+        """The reply is sent as the configured reviewer."""
         msg = self._build()
         assert msg is not None
-        assert 'reviewer@example.com' in msg['From']
-        assert 'Reviewer' in msg['From']
+        assert msg['From'] == 'Reviewer <reviewer@example.com>'
 
     def test_body_contains_trailers(self) -> None:
         msg = self._build()
@@ -2165,48 +2043,80 @@ class TestBuildReviewEmail:
     def test_bcc_header(
         self, series_kwargs: Dict[str, str], expected_bcc: Optional[str]
     ) -> None:
-        msg = self._build(self._make_series(**series_kwargs))
+        msg = self._build(_review_series(**series_kwargs))
         assert msg is not None
         assert msg['Bcc'] == expected_bcc
 
-    def test_cc_keeps_original_recipients(self) -> None:
-        msg = self._build(self._make_series(cc='other@example.com'))
-        assert msg is not None
-        assert 'other@example.com' in msg['Cc']
-        assert 'maintainer@example.com' in msg['Cc']
-
-    def test_default_to_is_author(self) -> None:
-        """Without tocc-edited, To should be the original author."""
-        msg = self._build()
-        assert msg is not None
-        assert 'author@example.com' in msg['To']
-
-    def test_default_demotes_to_header_to_cc(self) -> None:
-        """Without tocc-edited, original To gets folded into Cc."""
-        series = self._make_series(to='list@lists.example.com')
+    @pytest.mark.parametrize(
+        'header_overrides,edited,expected_to,expected_cc',
+        [
+            # Without tocc-edited, To is the author and the original To is
+            # folded into Cc.
+            pytest.param(
+                {},
+                False,
+                'Author <author@example.com>',
+                'maintainer@example.com',
+                id='default-to-is-author',
+            ),
+            pytest.param(
+                {'to': 'list@lists.example.com'},
+                False,
+                'Author <author@example.com>',
+                'list@lists.example.com',
+                id='default-demotes-to-header-to-cc',
+            ),
+            pytest.param(
+                {'cc': 'other@example.com'},
+                False,
+                'Author <author@example.com>',
+                'maintainer@example.com, other@example.com',
+                id='cc-keeps-original-recipients',
+            ),
+            pytest.param(
+                {'reply-to': 'list@lists.example.com'},
+                False,
+                'list@lists.example.com',
+                'maintainer@example.com',
+                id='reply-to-used-as-to',
+            ),
+            # With tocc-edited, the user's choice is used as-is, and an
+            # empty Cc is dropped.
+            pytest.param(
+                {'to': 'custom@example.com', 'cc': ''},
+                True,
+                'custom@example.com',
+                None,
+                id='edited-to-honoured-empty-cc-omitted',
+            ),
+            pytest.param(
+                {'to': 'custom@example.com', 'cc': 'other@example.com'},
+                True,
+                'custom@example.com',
+                'other@example.com',
+                id='edited-cc-honoured',
+            ),
+        ],
+    )
+    def test_recipients(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        header_overrides: Dict[str, Any],
+        edited: bool,
+        expected_to: str,
+        expected_cc: Optional[str],
+    ) -> None:
+        """The reply goes to the author (or Reply-To) with everyone else
+        on Cc, unless the maintainer edited the recipients by hand.
+        send-me-too is off here; it has its own test below."""
+        monkeypatch.setitem(b4.MAIN_CONFIG, 'send-me-too', 'no')
+        series = _review_series(**header_overrides)
+        if edited:
+            series['header-info']['tocc-edited'] = True
         msg = self._build(series)
         assert msg is not None
-        assert 'author@example.com' in msg['To']
-        assert 'list@lists.example.com' in msg['Cc']
-
-    def test_edited_to_is_honoured_and_empty_cc_omitted(self) -> None:
-        """With tocc-edited, user's To is used as-is; an empty Cc is dropped."""
-        series = self._make_series(to='custom@example.com', cc='')
-        series['header-info']['tocc-edited'] = True
-        msg = self._build(series)
-        assert msg is not None
-        assert 'custom@example.com' in msg['To']
-        assert 'author@example.com' not in (msg['To'] or '')
-        assert msg['Cc'] is None
-
-    def test_edited_cc_is_honoured(self) -> None:
-        """With tocc-edited, user's Cc choice should be used as-is."""
-        series = self._make_series(to='custom@example.com', cc='other@example.com')
-        series['header-info']['tocc-edited'] = True
-        msg = self._build(series)
-        assert msg is not None
-        assert msg['To'] == 'custom@example.com'
-        assert msg['Cc'] == 'other@example.com'
+        assert msg['To'] == expected_to
+        assert msg['Cc'] == expected_cc
 
     @pytest.mark.parametrize(
         'conf,cc,edited,expected',
@@ -2238,13 +2148,60 @@ class TestBuildReviewEmail:
     ) -> None:
         """b4.send-me-too adds, keeps or drops the reviewer, unless they picked recipients."""
         monkeypatch.setitem(b4.MAIN_CONFIG, 'send-me-too', conf)
-        series = self._make_series(cc=cc)
+        series = _review_series(cc=cc)
         if edited:
             series['header-info']['tocc-edited'] = True
         msg = self._build(series)
         assert msg is not None
         ccs = [addr for _, addr in email.utils.getaddresses(msg.get_all('cc', []))]
         assert ccs == expected
+
+    def test_inline_trailer_not_duplicated(self) -> None:
+        """The verbatim reply path does not add a trailer the maintainer
+        already typed into the reply."""
+        rev = {
+            'reply': 'Looks good, thanks.\n\nReviewed-by: Me <me@example.com>\n',
+            'trailers': ['Reviewed-by: Me <me@example.com>'],
+        }
+        body = _email_body(
+            review._build_review_email(_review_series(), None, rev, '', '', None)
+        )
+        assert body == (
+            'Looks good, thanks.\n\nReviewed-by: Me <me@example.com>\n\n-- \nsig'
+        )
+
+    def test_prose_colon_not_relocated(self) -> None:
+        """A prose line that looks like "word: text" stays where it was
+        written instead of being moved into the trailer block."""
+        rev = {
+            'reply': (
+                'You need to Cc\n'
+                'stable: without that fix things break.\n'
+                '\n'
+                'Reviewed-by: Me <me@example.com>\n'
+            ),
+            'trailers': ['Reviewed-by: Me <me@example.com>'],
+        }
+        body = _email_body(
+            review._build_review_email(_review_series(), None, rev, '', '', None)
+        )
+        assert body == (
+            'You need to Cc\n'
+            'stable: without that fix things break.\n'
+            '\n'
+            'Reviewed-by: Me <me@example.com>\n'
+            '\n'
+            '-- \n'
+            'sig'
+        )
+
+    def test_trailing_quoted_dropped_in_email(self) -> None:
+        """Quoted diff left below the last comment is dropped from the mail."""
+        rev = {'reply': 'Please fix.\n\n> @@ -1,3 +1,3 @@\n> +a\n> +b\n'}
+        body = _email_body(
+            review._build_review_email(_review_series(), None, rev, '', '', None)
+        )
+        assert body == 'Please fix.\n\n-- \nsig'
 
 
 # -- Tests for get_reference_message() ---------------------------------------
@@ -2840,341 +2797,440 @@ Can this cause a use-after-free of ivpcd?
 class TestExtractCommentsFromQuotedReply:
     """Tests for _extract_comments_from_quoted_reply()."""
 
-    def test_sashiko_fixture_produces_two_comments(self) -> None:
-        """The _SASHIKO_INLINE fixture (two hunks) produces two comments."""
-        comments = review._extract_comments_from_quoted_reply(_SASHIKO_INLINE)
-        assert len(comments) == 2
-        assert 'unaligned count' in comments[0]['text']
-        assert comments[0]['path'] == 'drivers/vfio/pci/ism/main.c'
-        assert 'use-after-free' in comments[1]['text']
-        assert comments[1]['path'] == 'drivers/vfio/pci/ism/main.c'
-
-    def test_sashiko_fixture_line_numbers(self) -> None:
-        """Line numbers track hunk offsets correctly."""
-        comments = review._extract_comments_from_quoted_reply(_SASHIKO_INLINE)
-        # First hunk: @@ -83,12 +83,12 @@ — two context lines shown (+83, +84)
-        # Comment anchors after the second context line
-        assert comments[0]['line'] == 84
-        # Second hunk: @@ -311,10 +311,10 @@ — two context lines (+311, +312)
-        assert comments[1]['line'] == 312
-
-    def test_content_key_set(self) -> None:
-        """The content key records the last diff line before each comment."""
-        comments = review._extract_comments_from_quoted_reply(_SASHIKO_INLINE)
-        assert 'content' in comments[0]
-        assert 'EINVAL' in comments[0]['content']
-        assert 'content' in comments[1]
-        assert 'store_block_cache' in comments[1]['content']
-
-    def test_single_hunk_single_comment(self) -> None:
-        """A minimal single-hunk inline review produces one comment."""
-        inline = (
-            'commit abc123\n'
-            'Author: Test <test@test.com>\n'
-            '\n'
-            'Test patch\n'
-            '\n'
-            '> diff --git a/fs/file.c b/fs/file.c\n'
-            '> @@ -10,4 +10,5 @@ void func(void)\n'
-            '>  \tint x;\n'
-            '> +\tptr = malloc(sz);\n'
-            '\n'
-            'Missing NULL check after malloc.\n'
-            '\n'
-            '>  \treturn 0;\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert 'NULL check' in comments[0]['text']
-        assert comments[0]['path'] == 'fs/file.c'
-        # +malloc is at +11, comment anchors there
-        assert comments[0]['line'] == 11
-
-    def test_no_diff_produces_no_comments(self) -> None:
-        """Text with no quoted diff content produces nothing."""
-        inline = 'commit abc123\nAuthor: Test\n\nJust text, no diffs.\n'
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert comments == []
-
-    def test_truncation_markers_skipped(self) -> None:
-        """'[ ... ]' markers don't appear in comment text."""
-        inline = (
-            '> diff --git a/f.c b/f.c\n'
-            '> @@ -1,3 +1,4 @@\n'
-            '>  ctx\n'
-            '> +new\n'
-            '\n'
-            'Comment here.\n'
-            '\n'
-            '[ ... ]\n'
-            '\n'
-            '> @@ -10,3 +10,4 @@\n'
-            '>  ctx2\n'
-            '> +new2\n'
-            '\n'
-            'Another comment.\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 2
-        assert '[ ... ]' not in comments[0]['text']
-        assert 'Comment here.' == comments[0]['text']
-        assert 'Another comment.' == comments[1]['text']
-
-    def test_multiline_comment(self) -> None:
-        """Multiple non-quoted lines between diff sections form one comment."""
-        inline = (
-            '> diff --git a/f.c b/f.c\n'
-            '> @@ -5,3 +5,4 @@ void f(void)\n'
-            '>  \tint a;\n'
-            '> +\tint b;\n'
-            '\n'
-            'This variable name is confusing.\n'
-            'Consider using a more descriptive name.\n'
-            '\n'
-            '>  \treturn;\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert 'confusing' in comments[0]['text']
-        assert 'descriptive' in comments[0]['text']
-
-    def test_multi_paragraph_comment_stays_merged(self) -> None:
-        """Two paragraphs separated by a blank line become one comment."""
-        inline = (
-            '> diff --git a/f.c b/f.c\n'
-            '> --- a/f.c\n'
-            '> +++ b/f.c\n'
-            '> @@ -5,3 +5,5 @@ void f(void)\n'
-            '>  \tint a;\n'
-            '> +\tint b;\n'
-            '> +\tint c;\n'
-            '\n'
-            'First paragraph of review.\n'
-            '\n'
-            'Second paragraph of review.\n'
-            '\n'
-            '>  \treturn;\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert 'First paragraph' in comments[0]['text']
-        assert 'Second paragraph' in comments[0]['text']
-
-    def test_comments_in_different_hunks_stay_separate(self) -> None:
-        """Comments in different hunks (far apart) stay separate."""
-        inline = (
-            '> diff --git a/f.c b/f.c\n'
-            '> --- a/f.c\n'
-            '> +++ b/f.c\n'
-            '> @@ -5,3 +5,4 @@\n'
-            '>  \tint a;\n'
-            '> +\tint b;\n'
-            '\n'
-            'Comment on hunk 1.\n'
-            '\n'
-            '>  \treturn;\n'
-            '> @@ -100,3 +101,4 @@\n'
-            '>  \tvoid x;\n'
-            '> +\tvoid y;\n'
-            '\n'
-            'Comment on hunk 2.\n'
-            '\n'
-            '>  \treturn;\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 2
-        assert 'hunk 1' in comments[0]['text']
-        assert 'hunk 2' in comments[1]['text']
-
-    def test_email_reply_with_file_headers(self) -> None:
-        """Email follow-ups include --- a/ and +++ b/ lines; parser handles them."""
-        email_reply = (
-            'On Mon, Jan 1, 2024, Dev <dev@test.com> wrote:\n'
-            '> diff --git a/fs/file.c b/fs/file.c\n'
-            '> index abc123..def456 100644\n'
-            '> --- a/fs/file.c\n'
-            '> +++ b/fs/file.c\n'
-            '> @@ -10,3 +10,4 @@ void f(void)\n'
-            '>  \tint x;\n'
-            '> +\tptr = malloc(sz);\n'
-            '\n'
-            'Missing NULL check.\n'
-            '\n'
-            '>  \treturn 0;\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(email_reply)
-        assert len(comments) == 1
-        assert 'NULL check' in comments[0]['text']
-        # With explicit +++ b/ header, path includes the b/ prefix
-        assert comments[0]['path'] == 'b/fs/file.c'
-
-    def test_bare_gt_prefix(self) -> None:
-        """Lines starting with just '>' (no space) are also parsed."""
-        inline = (
-            '>diff --git a/f.c b/f.c\n>@@ -1,3 +1,4 @@\n> ctx\n>+new\n\nLooks good.\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert 'Looks good.' == comments[0]['text']
-
-    def test_comments_in_different_files(self) -> None:
-        """Comments in different files produce separate entries with correct paths."""
-        inline = (
-            '> diff --git a/a.c b/a.c\n'
-            '> @@ -1,3 +1,4 @@\n'
-            '>  ctx\n'
-            '> +new_a\n'
-            '\n'
-            'Comment in a.c.\n'
-            '\n'
-            '> diff --git a/b.c b/b.c\n'
-            '> @@ -1,3 +1,4 @@\n'
-            '>  ctx\n'
-            '> +new_b\n'
-            '\n'
-            'Comment in b.c.\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 2
-        assert comments[0]['path'] == 'a.c'
-        assert 'a.c' in comments[0]['text']
-        assert comments[1]['path'] == 'b.c'
-        assert 'b.c' in comments[1]['text']
-
-    def test_trailing_comment_flushed(self) -> None:
-        """A comment at the very end (no trailing quoted line) is still captured."""
-        inline = (
-            '> diff --git a/f.c b/f.c\n'
-            '> @@ -1,3 +1,4 @@\n'
-            '>  ctx\n'
-            '> +new\n'
-            '\n'
-            'Final comment with no trailing diff.\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert 'Final comment' in comments[0]['text']
-
-    def test_deletion_line_anchors_to_a_file(self) -> None:
-        """Comment after a deletion line anchors to the a-side file and line."""
-        inline = (
-            '> diff --git a/old.c b/old.c\n'
-            '> @@ -10,4 +10,3 @@\n'
-            '>  ctx\n'
-            '> -removed_line\n'
-            '\n'
-            'Why was this removed?\n'
-            '\n'
-            '>  more ctx\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert comments[0]['path'] == 'old.c'
-        # Deletion at a_line=11, so comment anchors to line 11
-        assert comments[0]['line'] == 11
-
-    def test_commit_message_comment_extracted(self) -> None:
-        """Comments on quoted commit message lines get :message path."""
-        inline = (
-            '> This is the commit body.\n'
-            '> It explains the change.\n'
-            '\n'
-            'Why is this needed?\n'
-            '\n'
-            '> diff --git a/f.c b/f.c\n'
-            '> @@ -1,3 +1,4 @@\n'
-            '>  ctx\n'
-            '> +new\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert comments[0]['path'] == ':message'
-        assert comments[0]['line'] == 2
-        assert comments[0]['text'] == 'Why is this needed?'
-
-    def test_preamble_captured_when_enabled(self) -> None:
-        """With capture_preamble=True, text before first quote is a comment."""
-        inline = (
-            'General feedback on this patch.\n'
-            '\n'
-            '> Commit body line.\n'
-            '\n'
-            '> diff --git a/f.c b/f.c\n'
-            '> @@ -1,3 +1,4 @@\n'
-            '>  ctx\n'
-            '> +new\n'
-        )
+    @pytest.mark.parametrize(
+        'inline,capture_preamble,expected',
+        [
+            # Line numbers follow the hunk offsets (+83, +311), and content records
+            # the last diff line before each comment.
+            pytest.param(
+                _SASHIKO_INLINE,
+                False,
+                [
+                    {
+                        'path': 'drivers/vfio/pci/ism/main.c',
+                        'line': 84,
+                        'text': 'Could an unaligned count here trigger a specification exception?',
+                        'content': ' \t\treturn -EINVAL;',
+                    },
+                    {
+                        'path': 'drivers/vfio/pci/ism/main.c',
+                        'line': 312,
+                        'text': 'Can this cause a use-after-free of ivpcd?',
+                        'content': ' \tkmem_cache_destroy(ivpcd->store_block_cache);',
+                    },
+                ],
+                id='sashiko-two-hunks',
+            ),
+            # A minimal single-hunk inline review produces one comment.
+            pytest.param(
+                'commit abc123\n'
+                'Author: Test <test@test.com>\n'
+                '\n'
+                'Test patch\n'
+                '\n'
+                '> diff --git a/fs/file.c b/fs/file.c\n'
+                '> @@ -10,4 +10,5 @@ void func(void)\n'
+                '>  \tint x;\n'
+                '> +\tptr = malloc(sz);\n'
+                '\n'
+                'Missing NULL check after malloc.\n'
+                '\n'
+                '>  \treturn 0;\n',
+                False,
+                [
+                    {
+                        'path': 'fs/file.c',
+                        'line': 11,
+                        'text': 'Missing NULL check after malloc.',
+                        'content': '+\tptr = malloc(sz);',
+                    }
+                ],
+                id='single-hunk-single-comment',
+            ),
+            # Text with no quoted diff content produces nothing.
+            pytest.param(
+                'commit abc123\nAuthor: Test\n\nJust text, no diffs.\n',
+                False,
+                [],
+                id='no-diff-produces-no-comments',
+            ),
+            # '[ ... ]' markers don't appear in comment text.
+            pytest.param(
+                '> diff --git a/f.c b/f.c\n'
+                '> @@ -1,3 +1,4 @@\n'
+                '>  ctx\n'
+                '> +new\n'
+                '\n'
+                'Comment here.\n'
+                '\n'
+                '[ ... ]\n'
+                '\n'
+                '> @@ -10,3 +10,4 @@\n'
+                '>  ctx2\n'
+                '> +new2\n'
+                '\n'
+                'Another comment.\n',
+                False,
+                [
+                    {
+                        'path': 'f.c',
+                        'line': 2,
+                        'text': 'Comment here.',
+                        'content': '+new',
+                    },
+                    {
+                        'path': 'f.c',
+                        'line': 11,
+                        'text': 'Another comment.',
+                        'content': '+new2',
+                    },
+                ],
+                id='truncation-markers-skipped',
+            ),
+            # Multiple non-quoted lines between diff sections form one comment.
+            pytest.param(
+                '> diff --git a/f.c b/f.c\n'
+                '> @@ -5,3 +5,4 @@ void f(void)\n'
+                '>  \tint a;\n'
+                '> +\tint b;\n'
+                '\n'
+                'This variable name is confusing.\n'
+                'Consider using a more descriptive name.\n'
+                '\n'
+                '>  \treturn;\n',
+                False,
+                [
+                    {
+                        'path': 'f.c',
+                        'line': 6,
+                        'text': 'This variable name is confusing.\nConsider using a more descriptive name.',
+                        'content': '+\tint b;',
+                    }
+                ],
+                id='multiline-comment',
+            ),
+            # Two paragraphs separated by a blank line become one comment.
+            pytest.param(
+                '> diff --git a/f.c b/f.c\n'
+                '> --- a/f.c\n'
+                '> +++ b/f.c\n'
+                '> @@ -5,3 +5,5 @@ void f(void)\n'
+                '>  \tint a;\n'
+                '> +\tint b;\n'
+                '> +\tint c;\n'
+                '\n'
+                'First paragraph of review.\n'
+                '\n'
+                'Second paragraph of review.\n'
+                '\n'
+                '>  \treturn;\n',
+                False,
+                [
+                    {
+                        'path': 'b/f.c',
+                        'line': 7,
+                        'text': 'First paragraph of review.\n\nSecond paragraph of review.',
+                        'content': '+\tint c;',
+                    }
+                ],
+                id='multi-paragraph-comment-stays-merged',
+            ),
+            # Comments in different hunks (far apart) stay separate.
+            pytest.param(
+                '> diff --git a/f.c b/f.c\n'
+                '> --- a/f.c\n'
+                '> +++ b/f.c\n'
+                '> @@ -5,3 +5,4 @@\n'
+                '>  \tint a;\n'
+                '> +\tint b;\n'
+                '\n'
+                'Comment on hunk 1.\n'
+                '\n'
+                '>  \treturn;\n'
+                '> @@ -100,3 +101,4 @@\n'
+                '>  \tvoid x;\n'
+                '> +\tvoid y;\n'
+                '\n'
+                'Comment on hunk 2.\n'
+                '\n'
+                '>  \treturn;\n',
+                False,
+                [
+                    {
+                        'path': 'b/f.c',
+                        'line': 6,
+                        'text': 'Comment on hunk 1.',
+                        'content': '+\tint b;',
+                    },
+                    {
+                        'path': 'b/f.c',
+                        'line': 102,
+                        'text': 'Comment on hunk 2.',
+                        'content': '+\tvoid y;',
+                    },
+                ],
+                id='comments-in-different-hunks-stay-separate',
+            ),
+            # Email follow-ups include --- a/ and +++ b/ lines; parser handles them.
+            pytest.param(
+                'On Mon, Jan 1, 2024, Dev <dev@test.com> wrote:\n'
+                '> diff --git a/fs/file.c b/fs/file.c\n'
+                '> index abc123..def456 100644\n'
+                '> --- a/fs/file.c\n'
+                '> +++ b/fs/file.c\n'
+                '> @@ -10,3 +10,4 @@ void f(void)\n'
+                '>  \tint x;\n'
+                '> +\tptr = malloc(sz);\n'
+                '\n'
+                'Missing NULL check.\n'
+                '\n'
+                '>  \treturn 0;\n',
+                False,
+                [
+                    {
+                        'path': 'b/fs/file.c',
+                        'line': 11,
+                        'text': 'Missing NULL check.',
+                        'content': '+\tptr = malloc(sz);',
+                    }
+                ],
+                id='email-reply-with-file-headers',
+            ),
+            # Lines starting with just '>' (no space) are also parsed.
+            pytest.param(
+                '>diff --git a/f.c b/f.c\n>@@ -1,3 +1,4 @@\n> ctx\n>+new\n\nLooks good.\n',
+                False,
+                [{'path': 'f.c', 'line': 1, 'text': 'Looks good.', 'content': '+new'}],
+                id='bare-gt-prefix',
+            ),
+            # Comments in different files produce separate entries with correct paths.
+            pytest.param(
+                '> diff --git a/a.c b/a.c\n'
+                '> @@ -1,3 +1,4 @@\n'
+                '>  ctx\n'
+                '> +new_a\n'
+                '\n'
+                'Comment in a.c.\n'
+                '\n'
+                '> diff --git a/b.c b/b.c\n'
+                '> @@ -1,3 +1,4 @@\n'
+                '>  ctx\n'
+                '> +new_b\n'
+                '\n'
+                'Comment in b.c.\n',
+                False,
+                [
+                    {
+                        'path': 'a.c',
+                        'line': 2,
+                        'text': 'Comment in a.c.',
+                        'content': '+new_a',
+                    },
+                    {
+                        'path': 'b.c',
+                        'line': 2,
+                        'text': 'Comment in b.c.',
+                        'content': '+new_b',
+                    },
+                ],
+                id='comments-in-different-files',
+            ),
+            # Comment after a deletion line anchors to the a-side file and line.
+            pytest.param(
+                '> diff --git a/old.c b/old.c\n'
+                '> @@ -10,4 +10,3 @@\n'
+                '>  ctx\n'
+                '> -removed_line\n'
+                '\n'
+                'Why was this removed?\n'
+                '\n'
+                '>  more ctx\n',
+                False,
+                [
+                    {
+                        'path': 'old.c',
+                        'line': 11,
+                        'text': 'Why was this removed?',
+                        'content': '-removed_line',
+                    }
+                ],
+                id='deletion-line-anchors-to-a-file',
+            ),
+            # Comments on quoted commit message lines get :message path.
+            pytest.param(
+                '> This is the commit body.\n'
+                '> It explains the change.\n'
+                '\n'
+                'Why is this needed?\n'
+                '\n'
+                '> diff --git a/f.c b/f.c\n'
+                '> @@ -1,3 +1,4 @@\n'
+                '>  ctx\n'
+                '> +new\n',
+                False,
+                [
+                    {
+                        'path': ':message',
+                        'line': 2,
+                        'text': 'Why is this needed?',
+                        'content': 'It explains the change.',
+                    }
+                ],
+                id='commit-message-comment-extracted',
+            ),
+            # With capture_preamble=True, text before first quote is a comment.
+            pytest.param(
+                'General feedback on this patch.\n'
+                '\n'
+                '> Commit body line.\n'
+                '\n'
+                '> diff --git a/f.c b/f.c\n'
+                '> @@ -1,3 +1,4 @@\n'
+                '>  ctx\n'
+                '> +new\n',
+                True,
+                [
+                    {
+                        'path': ':message',
+                        'line': 0,
+                        'text': 'General feedback on this patch.',
+                    }
+                ],
+                id='preamble-captured-when-enabled',
+            ),
+            # Without capture_preamble, text before first quote is ignored.
+            pytest.param(
+                'General feedback on this patch.\n'
+                '\n'
+                '> diff --git a/f.c b/f.c\n'
+                '> @@ -1,3 +1,4 @@\n'
+                '>  ctx\n'
+                '> +new\n'
+                '\n'
+                'Actual comment.\n',
+                False,
+                [
+                    {
+                        'path': 'f.c',
+                        'line': 2,
+                        'text': 'Actual comment.',
+                        'content': '+new',
+                    }
+                ],
+                id='preamble-not-captured-by-default',
+            ),
+            # The 'On ..., ... wrote:' attribution line is not captured.
+            pytest.param(
+                'On Thu, 12 Mar 2026 15:54:20 +0100, Author <a@b.com> wrote:\n'
+                '> Commit body.\n'
+                '\n'
+                'My comment.\n'
+                '\n'
+                '> diff --git a/f.c b/f.c\n'
+                '> @@ -1,3 +1,4 @@\n'
+                '>  ctx\n'
+                '> +new\n',
+                True,
+                [
+                    {
+                        'path': ':message',
+                        'line': 1,
+                        'text': 'My comment.',
+                        'content': 'Commit body.',
+                    }
+                ],
+                id='attribution-line-skipped-in-preamble',
+            ),
+            # A @@ hunk header without diff --git still enters diff mode.
+            pytest.param(
+                '> @@ -10,3 +10,4 @@ some_func\n>  ctx\n> +new line\n\nThis needs a test.\n',
+                False,
+                [
+                    {
+                        'path': '',
+                        'line': 11,
+                        'text': 'This needs a test.',
+                        'content': '+new line',
+                    }
+                ],
+                id='orphan-hunk-header-enters-diff-mode',
+            ),
+            # --- a/ and +++ b/ without diff --git still enter diff mode.
+            pytest.param(
+                '> --- a/kernel/sched.c\n'
+                '> +++ b/kernel/sched.c\n'
+                '> @@ -5,3 +5,4 @@\n'
+                '>  existing\n'
+                '> +added\n'
+                '\n'
+                'Why this change?\n',
+                False,
+                [
+                    {
+                        'path': 'b/kernel/sched.c',
+                        'line': 6,
+                        'text': 'Why this change?',
+                        'content': '+added',
+                    }
+                ],
+                id='orphan-file-headers-enter-diff-mode',
+            ),
+            # A diff --git line wrapped by the editor is rejoined.
+            pytest.param(
+                '> diff --git a/tools/lib/python/kdoc/xforms_lists.py\n'
+                'b/tools/lib/python/kdoc/xforms_lists.py\n'
+                '> --- a/tools/lib/python/kdoc/xforms_lists.py\n'
+                '> +++ b/tools/lib/python/kdoc/xforms_lists.py\n'
+                '> @@ -4,7 +4,8 @@\n'
+                '>  existing\n'
+                '> +from kdoc.c_lex import CMatch\n'
+                '\n'
+                'Only editing 2nd file.\n',
+                False,
+                [
+                    {
+                        'path': 'b/tools/lib/python/kdoc/xforms_lists.py',
+                        'line': 5,
+                        'text': 'Only editing 2nd file.',
+                        'content': '+from kdoc.c_lex import CMatch',
+                    }
+                ],
+                id='wrapped-diff-git-line-rejoined',
+            ),
+            # A diff --git line wrapped with quoted continuation is rejoined.
+            pytest.param(
+                '> diff --git a/tools/lib/python/kdoc/xforms_lists.py\n'
+                '> b/tools/lib/python/kdoc/xforms_lists.py\n'
+                '> --- a/tools/lib/python/kdoc/xforms_lists.py\n'
+                '> +++ b/tools/lib/python/kdoc/xforms_lists.py\n'
+                '> @@ -1,3 +1,4 @@\n'
+                '>  ctx\n'
+                '> +new\n'
+                '\n'
+                'Comment here.\n',
+                False,
+                [
+                    {
+                        'path': 'b/tools/lib/python/kdoc/xforms_lists.py',
+                        'line': 2,
+                        'text': 'Comment here.',
+                        'content': '+new',
+                    }
+                ],
+                id='wrapped-diff-git-line-quoted-continuation',
+            ),
+        ],
+    )
+    def test_extracts(
+        self, inline: str, capture_preamble: bool, expected: List[Dict[str, Any]]
+    ) -> None:
+        """Each quoted reply shape found in sashiko reviews and email
+        follow-ups yields exactly these comments: path, line, text and the
+        content anchor that later re-positions them against the real diff."""
         comments = review._extract_comments_from_quoted_reply(
-            inline, capture_preamble=True
+            inline, capture_preamble=capture_preamble
         )
-        preamble = [c for c in comments if c['line'] == 0]
-        assert len(preamble) == 1
-        assert preamble[0]['path'] == ':message'
-        assert 'General feedback' in preamble[0]['text']
-
-    def test_preamble_not_captured_by_default(self) -> None:
-        """Without capture_preamble, text before first quote is ignored."""
-        inline = (
-            'General feedback on this patch.\n'
-            '\n'
-            '> diff --git a/f.c b/f.c\n'
-            '> @@ -1,3 +1,4 @@\n'
-            '>  ctx\n'
-            '> +new\n'
-            '\n'
-            'Actual comment.\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert comments[0]['text'] == 'Actual comment.'
-
-    def test_attribution_line_skipped_in_preamble(self) -> None:
-        """The 'On ..., ... wrote:' attribution line is not captured."""
-        inline = (
-            'On Thu, 12 Mar 2026 15:54:20 +0100, Author <a@b.com> wrote:\n'
-            '> Commit body.\n'
-            '\n'
-            'My comment.\n'
-            '\n'
-            '> diff --git a/f.c b/f.c\n'
-            '> @@ -1,3 +1,4 @@\n'
-            '>  ctx\n'
-            '> +new\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(
-            inline, capture_preamble=True
-        )
-        # Attribution line should NOT become a comment
-        for c in comments:
-            assert 'wrote:' not in c.get('text', '')
-
-    def test_orphan_hunk_header_enters_diff_mode(self) -> None:
-        """A @@ hunk header without diff --git still enters diff mode."""
-        inline = (
-            '> @@ -10,3 +10,4 @@ some_func\n>  ctx\n> +new line\n\nThis needs a test.\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert comments[0]['text'] == 'This needs a test.'
-        assert comments[0]['line'] == 11
-        assert comments[0].get('content') == '+new line'
-
-    def test_orphan_file_headers_enter_diff_mode(self) -> None:
-        """--- a/ and +++ b/ without diff --git still enter diff mode."""
-        inline = (
-            '> --- a/kernel/sched.c\n'
-            '> +++ b/kernel/sched.c\n'
-            '> @@ -5,3 +5,4 @@\n'
-            '>  existing\n'
-            '> +added\n'
-            '\n'
-            'Why this change?\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert comments[0]['path'] == 'b/kernel/sched.c'
-        assert comments[0]['line'] == 6
-        assert comments[0]['text'] == 'Why this change?'
+        assert comments == expected
 
     def test_trimmed_diff_with_content_resolution(self) -> None:
         """Trimmed reply resolved against real diff gets correct position."""
@@ -3199,44 +3255,6 @@ class TestExtractCommentsFromQuotedReply:
         review._resolve_comment_positions(real_diff, comments)
         assert comments[0]['path'] == 'b/f.c'
         assert comments[0]['line'] == 2
-
-    def test_wrapped_diff_git_line_rejoined(self) -> None:
-        """A diff --git line wrapped by the editor is rejoined."""
-        # Editor wraps at 72 chars, splitting diff --git into two lines
-        inline = (
-            '> diff --git a/tools/lib/python/kdoc/xforms_lists.py\n'
-            'b/tools/lib/python/kdoc/xforms_lists.py\n'
-            '> --- a/tools/lib/python/kdoc/xforms_lists.py\n'
-            '> +++ b/tools/lib/python/kdoc/xforms_lists.py\n'
-            '> @@ -4,7 +4,8 @@\n'
-            '>  existing\n'
-            '> +from kdoc.c_lex import CMatch\n'
-            '\n'
-            'Only editing 2nd file.\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert comments[0]['text'] == 'Only editing 2nd file.'
-        assert comments[0]['path'] == 'b/tools/lib/python/kdoc/xforms_lists.py'
-        assert comments[0]['line'] == 5
-
-    def test_wrapped_diff_git_line_quoted_continuation(self) -> None:
-        """A diff --git line wrapped with quoted continuation is rejoined."""
-        inline = (
-            '> diff --git a/tools/lib/python/kdoc/xforms_lists.py\n'
-            '> b/tools/lib/python/kdoc/xforms_lists.py\n'
-            '> --- a/tools/lib/python/kdoc/xforms_lists.py\n'
-            '> +++ b/tools/lib/python/kdoc/xforms_lists.py\n'
-            '> @@ -1,3 +1,4 @@\n'
-            '>  ctx\n'
-            '> +new\n'
-            '\n'
-            'Comment here.\n'
-        )
-        comments = review._extract_comments_from_quoted_reply(inline)
-        assert len(comments) == 1
-        assert comments[0]['text'] == 'Comment here.'
-        assert comments[0]['path'] == 'b/tools/lib/python/kdoc/xforms_lists.py'
 
     def test_extract_editor_comments_with_diff_resolution(self) -> None:
         """_extract_editor_comments resolves positions when diff provided."""
@@ -3608,6 +3626,11 @@ class TestAgentReviewGitDir:
         note = tracking['series']['reviews']['agent@example.com']['note']
         assert note == 'Looks fine.'
 
+
+class TestAgentReviewSave:
+    """Saving agent reviews must never overwrite or half-store work done
+    elsewhere: by a concurrent save, or by a save that failed."""
+
     def test_save_refuses_a_branch_that_moved(self, gitdir: str) -> None:
         """A save based on a tip that is no longer current must not overwrite
         whatever moved the branch since."""
@@ -3688,6 +3711,71 @@ class TestAgentReviewGitDir:
         assert sorted(os.listdir(review_dir)) == ['identity.txt', 'series.txt']
 
 
+_SASHIKO_CONFIG = {'sashiko-url': 'https://sashiko.dev'}
+
+
+@contextlib.contextmanager
+def _sashiko_env(
+    patchset: Optional[Dict[str, Any]],
+    diff: str = '',
+    config: Optional[Dict[str, str]] = None,
+) -> Generator[Tuple[mock.Mock, mock.Mock], None, None]:
+    """Stub the sashiko API, git and the tracking save around one
+    _integrate_sashiko_reviews() call; yield the (fetch, git) mocks."""
+    with (
+        mock.patch(
+            'b4.get_main_config',
+            return_value=_SASHIKO_CONFIG if config is None else config,
+        ),
+        mock.patch(
+            'b4.review.checks._fetch_sashiko_patchset', return_value=patchset
+        ) as fetch,
+        mock.patch('b4.review.checks.clear_sashiko_cache'),
+        mock.patch('b4.git_run_command', return_value=(0, diff)) as git,
+        mock.patch.object(review, 'save_tracking_ref'),
+        mock.patch('b4.review._review.save_tracking'),
+    ):
+        yield fetch, git
+
+
+def _sashiko_patchset(*reviews: Dict[str, Any]) -> Dict[str, Any]:
+    """A reviewed one-patch sashiko patchset carrying *reviews*."""
+    return {
+        'id': 42,
+        'message_id': 'cover@example.com',
+        'status': 'Reviewed',
+        'patches': [{'id': 100, 'message_id': 'patch1@example.com', 'part_index': 1}],
+        'reviews': list(reviews),
+    }
+
+
+def _sashiko_review(review_id: int, comment: str, **extra: Any) -> Dict[str, Any]:
+    """A sashiko review of patch 100 with one comment on the +added line."""
+    return {
+        'id': review_id,
+        'patch_id': 100,
+        'status': 'Reviewed',
+        'inline_review': (
+            '> diff --git a/f.c b/f.c\n'
+            '> @@ -1,3 +1,4 @@\n'
+            '>  ctx\n'
+            '> +added\n'
+            f'\n{comment}\n'
+        ),
+        **extra,
+    }
+
+
+# The real diff the _sashiko_review() comments are resolved against
+_SASHIKO_ADDED_DIFF = 'diff --git a/f.c b/f.c\n--- a/f.c\n+++ b/f.c\n@@ -1,3 +1,4 @@\n ctx\n+added\n ctx\n'
+
+
+def _one_patch_tracking() -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Return (tracking, patches) for a series with patch1@example.com."""
+    patches: List[Dict[str, Any]] = [{'header-info': {'msgid': 'patch1@example.com'}}]
+    return {'series': {'message_id': 'cover@example.com'}, 'patches': patches}, patches
+
+
 class TestIntegrateSashikoReviews:
     """Tests for _integrate_sashiko_reviews()."""
 
@@ -3735,29 +3823,25 @@ class TestIntegrateSashikoReviews:
             # Without sashiko-url configured, returns False immediately.
             pytest.param({}, id='no-sashiko-url'),
             # Without a series message_id, returns False.
-            pytest.param({'sashiko-url': 'https://sashiko.dev'}, id='no-series-msgid'),
+            pytest.param(_SASHIKO_CONFIG, id='no-series-msgid'),
         ],
     )
     def test_returns_false_without_prerequisites(self, config: Dict[str, str]) -> None:
-        with mock.patch('b4.get_main_config', return_value=config):
+        """Nothing is fetched without a sashiko URL and a series msgid."""
+        with _sashiko_env(None, config=config) as (fetch, _git):
             result = review._integrate_sashiko_reviews(
                 '/tmp', '', {'series': {}, 'patches': []}, [], []
             )
         assert result is False
+        fetch.assert_not_called()
 
     def test_api_returns_none(self) -> None:
         """When sashiko API returns nothing, returns False."""
         series = {'message_id': 'test@example.com'}
-        with mock.patch(
-            'b4.get_main_config', return_value={'sashiko-url': 'https://sashiko.dev'}
-        ):
-            with mock.patch(
-                'b4.review.checks._fetch_sashiko_patchset', return_value=None
-            ):
-                with mock.patch('b4.review.checks.clear_sashiko_cache'):
-                    result = review._integrate_sashiko_reviews(
-                        '/tmp', '', {'series': series, 'patches': []}, [], []
-                    )
+        with _sashiko_env(None):
+            result = review._integrate_sashiko_reviews(
+                '/tmp', '', {'series': series, 'patches': []}, [], []
+            )
         assert result is False
 
     def test_integrates_inline_comments(self) -> None:
@@ -3768,7 +3852,6 @@ class TestIntegrateSashikoReviews:
         ]
         series = {'message_id': 'cover@example.com'}
         tracking = {'series': series, 'patches': patches}
-        commit_shas = ['aaaa', 'bbbb']
         # Real diff matching the inline review structure
         real_diff = (
             'diff --git a/f.c b/f.c\n'
@@ -3780,176 +3863,86 @@ class TestIntegrateSashikoReviews:
             '+\tptr = alloc();\n'
             ' \treturn 0;\n'
         )
-        with mock.patch(
-            'b4.get_main_config', return_value={'sashiko-url': 'https://sashiko.dev'}
-        ):
-            with mock.patch(
-                'b4.review.checks._fetch_sashiko_patchset',
-                return_value=self._SASHIKO_RESPONSE,
-            ):
-                with mock.patch('b4.review.checks.clear_sashiko_cache'):
-                    with mock.patch('b4.git_run_command') as mock_git:
-                        mock_git.return_value = (0, real_diff)
-                        with mock.patch.object(review, 'save_tracking_ref'):
-                            result = review._integrate_sashiko_reviews(
-                                '/tmp',
-                                'cover',
-                                tracking,
-                                commit_shas,
-                                patches,
-                                branch='b4/review/test',
-                            )
+        with _sashiko_env(self._SASHIKO_RESPONSE, real_diff):
+            result = review._integrate_sashiko_reviews(
+                '/tmp',
+                'cover',
+                tracking,
+                ['aaaa', 'bbbb'],
+                patches,
+                branch='b4/review/test',
+            )
 
         assert result is True
-        # Patch 1 should have sashiko comments
-        assert 'reviews' in patches[0]
-        sashiko_review = patches[0]['reviews'].get('sashiko@sashiko.dev')
-        assert sashiko_review is not None
+        sashiko_review = patches[0]['reviews']['sashiko@sashiko.dev']
         assert sashiko_review['name'] == 'sashiko.dev'
-        assert len(sashiko_review['comments']) == 1
-        assert 'Missing error check' in sashiko_review['comments'][0]['text']
+        assert sashiko_review['comments'] == [
+            {
+                'path': 'b/f.c',
+                'line': 11,
+                'text': 'Missing error check.',
+                'content': '+\tptr = alloc();',
+            }
+        ]
         # Patch 2 has empty inline_review, should have no sashiko entry
         assert 'reviews' not in patches[1]
 
     def test_skips_patch_without_msgid(self) -> None:
         """Patches without header-info.msgid are skipped gracefully."""
-        patches = [
-            {'title': 'no msgid patch'},
-        ]
-        series = {'message_id': 'cover@example.com'}
-        tracking = {'series': series, 'patches': patches}
-        with mock.patch(
-            'b4.get_main_config', return_value={'sashiko-url': 'https://sashiko.dev'}
-        ):
-            with mock.patch(
-                'b4.review.checks._fetch_sashiko_patchset',
-                return_value=self._SASHIKO_RESPONSE,
-            ):
-                with mock.patch('b4.review.checks.clear_sashiko_cache'):
-                    result = review._integrate_sashiko_reviews(
-                        '/tmp', '', tracking, ['aaa'], patches
-                    )
+        patches: List[Dict[str, Any]] = [{'title': 'no msgid patch'}]
+        tracking = {'series': {'message_id': 'cover@example.com'}, 'patches': patches}
+        with _sashiko_env(self._SASHIKO_RESPONSE):
+            result = review._integrate_sashiko_reviews(
+                '/tmp', '', tracking, ['aaa'], patches
+            )
         assert result is False
+        assert 'reviews' not in patches[0]
 
     def test_uses_header_info_msgid_fallback(self) -> None:
         """Falls back to header-info.msgid when message_id is missing."""
         series = {'header-info': {'msgid': 'cover@example.com'}}
         tracking = {'series': series, 'patches': []}
-        with mock.patch(
-            'b4.get_main_config', return_value={'sashiko-url': 'https://sashiko.dev'}
-        ):
-            with mock.patch(
-                'b4.review.checks._fetch_sashiko_patchset', return_value=None
-            ) as mock_fetch:
-                with mock.patch('b4.review.checks.clear_sashiko_cache'):
-                    review._integrate_sashiko_reviews('/tmp', '', tracking, [], [])
-        # Should have been called with the header-info msgid
-        mock_fetch.assert_called_once_with('cover@example.com', 'https://sashiko.dev')
+        with _sashiko_env(None) as (fetch, _git):
+            review._integrate_sashiko_reviews('/tmp', '', tracking, [], [])
+        fetch.assert_called_once_with('cover@example.com', 'https://sashiko.dev')
 
     def test_picks_latest_review_per_patch(self) -> None:
         """When multiple reviews exist for a patch, uses the one with highest id."""
-        patchset = {
-            'id': 42,
-            'message_id': 'cover@example.com',
-            'status': 'Reviewed',
-            'patches': [
-                {'id': 100, 'message_id': 'patch1@example.com', 'part_index': 1},
-            ],
-            'reviews': [
-                {
-                    'id': 200,
-                    'patch_id': 100,
-                    'status': 'Reviewed',
-                    'inline_review': (
-                        'commit aaa\nAuthor: Test\n\nOld\n\n'
-                        '> diff --git a/f.c b/f.c\n'
-                        '> @@ -1,3 +1,4 @@\n>  ctx\n> +new\n'
-                        '\nOld review comment.\n'
-                    ),
-                },
-                {
-                    'id': 300,
-                    'patch_id': 100,
-                    'status': 'Reviewed',
-                    'inline_review': (
-                        'commit bbb\nAuthor: Test\n\nNew\n\n'
-                        '> diff --git a/f.c b/f.c\n'
-                        '> @@ -1,3 +1,4 @@\n>  ctx\n> +new\n'
-                        '\nNew review comment.\n'
-                    ),
-                },
-            ],
-        }
-        patches: List[Dict[str, Any]] = [
-            {'header-info': {'msgid': 'patch1@example.com'}}
-        ]
-        series = {'message_id': 'cover@example.com'}
-        tracking = {'series': series, 'patches': patches}
-        real_diff = (
-            'diff --git a/f.c b/f.c\n--- a/f.c\n+++ b/f.c\n'
-            '@@ -1,3 +1,4 @@\n ctx\n+new\n ctx\n'
+        patchset = _sashiko_patchset(
+            _sashiko_review(200, 'Old review comment.'),
+            _sashiko_review(300, 'New review comment.'),
         )
-        with mock.patch(
-            'b4.get_main_config', return_value={'sashiko-url': 'https://sashiko.dev'}
-        ):
-            with mock.patch(
-                'b4.review.checks._fetch_sashiko_patchset', return_value=patchset
-            ):
-                with mock.patch('b4.review.checks.clear_sashiko_cache'):
-                    with mock.patch('b4.git_run_command', return_value=(0, real_diff)):
-                        with mock.patch.object(review, 'save_tracking_ref'):
-                            review._integrate_sashiko_reviews(
-                                '/tmp',
-                                '',
-                                tracking,
-                                ['aaa'],
-                                patches,
-                                branch='b4/review/test',
-                            )
+        tracking, patches = _one_patch_tracking()
+        with _sashiko_env(patchset, _SASHIKO_ADDED_DIFF):
+            review._integrate_sashiko_reviews(
+                '/tmp', '', tracking, ['aaa'], patches, branch='b4/review/test'
+            )
         comments = patches[0]['reviews']['sashiko@sashiko.dev']['comments']
-        # Should have the newer review's comment
-        assert any('New review comment' in c['text'] for c in comments)
-        assert not any('Old review comment' in c['text'] for c in comments)
+        assert [c['text'] for c in comments] == ['New review comment.']
 
     def test_skips_already_integrated_review(self) -> None:
         """When the sashiko-review-id already matches, no re-parsing happens."""
+        already = {
+            'name': 'sashiko.dev',
+            'sashiko-review-id': 200,
+            'comments': [{'path': 'f.c', 'line': 11, 'text': 'Already here.'}],
+        }
         patches: List[Dict[str, Any]] = [
             {
                 'header-info': {'msgid': 'patch1@example.com'},
                 'title': 'patch 1',
-                'reviews': {
-                    'sashiko@sashiko.dev': {
-                        'name': 'sashiko.dev',
-                        'sashiko-review-id': 200,
-                        'comments': [
-                            {'path': 'f.c', 'line': 11, 'text': 'Already here.'}
-                        ],
-                    },
-                },
+                'reviews': {'sashiko@sashiko.dev': copy.deepcopy(already)},
             },
         ]
-        series = {'message_id': 'cover@example.com'}
-        tracking = {'series': series, 'patches': patches}
-        with mock.patch(
-            'b4.get_main_config', return_value={'sashiko-url': 'https://sashiko.dev'}
-        ):
-            with mock.patch(
-                'b4.review.checks._fetch_sashiko_patchset',
-                return_value=self._SASHIKO_RESPONSE,
-            ):
-                with mock.patch('b4.review.checks.clear_sashiko_cache'):
-                    with mock.patch('b4.git_run_command') as mock_git:
-                        result = review._integrate_sashiko_reviews(
-                            '/tmp', '', tracking, ['aaaa'], patches
-                        )
+        tracking = {'series': {'message_id': 'cover@example.com'}, 'patches': patches}
+        with _sashiko_env(self._SASHIKO_RESPONSE) as (_fetch, git):
+            result = review._integrate_sashiko_reviews(
+                '/tmp', '', tracking, ['aaaa'], patches
+            )
         # Should not have called git diff (skipped re-parsing)
-        mock_git.assert_not_called()
+        git.assert_not_called()
         assert result is False
-        # Original comments untouched
-        assert (
-            patches[0]['reviews']['sashiko@sashiko.dev']['comments'][0]['text']
-            == 'Already here.'
-        )
+        assert patches[0]['reviews']['sashiko@sashiko.dev'] == already
 
 
 class TestApplyFindingsLocations:
@@ -3982,153 +3975,61 @@ class TestApplyFindingsLocations:
 class TestSashikoLocationsIntegration:
     """Integration: sashiko findings locations used as comment fallback."""
 
-    def test_locations_data_parsed_from_output(self) -> None:
-        """Findings with locations in the output JSON flow through without
-        error and do not disturb normally-positioned inline comments.
+    @pytest.mark.parametrize(
+        'finding',
+        [
+            pytest.param(
+                {
+                    'severity': 'High',
+                    'problem': 'Missing check',
+                    'preexisting': False,
+                    'locations': [
+                        {
+                            'file': 'f.c',
+                            'line': 99,
+                            'function_or_symbol': 'do_thing',
+                            'why_this_location_matters': 'test',
+                            'code_snippet': 'ptr = NULL;',
+                        }
+                    ],
+                },
+                id='with-locations',
+            ),
+            # A finding without locations is skipped when collecting them.
+            pytest.param({'severity': 'Low', 'problem': 'style'}, id='no-locations'),
+        ],
+    )
+    def test_locations_do_not_move_a_positioned_comment(
+        self, finding: Dict[str, Any]
+    ) -> None:
+        """Findings in the output JSON are parsed, but do not override an
+        inline comment that already has its line.
 
         In current sashiko output every comment is attached to a quoted diff
         line so it always has line > 0 after extraction.  The locations
         fallback (line == 0) is exercised by the unit tests for
-        _apply_findings_locations; here we verify end-to-end that locations
-        data is silently ignored when the comment is already positioned.
+        _apply_findings_locations; here we verify end-to-end that findings,
+        in the real sashiko list-of-dicts format, leave a positioned comment
+        alone whether or not they carry locations.
         """
-        patchset = {
-            'id': 42,
-            'message_id': 'cover@example.com',
-            'status': 'Reviewed',
-            'patches': [
-                {'id': 100, 'message_id': 'patch1@example.com', 'part_index': 1},
-            ],
-            'reviews': [
-                {
-                    'id': 200,
-                    'patch_id': 100,
-                    'status': 'Reviewed',
-                    'inline_review': (
-                        '> diff --git a/f.c b/f.c\n'
-                        '> @@ -1,3 +1,4 @@\n'
-                        '>  ctx\n'
-                        '> +added\n'
-                        '\nLocations-present comment.\n'
-                    ),
-                    # Finding carries locations in the real sashiko list-of-dicts
-                    # format — must be parsed without error but must NOT
-                    # override the already-positioned comment.
-                    'output': json.dumps(
-                        {
-                            'findings': [
-                                {
-                                    'severity': 'High',
-                                    'problem': 'Missing check',
-                                    'preexisting': False,
-                                    'locations': [
-                                        {
-                                            'file': 'f.c',
-                                            'line': 99,
-                                            'function_or_symbol': 'do_thing',
-                                            'why_this_location_matters': 'test',
-                                            'code_snippet': 'ptr = NULL;',
-                                        }
-                                    ],
-                                }
-                            ]
-                        }
-                    ),
-                },
-            ],
-        }
-
-        patches: List[Dict[str, Any]] = [
-            {'header-info': {'msgid': 'patch1@example.com'}}
-        ]
-        series = {'message_id': 'cover@example.com'}
-        tracking = {'series': series, 'patches': patches}
-        real_diff = (
-            'diff --git a/f.c b/f.c\n--- a/f.c\n+++ b/f.c\n'
-            '@@ -1,3 +1,4 @@\n ctx\n+added\n ctx\n'
+        output = {'findings': [finding]}
+        patchset = _sashiko_patchset(
+            _sashiko_review(
+                200, 'Locations-present comment.', output=json.dumps(output)
+            )
         )
-        with mock.patch(
-            'b4.get_main_config', return_value={'sashiko-url': 'https://sashiko.dev'}
-        ):
-            with mock.patch(
-                'b4.review.checks._fetch_sashiko_patchset', return_value=patchset
-            ):
-                with mock.patch('b4.review.checks.clear_sashiko_cache'):
-                    with mock.patch('b4.git_run_command', return_value=(0, real_diff)):
-                        with mock.patch('b4.review._review.save_tracking'):
-                            review._integrate_sashiko_reviews(
-                                '/tmp', '', tracking, ['aaa'], patches
-                            )
+        tracking, patches = _one_patch_tracking()
+        with _sashiko_env(patchset, _SASHIKO_ADDED_DIFF):
+            review._integrate_sashiko_reviews('/tmp', '', tracking, ['aaa'], patches)
 
-        sashiko_entry = patches[0].get('reviews', {}).get('sashiko@sashiko.dev')
-        assert sashiko_entry is not None
-        comments = sashiko_entry['comments']
-        assert len(comments) == 1
-        # _extract_comments_from_quoted_reply stores the b/ path from +++ b/f.c
-        assert 'f.c' in comments[0]['path']
-        # locations fallback must NOT override an already-positioned comment
-        assert comments[0]['line'] != 99
-        assert comments[0]['line'] > 0
-        assert 'Locations-present' in comments[0]['text']
-
-    def test_no_locations_no_effect(self) -> None:
-        """When findings carry no locations, behaviour is unchanged."""
-        patchset = {
-            'id': 42,
-            'message_id': 'cover@example.com',
-            'status': 'Reviewed',
-            'patches': [
-                {'id': 100, 'message_id': 'patch1@example.com', 'part_index': 1},
-            ],
-            'reviews': [
-                {
-                    'id': 200,
-                    'patch_id': 100,
-                    'status': 'Reviewed',
-                    'inline_review': (
-                        '> diff --git a/f.c b/f.c\n'
-                        '> @@ -1,3 +1,4 @@\n'
-                        '>  ctx\n'
-                        '> +added\n'
-                        '\nNormal comment.\n'
-                    ),
-                    # No locations in findings
-                    'output': json.dumps(
-                        {'findings': [{'severity': 'Low', 'problem': 'style'}]}
-                    ),
-                },
-            ],
-        }
-
-        patches: List[Dict[str, Any]] = [
-            {'header-info': {'msgid': 'patch1@example.com'}}
+        assert patches[0]['reviews']['sashiko@sashiko.dev']['comments'] == [
+            {
+                'path': 'b/f.c',
+                'line': 2,
+                'text': 'Locations-present comment.',
+                'content': '+added',
+            }
         ]
-        series = {'message_id': 'cover@example.com'}
-        tracking = {'series': series, 'patches': patches}
-        real_diff = (
-            'diff --git a/f.c b/f.c\n--- a/f.c\n+++ b/f.c\n'
-            '@@ -1,3 +1,4 @@\n ctx\n+added\n ctx\n'
-        )
-        with mock.patch(
-            'b4.get_main_config', return_value={'sashiko-url': 'https://sashiko.dev'}
-        ):
-            with mock.patch(
-                'b4.review.checks._fetch_sashiko_patchset', return_value=patchset
-            ):
-                with mock.patch('b4.review.checks.clear_sashiko_cache'):
-                    with mock.patch('b4.git_run_command', return_value=(0, real_diff)):
-                        with mock.patch('b4.review._review.save_tracking'):
-                            review._integrate_sashiko_reviews(
-                                '/tmp', '', tracking, ['aaa'], patches
-                            )
-
-        sashiko_entry = patches[0].get('reviews', {}).get('sashiko@sashiko.dev')
-        assert sashiko_entry is not None
-        comments = sashiko_entry['comments']
-        assert len(comments) == 1
-        assert 'Normal comment' in comments[0]['text']
-        # Position was resolved from diff context, not from (absent) locations
-        assert comments[0]['line'] > 0
 
 
 class TestIntegrateFollowupInlineComments:
@@ -4153,6 +4054,26 @@ class TestIntegrateFollowupInlineComments:
         'I think this approach makes sense, but can we also\n'
         'add a test for the error path?\n'
     )
+
+    # The real diff the _FOLLOWUP_BODY_WITH_DIFF comment resolves against
+    _REAL_DIFF = (
+        'diff --git a/fs/file.c b/fs/file.c\n'
+        'index abc123..def456 100644\n'
+        '--- a/fs/file.c\n'
+        '+++ b/fs/file.c\n'
+        '@@ -10,3 +10,4 @@ void f(void)\n'
+        ' \tint x;\n'
+        '+\tptr = malloc(sz);\n'
+        ' \treturn 0;\n'
+    )
+
+    # The comment every reviewer's copy of _FOLLOWUP_BODY_WITH_DIFF yields
+    _NULL_CHECK = {
+        'path': 'b/fs/file.c',
+        'line': 11,
+        'text': 'Missing NULL check after malloc.',
+        'content': '+\tptr = malloc(sz);',
+    }
 
     def _make_followup_comments(
         self, bodies_by_patch: Dict[int, List[str]], **extra: Any
@@ -4180,6 +4101,44 @@ class TestIntegrateFollowupInlineComments:
             result[display_idx] = entries
         return result
 
+    @staticmethod
+    def _tracking(
+        reviews: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Return (tracking, patches) for a one-patch series with a thread."""
+        patch: Dict[str, Any] = {
+            'header-info': {'msgid': 'patch1@example.com'},
+            'title': 'patch 1',
+        }
+        if reviews is not None:
+            patch['reviews'] = reviews
+        series = {
+            'header-info': {'msgid': 'cover@example.com'},
+            'thread-blob': 'abc123',
+        }
+        return {'series': series, 'patches': [patch]}, [patch]
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _env(
+        followup_comments: Dict[int, List[Dict[str, Any]]],
+        git_ret: Tuple[int, str] = (0, ''),
+    ) -> Generator[mock.Mock, None, None]:
+        """Stub the thread fetch, its parsing, git and the tracking save;
+        yield the git mock."""
+        with (
+            mock.patch('b4.review.tracking.get_thread_mbox', return_value=b'mbox'),
+            mock.patch('liblore.utils.split_mbox', return_value=[]),
+            mock.patch(
+                'b4.review.tracking._parse_msgs_to_followup_comments',
+                return_value=followup_comments,
+            ),
+            mock.patch('b4.git_run_command', return_value=git_ret) as git,
+            mock.patch.object(review, 'save_tracking_ref'),
+            mock.patch.object(_review, 'save_tracking'),
+        ):
+            yield git
+
     def test_no_thread_blob_returns_false(self) -> None:
         """Without a thread-blob, returns False immediately."""
         tracking: Dict[str, Any] = {'series': {}, 'patches': []}
@@ -4188,60 +4147,33 @@ class TestIntegrateFollowupInlineComments:
         )
         assert result is False
 
-    def test_extracts_inline_comments_from_followup(self) -> None:
-        """Follow-ups that quote diff content produce inline comments."""
-        patches: List[Dict[str, Any]] = [
-            {'header-info': {'msgid': 'patch1@example.com'}, 'title': 'patch 1'},
-        ]
-        series = {
-            'header-info': {'msgid': 'cover@example.com'},
-            'thread-blob': 'abc123',
-        }
-        tracking = {'series': series, 'patches': patches}
-        commit_shas = ['aaaa']
-
-        # Follow-up body that quotes diff with a comment
+    @pytest.mark.parametrize(
+        'reviewers',
+        [
+            pytest.param(1, id='one-reviewer'),
+            # Each follow-up to the same patch gets its own review entry.
+            pytest.param(2, id='multiple-reviewers-same-patch'),
+        ],
+    )
+    def test_extracts_inline_comments_from_followup(self, reviewers: int) -> None:
+        """Follow-ups that quote diff content produce inline comments,
+        filed under each reviewer who sent them."""
+        tracking, patches = self._tracking()
+        # display_idx 1 = patch 0
         followup_comments = self._make_followup_comments(
-            {
-                1: [self._FOLLOWUP_BODY_WITH_DIFF],  # display_idx 1 = patch 0
-            }
+            {1: [self._FOLLOWUP_BODY_WITH_DIFF] * reviewers}
         )
-
-        real_diff = (
-            'diff --git a/fs/file.c b/fs/file.c\n'
-            'index abc123..def456 100644\n'
-            '--- a/fs/file.c\n'
-            '+++ b/fs/file.c\n'
-            '@@ -10,3 +10,4 @@ void f(void)\n'
-            ' \tint x;\n'
-            '+\tptr = malloc(sz);\n'
-            ' \treturn 0;\n'
-        )
-
-        with mock.patch('b4.review.tracking.get_thread_mbox', return_value=b'mbox'):
-            with mock.patch('liblore.utils.split_mbox', return_value=[]):
-                with mock.patch(
-                    'b4.review.tracking._parse_msgs_to_followup_comments',
-                    return_value=followup_comments,
-                ):
-                    with mock.patch('b4.git_run_command', return_value=(0, real_diff)):
-                        with mock.patch.object(review, 'save_tracking_ref'):
-                            result = review._integrate_followup_inline_comments(
-                                '/tmp',
-                                'cover',
-                                tracking,
-                                commit_shas,
-                                patches,
-                                branch='b4/review/test',
-                            )
+        with self._env(followup_comments, (0, self._REAL_DIFF)):
+            result = review._integrate_followup_inline_comments(
+                '/tmp', 'cover', tracking, ['aaaa'], patches, branch='b4/review/test'
+            )
 
         assert result is True
-        assert 'reviews' in patches[0]
-        rev = patches[0]['reviews'].get('reviewer0@example.com')
-        assert rev is not None
-        assert rev['name'] == 'Reviewer 0'
-        assert len(rev['comments']) == 1
-        assert 'NULL check' in rev['comments'][0]['text']
+        reviews = patches[0]['reviews']
+        assert sorted(reviews) == [f'reviewer{i}@example.com' for i in range(reviewers)]
+        for i in range(reviewers):
+            assert reviews[f'reviewer{i}@example.com']['name'] == f'Reviewer {i}'
+            assert reviews[f'reviewer{i}@example.com']['comments'] == [self._NULL_CHECK]
 
     @pytest.mark.parametrize(
         'bodies_by_patch,extra',
@@ -4262,125 +4194,38 @@ class TestIntegrateFollowupInlineComments:
     def test_skips_followups(
         self, bodies_by_patch: Dict[int, List[str]], extra: Dict[str, Any]
     ) -> None:
-        patches: List[Dict[str, Any]] = [
-            {'header-info': {'msgid': 'patch1@example.com'}, 'title': 'patch 1'},
-        ]
-        series = {
-            'header-info': {'msgid': 'cover@example.com'},
-            'thread-blob': 'abc123',
-        }
-        tracking = {'series': series, 'patches': patches}
+        """Follow-ups that cannot carry comments for a series patch add no
+        review."""
+        tracking, patches = self._tracking()
         followup_comments = self._make_followup_comments(bodies_by_patch, **extra)
-
-        with mock.patch('b4.review.tracking.get_thread_mbox', return_value=b'mbox'):
-            with mock.patch('liblore.utils.split_mbox', return_value=[]):
-                with mock.patch(
-                    'b4.review.tracking._parse_msgs_to_followup_comments',
-                    return_value=followup_comments,
-                ):
-                    with mock.patch('b4.git_run_command', return_value=(1, '')):
-                        with mock.patch.object(_review, 'save_tracking'):
-                            result = review._integrate_followup_inline_comments(
-                                '/tmp', '', tracking, ['aaa'], patches
-                            )
+        with self._env(followup_comments, (1, '')):
+            result = review._integrate_followup_inline_comments(
+                '/tmp', '', tracking, ['aaa'], patches
+            )
         assert result is False
         assert 'reviews' not in patches[0]
 
-    def test_multiple_reviewers_same_patch(self) -> None:
-        """Multiple follow-ups to the same patch create separate review entries."""
-        patches = [
-            {'header-info': {'msgid': 'patch1@example.com'}, 'title': 'patch 1'},
-        ]
-        series = {
-            'header-info': {'msgid': 'cover@example.com'},
-            'thread-blob': 'abc123',
-        }
-        tracking = {'series': series, 'patches': patches}
-        followup_comments = self._make_followup_comments(
-            {
-                1: [self._FOLLOWUP_BODY_WITH_DIFF, self._FOLLOWUP_BODY_WITH_DIFF],
-            }
-        )
-
-        real_diff = (
-            'diff --git a/fs/file.c b/fs/file.c\n'
-            'index abc123..def456 100644\n'
-            '--- a/fs/file.c\n'
-            '+++ b/fs/file.c\n'
-            '@@ -10,3 +10,4 @@ void f(void)\n'
-            ' \tint x;\n'
-            '+\tptr = malloc(sz);\n'
-            ' \treturn 0;\n'
-        )
-
-        with mock.patch('b4.review.tracking.get_thread_mbox', return_value=b'mbox'):
-            with mock.patch('liblore.utils.split_mbox', return_value=[]):
-                with mock.patch(
-                    'b4.review.tracking._parse_msgs_to_followup_comments',
-                    return_value=followup_comments,
-                ):
-                    with mock.patch('b4.git_run_command', return_value=(0, real_diff)):
-                        with mock.patch.object(review, 'save_tracking_ref'):
-                            result = review._integrate_followup_inline_comments(
-                                '/tmp',
-                                'cover',
-                                tracking,
-                                ['aaa'],
-                                patches,
-                                branch='b4/review/test',
-                            )
-
-        assert result is True
-        reviews = patches[0]['reviews']
-        assert 'reviewer0@example.com' in reviews
-        assert 'reviewer1@example.com' in reviews
-
     def test_skips_already_integrated_followup(self) -> None:
         """When the followup-msgid already matches, no re-parsing happens."""
-        patches: List[Dict[str, Any]] = [
-            {
-                'header-info': {'msgid': 'patch1@example.com'},
-                'title': 'patch 1',
-                'reviews': {
-                    'reviewer0@example.com': {
-                        'name': 'Reviewer 0',
-                        'followup-msgid': 'followup1-0@example.com',
-                        'comments': [
-                            {'path': 'fs/file.c', 'line': 11, 'text': 'Already here.'}
-                        ],
-                    },
-                },
-            },
-        ]
-        series = {
-            'header-info': {'msgid': 'cover@example.com'},
-            'thread-blob': 'abc123',
+        already = {
+            'name': 'Reviewer 0',
+            'followup-msgid': 'followup1-0@example.com',
+            'comments': [{'path': 'fs/file.c', 'line': 11, 'text': 'Already here.'}],
         }
-        tracking = {'series': series, 'patches': patches}
+        tracking, patches = self._tracking(
+            {'reviewer0@example.com': copy.deepcopy(already)}
+        )
         followup_comments = self._make_followup_comments(
-            {
-                1: [self._FOLLOWUP_BODY_WITH_DIFF],
-            }
+            {1: [self._FOLLOWUP_BODY_WITH_DIFF]}
         )
-
-        with mock.patch('b4.review.tracking.get_thread_mbox', return_value=b'mbox'):
-            with mock.patch('liblore.utils.split_mbox', return_value=[]):
-                with mock.patch(
-                    'b4.review.tracking._parse_msgs_to_followup_comments',
-                    return_value=followup_comments,
-                ):
-                    with mock.patch('b4.git_run_command') as mock_git:
-                        result = review._integrate_followup_inline_comments(
-                            '/tmp', '', tracking, ['aaa'], patches
-                        )
+        with self._env(followup_comments) as git:
+            result = review._integrate_followup_inline_comments(
+                '/tmp', '', tracking, ['aaa'], patches
+            )
         # Should not have called git diff (skipped re-parsing)
-        mock_git.assert_not_called()
+        git.assert_not_called()
         assert result is False
-        # Original comments untouched
-        assert (
-            patches[0]['reviews']['reviewer0@example.com']['comments'][0]['text']
-            == 'Already here.'
-        )
+        assert patches[0]['reviews']['reviewer0@example.com'] == already
 
     def test_own_followup_leaves_my_review_alone(self) -> None:
         """My own reply coming back in the thread is not someone else's review.
@@ -4457,35 +4302,32 @@ class TestGetLoreSeriesVersionMismatch:
             ),
         ]
 
-    def test_correct_version_found(self) -> None:
-        """Requesting the version present in messages works."""
-        msgs = self._v2_msgs()
-        lser = review._get_lore_series(msgs, wantver=2)
-        assert lser.revision == 2
-
-    def test_no_preference_picks_highest(self) -> None:
-        """wantver=None selects the highest available version."""
-        msgs = self._v2_msgs() + self._v3_msgs()
-        lser = review._get_lore_series(msgs, wantver=None)
-        assert lser.revision == 3
+    @pytest.mark.parametrize(
+        'versions,wantver,expected',
+        [
+            # Requesting the version present in messages works.
+            pytest.param([2], 2, 2, id='correct-version-found'),
+            # wantver=None selects the highest available version.
+            pytest.param([2, 3], None, 3, id='no-preference-picks-highest'),
+            # Once get_extra_series adds the missing version's messages, the
+            # mismatch below is resolved.
+            pytest.param([2, 3], 3, 3, id='found-after-extra-series'),
+        ],
+    )
+    def test_picks_revision(
+        self, versions: List[int], wantver: Optional[int], expected: int
+    ) -> None:
+        """The series returned is the wanted revision, or the newest one."""
+        builders = {2: self._v2_msgs, 3: self._v3_msgs}
+        msgs = [msg for v in versions for msg in builders[v]()]
+        lser = review._get_lore_series(msgs, wantver=wantver)
+        assert lser.revision == expected
 
     def test_version_mismatch_shows_found(self) -> None:
         """Error message lists which versions were actually found."""
         msgs = self._v2_msgs()
         with pytest.raises(LookupError, match=r'found: v2'):
             review._get_lore_series(msgs, wantver=3)
-
-    def test_version_mismatch_after_extra_series(self) -> None:
-        """Adding the missing version's messages resolves the mismatch."""
-        # Start with only v2 — requesting v3 fails
-        msgs = list(self._v2_msgs())
-        with pytest.raises(LookupError):
-            review._get_lore_series(msgs, wantver=3)
-
-        # Simulating get_extra_series adding v3 messages
-        msgs.extend(self._v3_msgs())
-        lser = review._get_lore_series(msgs, wantver=3)
-        assert lser.revision == 3
 
     def test_no_series_in_messages(self) -> None:
         """Completely empty mailbox raises LookupError."""
@@ -4691,36 +4533,24 @@ class TestReviewToSend:
         assert my_review['sent']['replies'] == ['first\n', 'second\n']
 
 
-@mock.patch('b4.get_email_signature', return_value='sig')
-@mock.patch(
-    'b4.get_user_config',
-    return_value={'name': 'Reviewer', 'email': 'reviewer@example.com'},
-)
+@pytest.mark.usefixtures('reviewer_env')
 class TestBuildReviewEmailAfterSend:
     """What actually goes out once a review was sent before."""
 
     MY_EMAIL = 'reviewer@example.com'
     DIFF = 'diff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1,2 +1,2 @@\n+one\n+two\n'
 
-    @staticmethod
-    def _body(msg: Optional[email.message.EmailMessage]) -> str:
-        assert msg is not None
-        raw = msg.get_payload(decode=True)
-        assert isinstance(raw, bytes)
-        return raw.decode()
-
-    def test_nothing_new_sends_nothing(self, _cfg: mock.Mock, _sig: mock.Mock) -> None:
+    def test_nothing_new_sends_nothing(self) -> None:
+        """A review with nothing added since it was sent builds no email."""
         my_review = {
             'reply': 'Looks good.\n',
             'trailers': ['Reviewed-by: Reviewer <reviewer@example.com>'],
         }
         review._mark_review_sent(my_review, 1)
-        series = TestBuildReviewEmailReplyPath._series()
+        series = _review_series()
         assert review._build_review_email(series, None, my_review, '', '', None) is None
 
-    def test_follow_up_reply_carries_only_new_comment(
-        self, _cfg: mock.Mock, _sig: mock.Mock
-    ) -> None:
+    def test_follow_up_reply_carries_only_new_comment(self) -> None:
         """A sent comment shows read-only in the follow-up buffer, so the
         email built from that buffer holds only the new comment."""
         old = {'path': 'b/a.c', 'line': 1, 'text': 'old remark'}
@@ -4736,9 +4566,8 @@ class TestBuildReviewEmailAfterSend:
         new = review._extract_editor_comments(text, diff_text=self.DIFF)
         my_review['comments'] = review._merge_sent_comments(my_review, new)
 
-        series = TestBuildReviewEmailReplyPath._series()
-        body = self._body(
-            review._build_review_email(series, None, my_review, '', '', None)
+        body = _email_body(
+            review._build_review_email(_review_series(), None, my_review, '', '', None)
         )
         assert 'new remark' in body
         assert 'old remark' not in body
@@ -4840,7 +4669,47 @@ def _cron_args(**kwargs: Any) -> argparse.Namespace:
     return argparse.Namespace(**defaults)
 
 
-def test_cmd_cron_flag_semantics(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def cron_env(monkeypatch: pytest.MonkeyPatch) -> List[Optional[str]]:
+    """Run cmd_cron() outside any repository, without loading the real
+    configuration; return the list of topdirs setup_config() is called
+    with, in order."""
+    config_reloads: List[Optional[str]] = []
+    monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
+    monkeypatch.setattr(
+        b4, 'setup_config', lambda cmdargs, topdir=None: config_reloads.append(topdir)
+    )
+    return config_reloads
+
+
+@pytest.mark.parametrize(
+    'flags,expected',
+    [
+        # Signing is opt-in for cron: timer processes rarely have key access
+        pytest.param(
+            {},
+            [('update', 'proj'), ('deliver', 'proj', False, False)],
+            id='bare-runs-all-tasks',
+        ),
+        pytest.param(
+            {'cron_deliver': True, 'sign': True},
+            [('deliver', 'proj', True, False)],
+            id='deliver-with-sign',
+        ),
+        pytest.param({'cron_update': True}, [('update', 'proj')], id='update-only'),
+        pytest.param(
+            {'dryrun': True},
+            [('deliver', 'proj', False, True)],
+            id='dry-run-checks-delivery-only',
+        ),
+    ],
+)
+@pytest.mark.usefixtures('cron_env')
+def test_cmd_cron_flag_semantics(
+    monkeypatch: pytest.MonkeyPatch,
+    flags: Dict[str, Any],
+    expected: List[Tuple[Any, ...]],
+) -> None:
     """Bare cron runs all tasks; task flags select; --dry-run skips the
     update and turns delivery into check-only."""
     calls: List[Tuple[Any, ...]] = []
@@ -4856,46 +4725,27 @@ def test_cmd_cron_flag_semantics(monkeypatch: pytest.MonkeyPatch) -> None:
             ('deliver', identifier, patatt_sign, check_only)
         ),
     )
-    monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
-    monkeypatch.setattr(b4, 'setup_config', lambda cmdargs, topdir=None: None)
     monkeypatch.setattr(
         b4.review.tracking, 'get_known_projects', lambda: [('proj', '/repo/proj')]
     )
 
-    # Signing is opt-in for cron: timer processes rarely have key access
-    _review.cmd_cron(_cron_args())
-    assert calls == [('update', 'proj'), ('deliver', 'proj', False, False)]
-
-    calls.clear()
-    _review.cmd_cron(_cron_args(cron_deliver=True, sign=True))
-    assert calls == [('deliver', 'proj', True, False)]
-
-    calls.clear()
-    _review.cmd_cron(_cron_args(cron_update=True))
-    assert calls == [('update', 'proj')]
-
-    calls.clear()
-    _review.cmd_cron(_cron_args(dryrun=True))
-    assert calls == [('deliver', 'proj', False, True)]
+    _review.cmd_cron(_cron_args(**flags))
+    assert calls == expected
 
 
-def test_cmd_cron_all_projects(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cmd_cron_all_projects(
+    monkeypatch: pytest.MonkeyPatch, cron_env: List[Optional[str]]
+) -> None:
     """Bare cron (no -i) sweeps every known project, reloading
     repository-local configuration per project and skipping queue
     delivery (but not updates) for projects without a recorded
     repository."""
     calls: List[Tuple[str, Optional[str], bool, bool]] = []
-    config_reloads: List[Optional[str]] = []
-    monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
+    config_reloads = cron_env
     monkeypatch.setattr(
         b4.review.tracking,
         'get_known_projects',
         lambda: [('alpha', '/path/to/alpha'), ('beta', None)],
-    )
-    monkeypatch.setattr(
-        b4,
-        'setup_config',
-        lambda cmdargs, topdir=None: config_reloads.append(topdir),
     )
 
     def fake_run_one(
@@ -4925,6 +4775,7 @@ def test_cmd_cron_all_projects(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [c[0] for c in calls] == ['alpha', 'beta']
 
 
+@pytest.mark.usefixtures('cron_env')
 def test_cmd_cron_cwd_scopes_bare_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bare cron inside an enrolled repository runs on that project
     only (refreshing its recorded path); the all-projects sweep is
@@ -4932,7 +4783,6 @@ def test_cmd_cron_cwd_scopes_bare_run(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: List[Tuple[str, Optional[str]]] = []
     recorded: List[Tuple[str, str]] = []
     monkeypatch.setattr(b4, 'git_get_toplevel', lambda: '/repo/alpha')
-    monkeypatch.setattr(b4, 'setup_config', lambda cmdargs, topdir=None: None)
     monkeypatch.setattr(
         b4.review.tracking, 'get_repo_identifier', lambda topdir: 'alpha'
     )
@@ -4957,13 +4807,12 @@ def test_cmd_cron_cwd_scopes_bare_run(monkeypatch: pytest.MonkeyPatch) -> None:
     assert recorded == [('alpha', '/repo/alpha')]
 
 
+@pytest.mark.usefixtures('cron_env')
 def test_cmd_cron_selected_identifiers(monkeypatch: pytest.MonkeyPatch) -> None:
     """-i is repeatable and limits the sweep to the named projects,
     finding each repository through the recorded path; an unknown
     identifier aborts before anything runs."""
     calls: List[Tuple[str, Optional[str], bool]] = []
-    monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
-    monkeypatch.setattr(b4, 'setup_config', lambda cmdargs, topdir=None: None)
     monkeypatch.setattr(
         b4.review.tracking,
         'db_exists',
@@ -5000,7 +4849,12 @@ def test_cmd_cron_selected_identifiers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_cmd_cron_all_isolates_failures(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One project's failure must not stop the sweep for the others."""
+    """One project's failure must not stop the sweep for the others.
+
+    The real setup_config() runs here (unlike under cron_env), so a
+    project whose repository is gone must not break the sweep before it
+    reaches the next one either.
+    """
     seen: List[str] = []
     monkeypatch.setattr(b4, 'git_get_toplevel', lambda: None)
     monkeypatch.setattr(
@@ -5272,82 +5126,27 @@ class TestArchiveSeries:
     CHANGE_ID = 'arch-cid'
     IDENTIFIER = 'archproj'
 
-    def _make_repo(self, tmp_path: Any) -> str:
-        """Create a repo with a review branch (2 patches + tracking commit)
-        and a matching 'accepted' series in the tracking database.
+    def _make_repo(self, gitdir: str) -> str:
+        """Give *gitdir* a review branch (2 patches + tracking commit) and a
+        matching 'accepted' series in the tracking database.
 
         Returns the repository path; HEAD is left on the base branch.
         """
-        repo = str(tmp_path / 'arch-repo')
-        ecode, out = b4.git_run_command(None, ['init', '-b', 'main', repo])
-        assert ecode == 0, out
-        b4.git_set_config(repo, 'user.name', 'Test')
-        b4.git_set_config(repo, 'user.email', 'test@example.com')
-        ecode, out = b4.git_run_command(
-            repo, ['commit', '--allow-empty', '-m', 'base'], rundir=repo
-        )
-        assert ecode == 0, out
-        ecode, base_sha = b4.git_run_command(repo, ['rev-parse', 'HEAD'])
-        assert ecode == 0
-        base_sha = base_sha.strip()
-
-        branch = f'b4/review/{self.CHANGE_ID}'
-        ecode, _out = b4.git_run_command(repo, ['checkout', '-b', branch], rundir=repo)
-        assert ecode == 0
-        patch_shas: List[str] = []
-        for i in (1, 2):
-            with open(f'{repo}/file{i}.txt', 'w') as fh:
-                fh.write(f'content {i}\n')
-            ecode, _out = b4.git_run_command(repo, ['add', f'file{i}.txt'], rundir=repo)
-            assert ecode == 0
-            ecode, _out = b4.git_run_command(
-                repo, ['commit', '-m', f'patch {i}'], rundir=repo
-            )
-            assert ecode == 0
-            ecode, sha = b4.git_run_command(repo, ['rev-parse', 'HEAD'])
-            assert ecode == 0
-            patch_shas.append(sha.strip())
-
-        trk: Dict[str, Any] = {
-            'series': {
-                'identifier': self.IDENTIFIER,
-                'change-id': self.CHANGE_ID,
-                'revision': 1,
-                'status': 'accepted',
-                'subject': 'Test series',
-                'base-commit': base_sha,
-                'first-patch-commit': patch_shas[0],
-                'header-info': {},
-            },
-            'followups': [],
-            'patches': [{'header-info': {}, 'followups': []} for _ in patch_shas],
-        }
-        commit_msg = f'Test series\n\n{review.make_review_magic_json(trk)}'
-        ecode, _out = b4.git_run_command(
-            repo, ['commit', '--allow-empty', '-m', commit_msg], rundir=repo
-        )
-        assert ecode == 0
-        ecode, _out = b4.git_run_command(repo, ['checkout', 'main'], rundir=repo)
-        assert ecode == 0
-
-        conn = b4.review.tracking.init_db(self.IDENTIFIER)
-        b4.review.tracking.add_series_to_db(
-            conn,
+        create_review_branch(
+            gitdir,
             self.CHANGE_ID,
-            1,
-            'Test series',
-            'Test',
-            't@example.com',
-            None,
-            '<msg@id>',
-            2,
+            identifier=self.IDENTIFIER,
+            status='accepted',
+            num_real_commits=2,
         )
-        b4.review.tracking.update_series_status(
-            conn, self.CHANGE_ID, 'accepted', revision=1
+        seed_series(
+            self.IDENTIFIER,
+            self.CHANGE_ID,
+            status='accepted',
+            num_patches=2,
+            stamp_activity=True,
         )
-        conn.commit()
-        conn.close()
-        return repo
+        return gitdir
 
     def _db_status(self) -> str:
         conn = b4.review.tracking.get_db(self.IDENTIFIER)
@@ -5357,12 +5156,12 @@ class TestArchiveSeries:
         conn.close()
         return str(row[0])
 
-    def test_archives_branch_and_db(self, tmp_path: Any) -> None:
+    def test_archives_branch_and_db(self, gitdir: str) -> None:
         """Archiving tars up the branch contents, deletes the branch, and
         marks the series archived in the database."""
         import tarfile
 
-        repo = self._make_repo(tmp_path)
+        repo = self._make_repo(gitdir)
         branch = f'b4/review/{self.CHANGE_ID}'
         ok, detail = review.archive_series(repo, self.IDENTIFIER, self.CHANGE_ID, 1)
         assert ok, detail
@@ -5377,10 +5176,10 @@ class TestArchiveSeries:
         assert not b4.git_branch_exists(repo, branch)
         assert self._db_status() == 'archived'
 
-    def test_idempotent_when_branch_missing(self, tmp_path: Any) -> None:
+    def test_idempotent_when_branch_missing(self, gitdir: str) -> None:
         """A second archive (branch already gone) is a database-only no-op
         success, so queue delivery can never fail on a manual archive."""
-        repo = self._make_repo(tmp_path)
+        repo = self._make_repo(gitdir)
         ok, _detail = review.archive_series(repo, self.IDENTIFIER, self.CHANGE_ID, 1)
         assert ok
         ok, detail = review.archive_series(repo, self.IDENTIFIER, self.CHANGE_ID, 1)
@@ -5388,10 +5187,10 @@ class TestArchiveSeries:
         assert detail == ''
         assert self._db_status() == 'archived'
 
-    def test_refuses_checked_out_branch_without_switch(self, tmp_path: Any) -> None:
+    def test_refuses_checked_out_branch_without_switch(self, gitdir: str) -> None:
         """A non-interactive archive must never yank the checkout out from
         under the user: it refuses and leaves branch and status alone."""
-        repo = self._make_repo(tmp_path)
+        repo = self._make_repo(gitdir)
         branch = f'b4/review/{self.CHANGE_ID}'
         ecode, _out = b4.git_run_command(repo, ['checkout', branch], rundir=repo)
         assert ecode == 0
@@ -5403,9 +5202,9 @@ class TestArchiveSeries:
         assert b4.git_branch_exists(repo, branch)
         assert self._db_status() == 'accepted'
 
-    def test_allow_switch_archives_checked_out_branch(self, tmp_path: Any) -> None:
+    def test_allow_switch_archives_checked_out_branch(self, gitdir: str) -> None:
         """An interactive archive may switch away from the branch first."""
-        repo = self._make_repo(tmp_path)
+        repo = self._make_repo(gitdir)
         branch = f'b4/review/{self.CHANGE_ID}'
         ecode, _out = b4.git_run_command(repo, ['checkout', branch], rundir=repo)
         assert ecode == 0
@@ -5417,13 +5216,13 @@ class TestArchiveSeries:
         assert self._db_status() == 'archived'
 
     def test_unwritable_archive_is_reported_not_raised(
-        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+        self, gitdir: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Archiving happens after a thank-you has gone out, so an I/O
         failure must come back as (False, detail).  Raising here would be
         caught upstream and shown as a send failure, telling the maintainer
         to send a note that is already on the list."""
-        repo = self._make_repo(tmp_path)
+        repo = self._make_repo(gitdir)
         branch = f'b4/review/{self.CHANGE_ID}'
 
         def boom(*args: Any, **kwargs: Any) -> None:
@@ -5438,33 +5237,33 @@ class TestArchiveSeries:
         assert self._db_status() == 'accepted'
 
 
+def _seed_fetch_head(gitdir: str) -> Tuple[str, str]:
+    """Leave an applied one-patch series waiting in FETCH_HEAD, as the am
+    does, with HEAD and the worktree back on the base.
+
+    Returns (base, tip): the commit to build the review branch on, and the
+    one waiting in FETCH_HEAD.
+    """
+    ecode, base = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
+    assert ecode == 0
+    base = base.strip()
+    with open(os.path.join(gitdir, 'file1.txt'), 'a') as fh:
+        fh.write('applied by the series\n')
+    b4.git_run_command(gitdir, ['add', 'file1.txt'])
+    ecode, _out = b4.git_run_command(gitdir, ['commit', '-m', 'Applied patch'])
+    assert ecode == 0
+    ecode, tip = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
+    assert ecode == 0
+    tip = tip.strip()
+    with open(os.path.join(gitdir, '.git', 'FETCH_HEAD'), 'w') as fh:
+        fh.write(f'{tip}\t\tbranch\n')
+    ecode, _out = b4.git_run_command(gitdir, ['reset', '--hard', base])
+    assert ecode == 0
+    return base, tip
+
+
 class TestCreateReviewBranchCleanup:
     """A branch that cannot be finished leaves nothing behind."""
-
-    @staticmethod
-    def _seed_fetch_head(gitdir: str) -> Tuple[str, str]:
-        """Leave the applied series waiting in FETCH_HEAD, as the am would.
-
-        Returns (base, tip): the commit to build the review branch on, and
-        the one waiting in FETCH_HEAD.
-        """
-        ecode, base = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
-        assert ecode == 0
-        base = base.strip()
-
-        with open(os.path.join(gitdir, 'file1.txt'), 'a') as fh:
-            fh.write('review branch cleanup\n')
-        b4.git_run_command(gitdir, ['add', 'file1.txt'])
-        ecode, _out = b4.git_run_command(gitdir, ['commit', '-m', 'cleanup test'])
-        assert ecode == 0
-        ecode, tip = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
-        assert ecode == 0
-        tip = tip.strip()
-        with open(os.path.join(gitdir, '.git', 'FETCH_HEAD'), 'w') as fh:
-            fh.write(f'{tip}\t\tbranch\n')
-        ecode, _out = b4.git_run_command(gitdir, ['reset', '--hard', base])
-        assert ecode == 0
-        return base, tip
 
     @staticmethod
     def _create_with_unreadable_range(gitdir: str, branch: str, base: str) -> None:
@@ -5495,7 +5294,7 @@ class TestCreateReviewBranchCleanup:
         written last, so there is nothing to undo -- this pins that down."""
         ecode, _out = b4.git_run_command(gitdir, ['checkout', '-q', '-b', 'work'])
         assert ecode == 0
-        base, _tip = self._seed_fetch_head(gitdir)
+        base, _tip = _seed_fetch_head(gitdir)
 
         branch = 'b4/review/cleanup-test'
         self._create_with_unreadable_range(gitdir, branch, base)
@@ -5513,7 +5312,7 @@ class TestCreateReviewBranchCleanup:
         left sitting at the base the branch was built on does not pass for
         having stayed put.
         """
-        base, tip = self._seed_fetch_head(gitdir)
+        base, tip = _seed_fetch_head(gitdir)
         ecode, _out = b4.git_run_command(gitdir, ['checkout', '-q', '--detach', tip])
         assert ecode == 0
 
@@ -5537,26 +5336,6 @@ class TestCreateReviewBranchNoCheckout:
     """
 
     @staticmethod
-    def _seed(gitdir: str) -> Tuple[str, str]:
-        """Put an applied one-patch series in FETCH_HEAD, as the am does."""
-        ecode, base = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
-        assert ecode == 0
-        base = base.strip()
-        with open(os.path.join(gitdir, 'file1.txt'), 'a') as fh:
-            fh.write('applied by the series\n')
-        b4.git_run_command(gitdir, ['add', 'file1.txt'])
-        ecode, _out = b4.git_run_command(gitdir, ['commit', '-m', 'Applied patch'])
-        assert ecode == 0
-        ecode, tip = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
-        assert ecode == 0
-        tip = tip.strip()
-        with open(os.path.join(gitdir, '.git', 'FETCH_HEAD'), 'w') as fh:
-            fh.write(f'{tip}\t\tbranch\n')
-        ecode, _out = b4.git_run_command(gitdir, ['reset', '--hard', base])
-        assert ecode == 0
-        return base, tip
-
-    @staticmethod
     def _create(gitdir: str, branch: str, base: str) -> None:
         review.create_review_branch(
             gitdir,
@@ -5568,9 +5347,11 @@ class TestCreateReviewBranchNoCheckout:
         )
 
     def test_head_and_worktree_stay_put(self, gitdir: str) -> None:
+        """Building the branch leaves the maintainer on their own branch,
+        with the series' changes nowhere in the worktree."""
         ecode, _out = b4.git_run_command(gitdir, ['checkout', '-q', '-b', 'work'])
         assert ecode == 0
-        base, _tip = self._seed(gitdir)
+        base, _tip = _seed_fetch_head(gitdir)
 
         self._create(gitdir, 'b4/review/no-checkout', base)
 
@@ -5582,17 +5363,21 @@ class TestCreateReviewBranchNoCheckout:
             assert 'applied by the series' not in fh.read()
 
     def test_head_stays_detached(self, gitdir: str) -> None:
-        base, _tip = self._seed(gitdir)
+        """A detached HEAD stays detached, at the commit it was on."""
+        base, _tip = _seed_fetch_head(gitdir)
         ecode, _out = b4.git_run_command(gitdir, ['checkout', '-q', '--detach', base])
         assert ecode == 0
 
         self._create(gitdir, 'b4/review/no-checkout-detached', base)
 
         assert b4.git_get_current_branch(gitdir) is None
+        ecode, head = b4.git_run_command(gitdir, ['rev-parse', 'HEAD'])
+        assert ecode == 0
+        assert head.strip() == base
 
     def test_reuses_the_applied_commits_verbatim(self, gitdir: str) -> None:
         """The tracking commit sits directly on FETCH_HEAD, unrewritten."""
-        base, tip = self._seed(gitdir)
+        base, tip = _seed_fetch_head(gitdir)
         branch = 'b4/review/verbatim'
 
         self._create(gitdir, branch, base)
@@ -5626,7 +5411,7 @@ class TestCreateReviewBranchNoCheckout:
             conn, 'original-2', 2, 'v2@example.com', source='manual'
         )
         conn.close()
-        base, _tip = self._seed(gitdir)
+        base, _tip = _seed_fetch_head(gitdir)
         lser = b4.LoreSeries(2, 1)
         lser.change_id = 'original'
 
@@ -5650,7 +5435,7 @@ class TestCreateReviewBranchNoCheckout:
         """A conflict resolved by hand can leave FETCH_HEAD anywhere.  Building
         a ref on the wrong parent would misreport every patch in the series, so
         say so instead."""
-        base, _tip = self._seed(gitdir)
+        base, _tip = _seed_fetch_head(gitdir)
         # Point FETCH_HEAD at an unrelated commit that does not contain base.
         ecode, _out = b4.git_run_command(
             gitdir, ['commit', '--allow-empty', '-q', '-m', 'sideways']
@@ -5713,7 +5498,7 @@ class TestCreateReviewBranchFollowups:
 
     @pytest.mark.parametrize('cover', [True, False], ids=['cover', 'coverless'])
     def test_patch1_trailer_stays_on_patch1(self, gitdir: str, cover: bool) -> None:
-        base, _tip = TestCreateReviewBranchNoCheckout._seed(gitdir)
+        base, _tip = _seed_fetch_head(gitdir)
         branch = 'b4/review/followups'
 
         review.create_review_branch(
