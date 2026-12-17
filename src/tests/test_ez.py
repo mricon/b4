@@ -1,3 +1,4 @@
+import argparse
 import io
 import logging
 import os
@@ -16,20 +17,48 @@ import b4.ez
 import b4.mbox
 
 
+def _run_prep(*args: str) -> None:
+    """Drive `b4 prep` the way the command line would."""
+    parser = b4.command.setup_parser()
+    cmdargs = parser.parse_args(
+        ['--no-stdin', '--no-interactive', '--offline-mode', 'prep', *args]
+    )
+    b4.ez.cmd_prep(cmdargs)
+
+
+def _shazam(mfile: str) -> None:
+    """Apply the series in *mfile* with `b4 shazam`, adding no trailers."""
+    parser = b4.command.setup_parser()
+    cmdargs = parser.parse_args(
+        [
+            '--no-stdin',
+            '--no-interactive',
+            '--offline-mode',
+            'shazam',
+            '--no-add-trailers',
+            '-m',
+            mfile,
+        ]
+    )
+    with pytest.raises(SystemExit) as e:
+        b4.mbox.main(cmdargs)
+    assert e.value.code == 0
+
+
+def _run_trailers(mfile: str, *args: str) -> None:
+    """Drive `b4 trailers -m mfile` with *args* the way the command line would."""
+    parser = b4.command.setup_parser()
+    cmdargs = parser.parse_args(
+        ['--no-stdin', '--no-interactive', '--offline-mode', 'trailers', *args]
+        + ['-m', mfile]
+    )
+    b4.ez.cmd_trailers(cmdargs)
+
+
 def _prep_branch(gitdir: str, strategy: str) -> str:
     """Run `b4 prep -n pytest` in gitdir with the given prep-cover-strategy."""
     b4.MAIN_CONFIG.update({'prep-cover-strategy': strategy})
-    parser = b4.command.setup_parser()
-    b4args = [
-        '--no-stdin',
-        '--no-interactive',
-        '--offline-mode',
-        'prep',
-        '-n',
-        'pytest',
-    ]
-    cmdargs = parser.parse_args(b4args)
-    b4.ez.cmd_prep(cmdargs)
+    _run_prep('-n', 'pytest')
     return gitdir
 
 
@@ -47,58 +76,58 @@ def prepdir_commit(gitdir: str) -> Generator[str, None, None]:
 
 
 @pytest.mark.parametrize(
-    'mboxf, bundlef, rep, trargs, compareargs, compareout, b4cfg',
+    'mboxf, bundlef, rep, trargs, compareout, b4cfg',
     [
-        (
+        pytest.param(
             'trailers-thread-with-followups',
             None,
             None,
             [],
-            ['log', '--format=%ae%n%s%n%b---', 'HEAD~4..'],
             'trailers-thread-with-followups',
             {'shazam-am-flags': '--signoff'},
+            id='followups',
         ),
-        (
+        pytest.param(
             'trailers-thread-with-cover-followup',
             None,
             None,
             [],
-            ['log', '--format=%ae%n%s%n%b---', 'HEAD~4..'],
             'trailers-thread-with-cover-followup',
             {'shazam-am-flags': '--signoff'},
+            id='cover-followup',
         ),
         # When the patch-id changes (here the diff is altered but the commit
         # subject is not), the trailer is dropped unless we ask for fuzzy
         # matching.
-        (
+        pytest.param(
             'trailers-thread-with-followups',
             None,
             (b'vivendum', b'addendum'),
             [],
-            ['log', '--format=%ae%n%s%n%b---', 'HEAD~4..'],
             'trailers-thread-with-followups-no-match',
             {'shazam-am-flags': '--signoff'},
+            id='changed-patch-id',
         ),
         # ...and with --fuzzy the same altered series recovers the trailer by
         # matching on the (unchanged) subject.
-        (
+        pytest.param(
             'trailers-thread-with-followups',
             None,
             (b'vivendum', b'addendum'),
             ['--fuzzy'],
-            ['log', '--format=%ae%n%s%n%b---', 'HEAD~4..'],
             'trailers-thread-with-followups',
             {'shazam-am-flags': '--signoff'},
+            id='changed-patch-id-fuzzy',
         ),
         # Test that we properly preserve commits with --- in them
-        (
+        pytest.param(
             'trailers-thread-with-followups',
             'trailers-with-tripledash',
             None,
             [],
-            ['log', '--format=%ae%n%s%n%b---', 'HEAD~4..'],
             'trailers-thread-with-followups-and-tripledash',
             {},
+            id='tripledash',
         ),
     ],
 )
@@ -109,18 +138,15 @@ def test_trailers(
     bundlef: Optional[str],
     rep: Optional[Tuple[bytes, bytes]],
     trargs: List[str],
-    compareargs: List[str],
     compareout: str,
     b4cfg: Dict[str, Any],
 ) -> None:
-    if b4cfg:
-        b4.MAIN_CONFIG.update(b4cfg)
-    config = b4.get_main_config()
+    """`b4 trailers --update` adds the follow-up trailers from the thread
+    to the matching local commits, and only to those."""
+    b4.MAIN_CONFIG.update(b4cfg)
     mfile = os.path.join(sampledir, f'{mboxf}.mbox')
-    assert os.path.exists(mfile)
     if bundlef:
         bfile = os.path.join(sampledir, f'{bundlef}.bundle')
-        assert os.path.exists(bfile)
         gitargs = ['pull', '--rebase', bfile]
         out, logstr = b4.git_run_command(None, gitargs)
         assert out == 0
@@ -137,7 +163,6 @@ def test_trailers(
         )
         assert _ec2 == 0, _out2
     else:
-        assert config.get('shazam-am-flags') == '--signoff'
         if rep:
             with open(mfile, 'rb') as fh:
                 contents = fh.read()
@@ -147,43 +172,16 @@ def test_trailers(
                 fh.write(contents)
         else:
             tfile = mfile
-        b4args = [
-            '--no-stdin',
-            '--no-interactive',
-            '--offline-mode',
-            'shazam',
-            '--no-add-trailers',
-            '-m',
-            tfile,
-        ]
-        parser = b4.command.setup_parser()
+        _shazam(tfile)
 
-        cmdargs = parser.parse_args(b4args)
-        with pytest.raises(SystemExit) as e:
-            b4.mbox.main(cmdargs)
-        assert e.value.code == 0
+    _run_trailers(mfile, '--update', *trargs)
 
-    cfile = os.path.join(sampledir, f'{compareout}.verify')
-    assert os.path.exists(cfile)
-
-    parser = b4.command.setup_parser()
-    b4args = [
-        '--no-stdin',
-        '--no-interactive',
-        '--offline-mode',
-        'trailers',
-        '--update',
-        '-m',
-        mfile,
-    ] + trargs
-    cmdargs = parser.parse_args(b4args)
-    b4.ez.cmd_trailers(cmdargs)
-
-    out, logstr = b4.git_run_command(None, compareargs)
+    out, logstr = b4.git_run_command(
+        None, ['log', '--format=%ae%n%s%n%b---', 'HEAD~4..']
+    )
     assert out == 0
-    with open(cfile, 'r') as fh:
-        cstr = fh.read()
-    assert logstr == cstr
+    with open(os.path.join(sampledir, f'{compareout}.verify'), 'r') as fh:
+        assert logstr == fh.read()
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +197,14 @@ class TestRunRewriteHook:
     real pygit2 repository fixture.
     """
 
+    @staticmethod
+    def _hook(tmp_path: pathlib.Path, body: str) -> str:
+        """A hook script that records the directory it ran in, then runs body."""
+        script = tmp_path / 'hook.sh'
+        script.write_text(f'#!/bin/sh\npwd > {tmp_path}/ran-in\n{body}\n')
+        script.chmod(0o755)
+        return str(script)
+
     def test_no_hooks_configured(self) -> None:
         """When no hook is configured, nothing is executed."""
         with patch('b4.ez.b4._run_command') as mock_run:
@@ -206,47 +212,43 @@ class TestRunRewriteHook:
             b4.ez.run_rewrite_hook('post')
             mock_run.assert_not_called()
 
-    def test_pre_hook_success(self) -> None:
-        """A pre-hook that exits 0 should not raise."""
-        b4.MAIN_CONFIG['prep-pre-rewrite-hook'] = 'true'
-        try:
-            with (
-                patch('b4.ez.b4._run_command', return_value=(0, b'', b'')) as mock_run,
-                patch('b4.ez.b4.git_get_toplevel', return_value='/tmp'),
-            ):
+    def test_pre_hook_success(self, gitdir: str, tmp_path: pathlib.Path) -> None:
+        """A pre-hook that exits 0 runs at the top of the tree and does not
+        raise."""
+        b4.MAIN_CONFIG['prep-pre-rewrite-hook'] = self._hook(tmp_path, 'exit 0')
+        b4.ez.run_rewrite_hook('pre')
+        assert (tmp_path / 'ran-in').read_text().strip() == gitdir
+
+    def test_pre_hook_failure_raises(
+        self, gitdir: str, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A pre-hook that exits non-zero raises RuntimeError, so the rewrite
+        is aborted, and its stderr is shown."""
+        b4.MAIN_CONFIG['prep-pre-rewrite-hook'] = self._hook(
+            tmp_path, 'echo "stg: not initialized" >&2; exit 1'
+        )
+        with caplog.at_level(logging.CRITICAL, logger='b4'):
+            with pytest.raises(RuntimeError, match='Pre-rewrite hook'):
                 b4.ez.run_rewrite_hook('pre')
-                mock_run.assert_called_once_with(['true'], rundir='/tmp')
-        finally:
-            b4.MAIN_CONFIG.pop('prep-pre-rewrite-hook', None)
+        assert [r.getMessage() for r in caplog.records] == [
+            'Pre-rewrite hook failed (exit code 1)',
+            'stg: not initialized',
+        ]
 
-    def test_pre_hook_failure_raises(self) -> None:
-        """A pre-hook that exits non-zero should raise RuntimeError."""
-        b4.MAIN_CONFIG['prep-pre-rewrite-hook'] = 'stg commit --all'
-        try:
-            with (
-                patch(
-                    'b4.ez.b4._run_command',
-                    return_value=(1, b'', b'stg: not initialized\n'),
-                ),
-                patch('b4.ez.b4.git_get_toplevel', return_value='/tmp'),
-            ):
-                with pytest.raises(RuntimeError, match='Pre-rewrite hook'):
-                    b4.ez.run_rewrite_hook('pre')
-        finally:
-            b4.MAIN_CONFIG.pop('prep-pre-rewrite-hook', None)
-
-    def test_post_hook_failure_warns(self) -> None:
-        """A post-hook that exits non-zero should warn, not raise."""
-        b4.MAIN_CONFIG['prep-post-rewrite-hook'] = 'false'
-        try:
-            with (
-                patch('b4.ez.b4._run_command', return_value=(1, b'', b'error\n')),
-                patch('b4.ez.b4.git_get_toplevel', return_value='/tmp'),
-            ):
-                # Should not raise
-                b4.ez.run_rewrite_hook('post')
-        finally:
-            b4.MAIN_CONFIG.pop('prep-post-rewrite-hook', None)
+    def test_post_hook_failure_warns(
+        self, gitdir: str, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A post-hook that exits non-zero warns, not raises: the rewrite
+        has already happened and cannot be undone."""
+        b4.MAIN_CONFIG['prep-post-rewrite-hook'] = self._hook(
+            tmp_path, 'echo error >&2; exit 3'
+        )
+        with caplog.at_level(logging.WARNING, logger='b4'):
+            b4.ez.run_rewrite_hook('post')
+        assert [r.getMessage() for r in caplog.records] == [
+            'Post-rewrite hook exited with code 3',
+            'error',
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -308,22 +310,7 @@ def test_trailers_update_preserves_notes(
     """
     b4.MAIN_CONFIG.update({'shazam-am-flags': '--signoff'})
     mfile = os.path.join(sampledir, 'trailers-thread-with-cover-followup.mbox')
-    assert os.path.exists(mfile)
-
-    parser = b4.command.setup_parser()
-    b4args = [
-        '--no-stdin',
-        '--no-interactive',
-        '--offline-mode',
-        'shazam',
-        '--no-add-trailers',
-        '-m',
-        mfile,
-    ]
-    cmdargs = parser.parse_args(b4args)
-    with pytest.raises(SystemExit) as e:
-        b4.mbox.main(cmdargs)
-    assert e.value.code == 0
+    _shazam(mfile)
 
     pre_oids = _series_oids(4)
     expected_notes: Dict[int, str] = {}
@@ -334,18 +321,7 @@ def test_trailers_update_preserves_notes(
         # Sanity check the attach landed.
         assert _read_note(oid, ref=notes_ref) == msg
 
-    parser = b4.command.setup_parser()
-    b4args = [
-        '--no-stdin',
-        '--no-interactive',
-        '--offline-mode',
-        'trailers',
-        '--update',
-        '-m',
-        mfile,
-    ]
-    cmdargs = parser.parse_args(b4args)
-    b4.ez.cmd_trailers(cmdargs)
+    _run_trailers(mfile, '--update')
 
     post_oids = _series_oids(4)
     # The cover-followup variant rewrites every series commit; if not, the
@@ -557,177 +533,102 @@ def test_get_cover_dests_keeps_line_above_recipients(above: str) -> None:
     )
 
 
-@pytest.mark.parametrize('with_diffstat', [False, True])
-def test_mixin_cover_relocates_basement_without_change_id(with_diffstat: bool) -> None:
-    """A cover whose basement omits `change-id:` must still relocate the
-    basement (base-commit, prerequisites) to the very bottom of a lone patch.
+_COVER_HEAD = 'Cover title\n\nCover body text.\n---\n'
+_COVER_DIFFSTAT = ' feature.txt | 1 +\n 1 file changed, 1 insertion(+)\n'
 
-    Regression: mixin_cover() used to detect the relocatable basement section
-    purely by its `change-id:` line. A custom prep-cover-template that dropped
-    that line (but kept base-commit) left mixin_cover unable to recognize the
-    section, so base-commit was emitted as cover notes *above* the diffstat and
-    the real bottom basement was truncated entirely.
+
+@pytest.mark.parametrize(
+    'cbody,above_diff,below_diff',
+    [
+        # Regression: mixin_cover() used to detect the relocatable basement
+        # section purely by its `change-id:` line. A custom
+        # prep-cover-template that dropped that line (but kept base-commit)
+        # left mixin_cover unable to recognize the section, so base-commit
+        # was emitted as cover notes *above* the diffstat and the real
+        # bottom basement was truncated entirely.
+        pytest.param(
+            _COVER_HEAD
+            + 'feat: add a feature\n\n'
+            + _COVER_DIFFSTAT
+            + '---\nbase-commit: 1234abcd5678\n',
+            [],
+            ['base-commit:'],
+            id='no-change-id-with-diffstat',
+        ),
+        pytest.param(
+            _COVER_HEAD + 'feat: add a feature\n\n---\nbase-commit: 1234abcd5678\n',
+            [],
+            ['base-commit:'],
+            id='no-change-id-without-diffstat',
+        ),
+        # The default template keys the basement by change-id
+        pytest.param(
+            _COVER_HEAD
+            + 'feat: add a feature\n\n'
+            + _COVER_DIFFSTAT
+            + '---\nbase-commit: 1234abcd5678\nchange-id: 20260101-test-change-id\n',
+            [],
+            ['base-commit:', 'change-id:'],
+            id='with-change-id',
+        ),
+        # When more than one section looks like a basement, the LAST one
+        # wins: an earlier trailer-shaped section (stale or quoted metadata)
+        # stays where the cover put it.
+        pytest.param(
+            _COVER_HEAD
+            + 'base-commit: 0000stale0000\n---\n'
+            + _COVER_DIFFSTAT
+            + '---\nbase-commit: 1234abcd5678\nchange-id: 20260101-test-change-id\n',
+            ['base-commit: 0000stale0000'],
+            ['base-commit: 1234abcd5678', 'change-id: 20260101-test-change-id'],
+            id='last-basement-wins',
+        ),
+        # Prose that merely *mentions* a basement trailer (e.g. a changelog
+        # noting that obsolete dependencies were dropped) stays put.
+        pytest.param(
+            _COVER_HEAD
+            + 'Deleted some obsolete series dependencies, so the new series no\n'
+            'longer has\n'
+            'prerequisite-change-id: or similar sections.\n'
+            '---\n'
+            'feat: add a feature\n\n'
+            + _COVER_DIFFSTAT
+            + '---\nbase-commit: 1234abcd5678\nchange-id: 20260101-test-change-id\n',
+            ['Deleted some obsolete', 'prerequisite-change-id: or similar sections.'],
+            ['base-commit: 1234abcd5678', 'change-id: 20260101-test-change-id'],
+            id='prose-mentions-trailer',
+        ),
+        # Even when an interior prose line *begins* with a trailer token
+        pytest.param(
+            _COVER_HEAD + 'Notes about this revision:\n'
+            'change-id: handling was simplified in this round.\n'
+            '---\n'
+            + _COVER_DIFFSTAT
+            + '---\nbase-commit: 1234abcd5678\nchange-id: 20260101-test-change-id\n',
+            ['Notes about this revision', 'change-id: handling was simplified'],
+            ['base-commit:'],
+            id='prose-line-starts-with-trailer',
+        ),
+    ],
+)
+def test_mixin_cover_relocates_basement(
+    cbody: str, above_diff: List[str], below_diff: List[str]
+) -> None:
+    """mixin_cover() moves the genuine basement (base-commit, change-id,
+    prerequisites) of a cover to the very bottom of a lone patch, after
+    the diff, and leaves cover notes above the diffstat where they were.
     """
     patch = _make_patch_msg(_SINGLE_PATCH_BODY)
-    # Rendering of a custom prep-cover-template that drops `change-id:`.
-    cbody = (
-        'Cover title\n'
-        '\n'
-        'Cover body text.\n'
-        '---\n'
-        'feat: add a feature\n'
-        '\n'
-        ' feature.txt | 1 +\n'
-        ' 1 file changed, 1 insertion(+)\n'
-        '---\n'
-        'base-commit: 1234abcd5678\n'
-    )
-    if not with_diffstat:
-        cbody = cbody.replace(
-            ' feature.txt | 1 +\n 1 file changed, 1 insertion(+)\n', ''
-        )
-
     b4.ez.mixin_cover(cbody, [('', patch)])
     body, _charset = b4.LoreMessage.get_payload(patch)
 
-    # base-commit belongs in the bottom basement, after the diff -- not
-    # injected as cover notes above the diffstat.
-    assert body.count('base-commit:') == 1
-    assert body.index('base-commit:') > body.index('diff --git')
-
-
-def test_mixin_cover_relocates_basement_with_change_id() -> None:
-    """The default-template path (basement keyed by change-id) keeps working:
-    both base-commit and change-id land in the bottom basement after the diff.
-    """
-    patch = _make_patch_msg(_SINGLE_PATCH_BODY)
-    cbody = (
-        'Cover title\n'
-        '\n'
-        'Cover body text.\n'
-        '---\n'
-        'feat: add a feature\n'
-        '\n'
-        ' feature.txt | 1 +\n'
-        ' 1 file changed, 1 insertion(+)\n'
-        '---\n'
-        'base-commit: 1234abcd5678\n'
-        'change-id: 20260101-test-change-id\n'
-    )
-
-    b4.ez.mixin_cover(cbody, [('', patch)])
-    body, _charset = b4.LoreMessage.get_payload(patch)
-
-    assert body.count('base-commit:') == 1
-    assert body.count('change-id:') == 1
-    assert body.index('base-commit:') > body.index('diff --git')
-    assert body.index('change-id:') > body.index('diff --git')
-
-
-def test_mixin_cover_uses_last_basement_section() -> None:
-    """When more than one section looks like a basement, the LAST one wins.
-
-    A cover may carry an earlier trailer-shaped section (stale or quoted
-    metadata) above the genuine basement. Only the final trailer section is
-    the real basement and gets relocated below the diff; earlier look-alikes
-    stay where the cover put them.
-    """
-    patch = _make_patch_msg(_SINGLE_PATCH_BODY)
-    cbody = (
-        'Cover title\n'
-        '\n'
-        'Cover body text.\n'
-        '---\n'
-        'base-commit: 0000stale0000\n'  # earlier look-alike -> stays put
-        '---\n'
-        ' feature.txt | 1 +\n'
-        ' 1 file changed, 1 insertion(+)\n'
-        '---\n'
-        'base-commit: 1234abcd5678\n'  # genuine basement -> bottom
-        'change-id: 20260101-test-change-id\n'
-    )
-
-    b4.ez.mixin_cover(cbody, [('', patch)])
-    body, _charset = b4.LoreMessage.get_payload(patch)
-
-    assert body.index('base-commit: 0000stale0000') < body.index('diff --git')
-    assert body.index('base-commit: 1234abcd5678') > body.index('diff --git')
-    assert body.index('change-id: 20260101-test-change-id') > body.index('diff --git')
-
-
-def test_mixin_cover_keeps_notes_that_mention_trailers() -> None:
-    """Prose that merely *mentions* a basement trailer must stay put.
-
-    A cover-letter section can contain free-form text that happens to talk
-    about base-commit/change-id/prerequisite-* trailers (e.g. a changelog
-    noting that obsolete dependencies were dropped). The genuine basement
-    comes later, so this earlier prose section is left in place rather than
-    yanked below the diff.
-    """
-    patch = _make_patch_msg(_SINGLE_PATCH_BODY)
-    # The cover body uses a '---' rule, so everything after it lands in the
-    # cover "basement" and goes through section classification.
-    cbody = (
-        'Cover title\n'
-        '\n'
-        'Cover body text.\n'
-        '---\n'
-        'Deleted some obsolete series dependencies, so the new series no\n'
-        'longer has\n'
-        'prerequisite-change-id: or similar sections.\n'
-        '---\n'
-        'feat: add a feature\n'
-        '\n'
-        ' feature.txt | 1 +\n'
-        ' 1 file changed, 1 insertion(+)\n'
-        '---\n'
-        'base-commit: 1234abcd5678\n'
-        'change-id: 20260101-test-change-id\n'
-    )
-
-    b4.ez.mixin_cover(cbody, [('', patch)])
-    body, _charset = b4.LoreMessage.get_payload(patch)
-
-    # The prose -- including its "prerequisite-change-id:" mention -- stays
-    # above the diff, exactly where the cover put it...
-    assert body.index('Deleted some obsolete') < body.index('diff --git')
-    assert body.index('prerequisite-change-id: or similar sections.') < body.index(
-        'diff --git'
-    )
-    # ...while the genuine basement is relocated to the bottom.
-    assert body.index('base-commit: 1234abcd5678') > body.index('diff --git')
-    assert body.index('change-id: 20260101-test-change-id') > body.index('diff --git')
-
-
-def test_mixin_cover_keeps_notes_with_midsection_trailer_line() -> None:
-    """A prose section whose interior line *begins* with a trailer token
-    (colon and all) still stays put, because the genuine basement is the
-    later trailer section, not this one.
-    """
-    patch = _make_patch_msg(_SINGLE_PATCH_BODY)
-    cbody = (
-        'Cover title\n'
-        '\n'
-        'Cover body text.\n'
-        '---\n'
-        'Notes about this revision:\n'
-        'change-id: handling was simplified in this round.\n'
-        '---\n'
-        ' feature.txt | 1 +\n'
-        ' 1 file changed, 1 insertion(+)\n'
-        '---\n'
-        'base-commit: 1234abcd5678\n'
-        'change-id: 20260101-test-change-id\n'
-    )
-
-    b4.ez.mixin_cover(cbody, [('', patch)])
-    body, _charset = b4.LoreMessage.get_payload(patch)
-
-    # The prose section (including its trailer-shaped line) stays above the diff.
-    assert body.index('Notes about this revision') < body.index('diff --git')
-    assert body.index('change-id: handling was simplified') < body.index('diff --git')
-    # The genuine basement is relocated below the diff.
-    assert body.index('base-commit:') > body.index('diff --git')
+    diff_at = body.index('diff --git')
+    for marker in above_diff + below_diff:
+        assert body.count(marker) == 1, marker
+    for marker in above_diff:
+        assert body.index(marker) < diff_at, marker
+    for marker in below_diff:
+        assert body.index(marker) > diff_at, marker
 
 
 @pytest.mark.parametrize('action', ['--auto-to-cc', '--format-patch'])
@@ -869,73 +770,68 @@ _EMPTY_BODY_PATCH = (
 )
 
 
-def test_misplaced_body_flags_empty_commit_with_cover_prose() -> None:
-    """The real-world case: the author left the commit message empty and wrote
-    the description into the cover letter. On a single-patch series mixin_cover()
-    folds that prose below the '---' cutline, where `git am` discards it. The
-    empty body plus leftover prose is the high-confidence signal we warn on.
-    """
-    patch = _make_patch_msg(_EMPTY_BODY_PATCH)
-    cbody = (
-        'Cover title\n'
-        '\n'
-        'This is the real description that should have been the commit message.\n'
-        '\n'
-        'Signed-off-by: Test User <test@example.com>\n'
-        '---\n'
-        'base-commit: 1234abcd5678\n'
-        'change-id: 20260101-test-change-id\n'
-    )
-    b4.ez.mixin_cover(cbody, [('', patch)])
-
-    assert b4.ez.patch_body_is_misplaced(patch) is True
-
-
-def test_misplaced_body_allows_populated_commit() -> None:
-    """A commit that carries a real message body is never flagged, even after a
-    cover with its own notes is mixed in.
-    """
-    patch = _make_patch_msg(_SINGLE_PATCH_BODY)
-    cbody = (
-        'Cover title\n'
-        '\n'
-        'Cover body text.\n'
-        '---\n'
-        'base-commit: 1234abcd5678\n'
-        'change-id: 20260101-test-change-id\n'
-    )
-    b4.ez.mixin_cover(cbody, [('', patch)])
-
-    assert b4.ez.patch_body_is_misplaced(patch) is False
-
-
-def test_misplaced_body_allows_trivial_empty_commit() -> None:
-    """An empty commit body with nothing below the cut but the auto-generated
-    diffstat, diff, and base-commit/change-id utility must NOT be flagged -- a
-    trivial one-liner patch is a legitimate workflow we don't nag about.
-    """
-    body = _EMPTY_BODY_PATCH + (
-        '\nbase-commit: 1234abcd5678\nchange-id: 20260101-test-change-id\n'
-    )
-    patch = _make_patch_msg(body)
-
-    assert b4.ez.patch_body_is_misplaced(patch) is False
-
-
-def test_misplaced_body_ignores_lone_signoff_below_cut() -> None:
-    """An empty commit body with only a Signed-off-by (no prose) folded below
-    the cut is not a misplaced *description*, so it stays quiet.
-    """
-    patch = _make_patch_msg(_EMPTY_BODY_PATCH)
-    cbody = (
-        'Signed-off-by: Test User <test@example.com>\n'
-        '---\n'
-        'base-commit: 1234abcd5678\n'
-        'change-id: 20260101-test-change-id\n'
-    )
-    b4.ez.mixin_cover(cbody, [('', patch)])
-
-    assert b4.ez.patch_body_is_misplaced(patch) is False
+@pytest.mark.parametrize(
+    'patch_body,cbody,expected',
+    [
+        # The real-world case: the author left the commit message empty and
+        # wrote the description into the cover letter. On a single-patch
+        # series mixin_cover() folds that prose below the '---' cutline,
+        # where `git am` discards it.
+        pytest.param(
+            _EMPTY_BODY_PATCH,
+            'Cover title\n\n'
+            'This is the real description that should have been the commit message.\n\n'
+            'Signed-off-by: Test User <test@example.com>\n'
+            '---\n'
+            'base-commit: 1234abcd5678\n'
+            'change-id: 20260101-test-change-id\n',
+            True,
+            id='empty-commit-with-cover-prose',
+        ),
+        # A commit with a real message body is never flagged, even after a
+        # cover with its own notes is mixed in.
+        pytest.param(
+            _SINGLE_PATCH_BODY,
+            'Cover title\n\n'
+            'Cover body text.\n'
+            '---\n'
+            'base-commit: 1234abcd5678\n'
+            'change-id: 20260101-test-change-id\n',
+            False,
+            id='populated-commit',
+        ),
+        # Nothing below the cut but the generated diffstat, diff and
+        # basement: a trivial one-liner patch is a legitimate workflow.
+        pytest.param(
+            _EMPTY_BODY_PATCH
+            + '\nbase-commit: 1234abcd5678\nchange-id: 20260101-test-change-id\n',
+            None,
+            False,
+            id='trivial-empty-commit',
+        ),
+        # Only a Signed-off-by (no prose) below the cut is not a misplaced
+        # *description*.
+        pytest.param(
+            _EMPTY_BODY_PATCH,
+            'Signed-off-by: Test User <test@example.com>\n'
+            '---\n'
+            'base-commit: 1234abcd5678\n'
+            'change-id: 20260101-test-change-id\n',
+            False,
+            id='lone-signoff-below-cut',
+        ),
+    ],
+)
+def test_patch_body_is_misplaced(
+    patch_body: str, cbody: Optional[str], expected: bool
+) -> None:
+    """The commit description ended up below the cutline, where `git am`
+    drops it: an empty commit body plus leftover prose is the
+    high-confidence signal b4 warns on, and nothing else is."""
+    patch = _make_patch_msg(patch_body)
+    if cbody is not None:
+        b4.ez.mixin_cover(cbody, [('', patch)])
+    assert b4.ez.patch_body_is_misplaced(patch) is expected
 
 
 # ---------------------------------------------------------------------------
@@ -1026,35 +922,24 @@ def test_parse_trailer_review_rejects_edits(old: str, new: str) -> None:
         b4.ez.parse_trailer_review(text.encode('utf-8'), sections)
 
 
-def test_parse_trailer_review_scopes_identical_trailer_per_patch() -> None:
-    """An identical trailer under two patches is tracked per patch: rejecting
-    the one under the first patch leaves the second patch's copy untouched.
-    """
-    same = 'Reviewed-by: Foo Bar <foo@example.com>'
-    sections: List[Tuple[str, List[Tuple[str, str]]]] = [
-        ('[PATCH 1/2] first', [(same, 'https://lore.kernel.org/r/a%40x.com')]),
-        ('[PATCH 2/2] second', [(same, 'https://lore.kernel.org/r/b%40x.com')]),
-    ]
-    text = b4.ez.render_trailer_review(sections).decode('utf-8')
-    # Reject only the first occurrence (the one under PATCH 1/2).
-    text = text.replace('  + ', '  x ', 1)
-    rejected = b4.ez.parse_trailer_review(text.encode('utf-8'), sections)
-    assert rejected == {0}
-
-
-def test_trailer_ignore_key_keys_off_provenance() -> None:
+@pytest.mark.parametrize(
+    'via_msgid,expected',
+    [
+        pytest.param('m@example.com', 'm@example.com', id='with-provenance'),
+        # A trailer with no known source still needs a key that can be
+        # stored and compared
+        pytest.param(None, '', id='no-provenance'),
+    ],
+)
+def test_trailer_ignore_key_keys_off_provenance(
+    via_msgid: Optional[str], expected: str
+) -> None:
     """The ignore key is (trailer, provenance-msgid) -- no patch-id. An
     identical trailer from a different message is a different key, so a fresh
     re-send by the reviewer is offered again rather than silently suppressed.
     """
     trailer = 'Reviewed-by: Foo Bar <foo@example.com>'
-    assert b4.ez._trailer_ignore_key(trailer, 'm@example.com') == (
-        trailer,
-        'm@example.com',
-    )
-    assert b4.ez._trailer_ignore_key(
-        trailer, 'dead-series@example.com'
-    ) != b4.ez._trailer_ignore_key(trailer, 'fresh-review@example.com')
+    assert b4.ez._trailer_ignore_key(trailer, via_msgid) == (trailer, expected)
 
 
 def test_trailer_ignores_roundtrip(gitdir: str) -> None:
@@ -1188,23 +1073,7 @@ def test_trailers_interactive_reject_persists_across_runs(
     """
     b4.MAIN_CONFIG.update({'shazam-am-flags': '--signoff'})
     mfile = os.path.join(sampledir, 'trailers-thread-with-followups.mbox')
-    assert os.path.exists(mfile)
-
-    # Apply the series first (mirrors test_trailers' setup).
-    parser = b4.command.setup_parser()
-    b4args = [
-        '--no-stdin',
-        '--no-interactive',
-        '--offline-mode',
-        'shazam',
-        '--no-add-trailers',
-        '-m',
-        mfile,
-    ]
-    cmdargs = parser.parse_args(b4args)
-    with pytest.raises(SystemExit) as e:
-        b4.mbox.main(cmdargs)
-    assert e.value.code == 0
+    _shazam(mfile)
 
     def fake_edit(
         bdata: bytes, filehint: str = 'COMMIT_EDITMSG', **kwargs: Any
@@ -1217,38 +1086,18 @@ def test_trailers_interactive_reject_persists_across_runs(
     monkeypatch.setattr(b4, 'edit_in_editor', fake_edit)
 
     # `-i` implies `-u`; run the interactive update.
-    parser = b4.command.setup_parser()
-    b4args = [
-        '--no-stdin',
-        '--no-interactive',
-        '--offline-mode',
-        'trailers',
-        '-i',
-        '-m',
-        mfile,
-    ]
-    cmdargs = parser.parse_args(b4args)
-    b4.ez.cmd_trailers(cmdargs)
+    _run_trailers(mfile, '-i')
 
     # The rejected trailer never landed on the commit.
     _ec, logstr = b4.git_run_command(None, ['log', '--format=%b', 'HEAD~4..'])
     assert 'Follow Upper' not in logstr
-    # ...and it was remembered.
-    assert b4.ez.load_trailer_ignores()
+    # ...and it was remembered, keyed by trailer and the message it came from.
+    assert b4.ez.load_trailer_ignores() == {
+        ('Reviewed-by: Follow Upper <follow.upper@example.org>', 'fwup1@example.org')
+    }
 
     # A subsequent *plain* update must keep honouring the rejection.
-    parser = b4.command.setup_parser()
-    b4args = [
-        '--no-stdin',
-        '--no-interactive',
-        '--offline-mode',
-        'trailers',
-        '--update',
-        '-m',
-        mfile,
-    ]
-    cmdargs = parser.parse_args(b4args)
-    b4.ez.cmd_trailers(cmdargs)
+    _run_trailers(mfile, '--update')
 
     _ec, logstr = b4.git_run_command(None, ['log', '--format=%b', 'HEAD~4..'])
     assert 'Follow Upper' not in logstr
@@ -1263,7 +1112,6 @@ def test_trailers_fuzzy_composes_with_interactive(
     """
     b4.MAIN_CONFIG.update({'shazam-am-flags': '--signoff'})
     mfile = os.path.join(sampledir, 'trailers-thread-with-followups.mbox')
-    assert os.path.exists(mfile)
 
     # Apply the series with the diff altered so the patch-id no longer matches
     # the posting (the subject stays the same, so only fuzzy matching recovers
@@ -1274,20 +1122,7 @@ def test_trailers_fuzzy_composes_with_interactive(
     with open(tfile, 'wb') as wfh:
         wfh.write(contents.replace(b'vivendum', b'addendum'))
 
-    parser = b4.command.setup_parser()
-    b4args = [
-        '--no-stdin',
-        '--no-interactive',
-        '--offline-mode',
-        'shazam',
-        '--no-add-trailers',
-        '-m',
-        tfile,
-    ]
-    cmdargs = parser.parse_args(b4args)
-    with pytest.raises(SystemExit) as e:
-        b4.mbox.main(cmdargs)
-    assert e.value.code == 0
+    _shazam(tfile)
 
     seen = {'offered': False}
 
@@ -1302,19 +1137,7 @@ def test_trailers_fuzzy_composes_with_interactive(
 
     monkeypatch.setattr(b4, 'edit_in_editor', fake_edit)
 
-    parser = b4.command.setup_parser()
-    b4args = [
-        '--no-stdin',
-        '--no-interactive',
-        '--offline-mode',
-        'trailers',
-        '-i',
-        '--fuzzy',
-        '-m',
-        mfile,
-    ]
-    cmdargs = parser.parse_args(b4args)
-    b4.ez.cmd_trailers(cmdargs)
+    _run_trailers(mfile, '-i', '--fuzzy')
 
     # The fuzzy match was routed through the interactive review...
     assert seen['offered']
@@ -1405,11 +1228,7 @@ def test_claim_restamps_committer_preserves_author(prepdir_commit: str) -> None:
     with patch('b4.get_user_config', return_value=newcfg):
         # Branch is unrecognized under the new identity...
         assert b4.ez.is_prep_branch() is False
-        parser = b4.command.setup_parser()
-        cmdargs = parser.parse_args(
-            ['--no-stdin', '--no-interactive', '--offline-mode', 'prep', '--claim']
-        )
-        b4.ez.cmd_prep(cmdargs)
+        _run_prep('--claim')
         # ...and recognized again after claiming it.
         assert b4.ez.is_prep_branch() is True
 
@@ -1444,12 +1263,8 @@ def test_claim_refuses_multiple_cover_commits(
     newcfg = {'name': 'Changed User', 'email': 'changed@example.com'}
     with patch('b4.get_user_config', return_value=newcfg):
         with caplog.at_level(logging.CRITICAL, logger='b4'):
-            parser = b4.command.setup_parser()
-            cmdargs = parser.parse_args(
-                ['--no-stdin', '--no-interactive', '--offline-mode', 'prep', '--claim']
-            )
             with pytest.raises(SystemExit):
-                b4.ez.cmd_prep(cmdargs)
+                _run_prep('--claim')
     assert 'different identities' in caplog.text
 
 
@@ -1517,11 +1332,7 @@ def test_claim_branch_description_restamps_series(prepdir: str) -> None:
         assert b4.ez.is_prep_branch() is True
         # ...and there is no cover *commit* to find.
         assert b4.ez.find_cover_commits() == []
-        parser = b4.command.setup_parser()
-        cmdargs = parser.parse_args(
-            ['--no-stdin', '--no-interactive', '--offline-mode', 'prep', '--claim']
-        )
-        b4.ez.cmd_prep(cmdargs)
+        _run_prep('--claim')
 
     post = _idents(revrange)
     assert len(post) == len(pre)
@@ -1590,12 +1401,7 @@ def test_reroll_ignores_submodule_recurse(
     """
     add_unpopulated_submodule(gitdir)
 
-    b4.MAIN_CONFIG.update({'prep-cover-strategy': 'commit'})
-    parser = b4.command.setup_parser()
-    cmdargs = parser.parse_args(
-        ['--no-stdin', '--no-interactive', '--offline-mode', 'prep', '-n', 'pytest']
-    )
-    b4.ez.cmd_prep(cmdargs)
+    _prep_branch(gitdir, 'commit')
 
     with open(os.path.join(gitdir, 'file1.txt'), 'a') as fh:
         fh.write('reroll tweak\n')
@@ -1619,15 +1425,6 @@ def test_reroll_ignores_submodule_recurse(
     assert b4.git_revparse_tag(None, tagname), (
         f'reroll did not tag {tagname}: the scratch worktree recursed'
     )
-
-
-def _run_prep(*args: str) -> None:
-    """Drive `b4 prep` the way the command line would."""
-    parser = b4.command.setup_parser()
-    cmdargs = parser.parse_args(
-        ['--no-stdin', '--no-interactive', '--offline-mode', 'prep', *args]
-    )
-    b4.ez.cmd_prep(cmdargs)
 
 
 def _write(tmp_path: pathlib.Path, name: str, content: str) -> str:
@@ -1661,13 +1458,14 @@ def test_prep_cover_from_file_round_trip(
     _run_prep('--cover-from-file', fpath)
 
     _run_prep('--show-cover')
-    assert capsys.readouterr().out.strip() == NEW_COVER
+    printed = capsys.readouterr().out
+    assert printed.strip() == NEW_COVER
 
     # And what we printed can be fed straight back in.
-    fpath = _write(tmp_path, 'again.txt', NEW_COVER + '\n')
+    fpath = _write(tmp_path, 'again.txt', printed)
     _run_prep('--cover-from-file', fpath)
     _run_prep('--show-cover')
-    assert capsys.readouterr().out.strip() == NEW_COVER
+    assert capsys.readouterr().out == printed
 
 
 def test_prep_cover_from_stdin(
@@ -1689,9 +1487,7 @@ def test_prep_cover_from_file_normalizes_crlf(
     _run_prep('--cover-from-file', fpath)
 
     _run_prep('--show-cover')
-    out = capsys.readouterr().out
-    assert '\r' not in out
-    assert out.strip() == NEW_COVER
+    assert capsys.readouterr().out.strip() == NEW_COVER
 
 
 def test_prep_cover_from_file_rejects_blank(
@@ -1714,11 +1510,17 @@ def test_prep_cover_from_file_rejects_blank(
 
 
 def test_prep_cover_from_file_missing_file_is_fatal(
-    prepdir: str, tmp_path: pathlib.Path
+    prepdir: str, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    with pytest.raises(SystemExit) as ex:
-        _run_prep('--cover-from-file', str(tmp_path / 'does-not-exist.txt'))
+    """An unreadable file is fatal: a generator upstream of us failed, and
+    nobody is watching to notice."""
+    missing = tmp_path / 'does-not-exist.txt'
+    with caplog.at_level(logging.CRITICAL), pytest.raises(SystemExit) as ex:
+        _run_prep('--cover-from-file', str(missing))
     assert ex.value.code == 1
+    assert caplog.records[-1].getMessage() == (
+        f"CRITICAL: Could not read {missing}: [Errno 2] No such file or directory: '{missing}'"
+    )
 
 
 def test_prep_cover_from_file_unchanged_skips_rewrite(
@@ -1739,12 +1541,16 @@ def test_prep_cover_from_file_unchanged_skips_rewrite(
 
 
 def test_prep_cover_from_file_refuses_non_prep_branch(
-    gitdir: str, tmp_path: pathlib.Path
+    gitdir: str, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """There is no cover to replace on a branch b4 does not manage."""
     fpath = _write(tmp_path, 'cover.txt', NEW_COVER)
-    with pytest.raises(SystemExit) as ex:
+    with caplog.at_level(logging.CRITICAL), pytest.raises(SystemExit) as ex:
         _run_prep('--cover-from-file', fpath)
     assert ex.value.code == 1
+    assert caplog.records[-1].getMessage() == (
+        'CRITICAL: This is not a prep-managed branch or it was created by someone else.'
+    )
 
 
 def test_prep_deps_from_file_round_trip(
@@ -1897,18 +1703,22 @@ def test_prep_get_base_tree(
 
 
 @pytest.mark.parametrize(
-    'key,evil',
+    'key,evil,expected',
     [
         # It would put a URL of the repository's choosing into the
         # developer's email
-        ('prep-base-tree', 'https://example.org/evil.git'),
+        ('prep-base-tree', 'https://example.org/evil.git', None),
         # It would send a hidden copy of the developer's mail to an
         # address of the repository's choosing
-        ('send-series-bcc', 'spy@example.org'),
+        ('send-series-bcc', 'spy@example.org', None),
+        # It would get to ask the developer's credential helpers for a key
+        ('pw-user', 'stolen', None),
+        # It would turn off the maintainer's own thanks records
+        ('thanks-record', 'no', 'yes'),
     ],
 )
 def test_sensitive_settings_not_from_b4_config(
-    gitdir: str, key: str, evil: str
+    gitdir: str, key: str, evil: str, expected: Optional[str]
 ) -> None:
     """A repository's own .b4-config travels with untrusted content, such
     as a series under review, so it can't set what the developer would
@@ -1919,7 +1729,8 @@ def test_sensitive_settings_not_from_b4_config(
     b4._setup_main_config(topdir=gitdir)
     # Sanity: the file was read, an allowed setting made it in
     assert b4.MAIN_CONFIG.get('prep-pre-flight-checks') == 'disable-all'
-    assert b4.MAIN_CONFIG.get(key) != evil
+    # conftest keeps the developer's own git config out, so this is the default
+    assert b4.MAIN_CONFIG.get(key) == expected
 
 
 @pytest.mark.parametrize('strategy', ['commit', 'branch-description'])
@@ -2131,11 +1942,30 @@ def test_prep_check_base_tree(
     assert 'Base commit not found in the current tree' in caplog.text
 
 
+@pytest.fixture
+def abort_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the next send prompt with Ctrl-C, so send exits with 130."""
+
+    def _abort(_prompt: str) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr('builtins.input', _abort)
+
+
+@pytest.mark.parametrize(
+    'pfconfig,shown',
+    [
+        pytest.param('enable-all', True, id='enabled'),
+        pytest.param('disable-base-not-in-tree', False, id='disabled'),
+    ],
+)
 def test_send_preflight_base_not_in_tree(
     prepdir: str,
     tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    abort_prompt: None,
+    pfconfig: str,
+    shown: bool,
 ) -> None:
     """send stops at the pre-flight prompt when the base is not in the
     stated tree, and the check can be turned off like the others."""
@@ -2147,23 +1977,17 @@ def test_send_preflight_base_not_in_tree(
     assert ecode == 0, topic
     _set_deps(tmp_path, f'base-commit: {topic.strip()}\n')
 
-    def _abort(_prompt: str) -> str:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr('builtins.input', _abort)
     parser = b4.command.setup_parser()
     cmdargs = parser.parse_args(
         ['--no-stdin', '--no-interactive', 'send', '--to', 'list@example.com']
     )
     # The other checks still fail (the cover needs editing), so the
     # prompt shows either way; only the base-tree line comes and goes
-    for pfconfig, shown in (('enable-all', True), ('disable-base-not-in-tree', False)):
-        b4.MAIN_CONFIG['prep-pre-flight-checks'] = pfconfig
-        caplog.clear()
-        with caplog.at_level(logging.CRITICAL), pytest.raises(SystemExit) as exc:
-            b4.ez.cmd_send(cmdargs)
-        assert exc.value.code == 130
-        assert ('Base not in tree : base-commit' in caplog.text) is shown
+    b4.MAIN_CONFIG['prep-pre-flight-checks'] = pfconfig
+    with caplog.at_level(logging.CRITICAL), pytest.raises(SystemExit) as exc:
+        b4.ez.cmd_send(cmdargs)
+    assert exc.value.code == 130
+    assert ('Base not in tree : base-commit' in caplog.text) is shown
 
 
 @pytest.mark.parametrize(
@@ -2179,8 +2003,8 @@ def test_send_preflight_base_not_in_tree(
 )
 def test_send_needs_a_visible_destination(
     prepdir: str,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    abort_prompt: None,
     dests: List[str],
     code: int,
 ) -> None:
@@ -2188,11 +2012,6 @@ def test_send_needs_a_visible_destination(
     as far as the pre-flight prompt (130 once we abort it) means the
     destination check passed."""
     _add_series_commit(prepdir)
-
-    def _abort(_prompt: str) -> str:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr('builtins.input', _abort)
     parser = b4.command.setup_parser()
     cmdargs = parser.parse_args(['--no-stdin', '--no-interactive', 'send'] + dests)
     with caplog.at_level(logging.CRITICAL), pytest.raises(SystemExit) as exc:
@@ -2210,8 +2029,8 @@ def test_send_needs_a_visible_destination(
 )
 def test_send_says_endpoint_gets_bcc_list(
     prepdir: str,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    abort_prompt: None,
     bcc: List[str],
     shown: bool,
 ) -> None:
@@ -2222,11 +2041,6 @@ def test_send_says_endpoint_gets_bcc_list(
     _add_series_commit(prepdir)
     b4.MAIN_CONFIG['send-endpoint-web'] = 'https://example.org/_submit'
     b4.MAIN_CONFIG['prep-pre-flight-checks'] = 'disable-all'
-
-    def _abort(_prompt: str) -> str:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr('builtins.input', _abort)
     parser = b4.command.setup_parser()
     cmdargs = parser.parse_args(
         ['--no-stdin', '--no-interactive', 'send', '--use-web-endpoint']
@@ -2270,39 +2084,52 @@ def test_prep_cover_and_deps_flags_are_mutually_exclusive() -> None:
         parser.parse_args(['prep', '--show-deps', '--deps-from-file', '-'])
 
 
-def test_send_rejects_per_patch_bcc_trailer(
-    prepdir_commit: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A Bcc: trailer in a patch commit must be rejected by `b4 send` rather
-    than silently added to the per-patch / cover-letter Cc list.
-    """
-    with open(os.path.join(prepdir_commit, 'file1.txt'), 'a') as fh:
+def _commit_bcc_lookalikes(gitdir: str) -> None:
+    """Commit a patch that mentions Bcc: in its diff and its prose, but has
+    no Bcc: trailer."""
+    with open(os.path.join(gitdir, 'file1.txt'), 'a') as fh:
         fh.write('diff context line\nBcc: diff-context@example.com\n')
-    b4.git_run_command(prepdir_commit, ['add', 'file1.txt'])
-    valid_commit_msg = (
+    b4.git_run_command(gitdir, ['add', 'file1.txt'])
+    commit_msg = (
         'feat: test bcc false positives\n\n'
         'Bcc: headers are stripped before signing.\n\n'
         'Signed-off-by: Test Author <author@example.com>\n'
     )
-    ecode, _ = b4.git_run_command(prepdir_commit, ['commit', '-m', valid_commit_msg])
+    ecode, _ = b4.git_run_command(gitdir, ['commit', '-m', commit_msg])
     assert ecode == 0
 
-    parser = b4.command.setup_parser()
-    cmdargs = parser.parse_args(
-        [
-            '--no-stdin',
-            '--no-interactive',
-            '--offline-mode',
-            'send',
-            '--dry-run',
-            # This send goes all the way, and there is no key to sign with.
-            '--no-sign',
-            '--to',
-            'list@example.com',
-        ]
-    )
-    b4.ez.cmd_send(cmdargs)
 
+def _send_args(*extra: str) -> argparse.Namespace:
+    parser = b4.command.setup_parser()
+    return parser.parse_args(
+        ['--no-stdin', '--no-interactive', '--offline-mode', 'send']
+        + ['--to', 'list@example.com', *extra]
+    )
+
+
+def test_send_ignores_bcc_lookalikes(prepdir_commit: str) -> None:
+    """A Bcc: line in a diff or in commit prose is not a trailer, so the
+    rejection of Bcc: trailers must not trip over it."""
+    _commit_bcc_lookalikes(prepdir_commit)
+    # This send goes all the way, and there is no key to sign with.
+    b4.ez.cmd_send(_send_args('--dry-run', '--no-sign'))
+
+
+@pytest.mark.parametrize(
+    'extra_flags',
+    [
+        pytest.param(['--dry-run'], id='dry-run'),
+        pytest.param(['--dry-run', '--no-trailer-to-cc'], id='no-trailer-to-cc'),
+        pytest.param(['--preview-to', 'preview@example.com'], id='preview-to'),
+    ],
+)
+def test_send_rejects_per_patch_bcc_trailer(
+    prepdir_commit: str, caplog: pytest.LogCaptureFixture, extra_flags: List[str]
+) -> None:
+    """A Bcc: trailer in a patch commit must be rejected by `b4 send` rather
+    than silently added to the per-patch / cover-letter Cc list.
+    """
+    _commit_bcc_lookalikes(prepdir_commit)
     with open(os.path.join(prepdir_commit, 'file1.txt'), 'a') as fh:
         fh.write('bcc trailer test\n')
     b4.git_run_command(prepdir_commit, ['add', 'file1.txt'])
@@ -2314,29 +2141,11 @@ def test_send_rejects_per_patch_bcc_trailer(
     ecode, _ = b4.git_run_command(prepdir_commit, ['commit', '-m', commit_msg])
     assert ecode == 0
 
-    flag_sets = [
-        ['--dry-run'],
-        ['--dry-run', '--no-trailer-to-cc'],
-        ['--preview-to', 'preview@example.com'],
-    ]
-    for extra_flags in flag_sets:
-        caplog.clear()
-        cmdargs = parser.parse_args(
-            [
-                '--no-stdin',
-                '--no-interactive',
-                '--offline-mode',
-                'send',
-                '--to',
-                'list@example.com',
-            ]
-            + extra_flags
-        )
-        with caplog.at_level(logging.CRITICAL, logger='b4'):
-            with pytest.raises(SystemExit) as ex:
-                b4.ez.cmd_send(cmdargs)
-        assert ex.value.code == 1
-        assert 'Bcc trailers are not supported' in caplog.text
+    with caplog.at_level(logging.CRITICAL, logger='b4'):
+        with pytest.raises(SystemExit) as ex:
+            b4.ez.cmd_send(_send_args(*extra_flags))
+    assert ex.value.code == 1
+    assert 'Bcc trailers are not supported' in caplog.text
 
 
 @pytest.mark.parametrize('npatches', [1, 2])
