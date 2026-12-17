@@ -4530,42 +4530,21 @@ def _build_review_email(
         body = attribution + sep + reply_body
     else:
         # Trailer-only reply: quote the first paragraph of the original
+        quote_src = cover_text
         if patch_meta is not None and commit_sha and topdir:
             ecode, commit_msg = b4.git_run_command(
                 topdir, ['show', '--format=%B', '--no-patch', commit_sha, '--']
             )
             if ecode == 0 and commit_msg.strip():
                 # Strip the subject line (already in Subject: Re: header)
-                cm_body = '\n'.join(_strip_subject(commit_msg))
-                body = (
-                    attribution
-                    + '\n'
-                    + b4.make_quote(cm_body)
-                    + '\n\n'
-                    + '\n'.join(trailers)
-                    if cm_body
-                    else attribution
-                    + '\n'
-                    + b4.make_quote(cover_text)
-                    + '\n\n'
-                    + '\n'.join(trailers)
-                )
-            else:
-                body = (
-                    attribution
-                    + '\n'
-                    + b4.make_quote(cover_text)
-                    + '\n\n'
-                    + '\n'.join(trailers)
-                )
+                quote_src = '\n'.join(_strip_subject(commit_msg)) or cover_text
+        quote = b4.make_quote(quote_src).rstrip()
+        # With no prose to quote, make_quote() gives '' or a bare '>'
+        if quote.strip('> \n'):
+            body = attribution + '\n' + quote
         else:
-            body = (
-                attribution
-                + '\n'
-                + b4.make_quote(cover_text)
-                + '\n\n'
-                + '\n'.join(trailers)
-            )
+            body = attribution
+        body += '\n\n' + '\n'.join(trailers)
 
     # Ensure all trailers appear in the body.  Skip this for the verbatim
     # reply path: the maintainer's buffer already carries the trailers

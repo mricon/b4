@@ -1579,12 +1579,18 @@ class TestReviewReplyTemplate:
         land inside ${reply}."""
         tpt = self._template(tmp_path, 'Hi ${firstname},\n\n${reply}\n\nCheers,\n')
         rev = {'trailers': ['Reviewed-by: Me <me@example.com>']}
-        body = self._body(rev, tpt)
-        assert body.startswith('Hi Jane,')
-        assert 'wrote:' in body
-        assert 'Reviewed-by: Me <me@example.com>' in body
-        assert body.index('Hi Jane,') < body.index('wrote:')
-        assert body.index('Reviewed-by:') < body.index('Cheers,')
+        assert self._body(rev, tpt) == (
+            'Hi Jane,\n'
+            '\n'
+            'On Mon, 01 Jan 2024 00:00:00 +0000, Jane Developer <jane@example.com> wrote:\n'
+            '\n'
+            'Reviewed-by: Me <me@example.com>\n'
+            '\n'
+            'Cheers,\n'
+            '\n'
+            '-- \n'
+            'sig'
+        )
 
 
 @requires_textual
@@ -2016,12 +2022,33 @@ class TestBuildReviewEmail:
         assert msg is not None
         assert msg['From'] == 'Reviewer <reviewer@example.com>'
 
-    def test_body_contains_trailers(self) -> None:
-        msg = self._build()
-        assert msg is not None
-        payload = msg.get_payload(decode=True)
-        assert isinstance(payload, bytes)
-        assert 'Reviewed-by: Test <test@example.com>' in payload.decode()
+    @pytest.mark.parametrize(
+        'cover_text,quote',
+        [
+            pytest.param(
+                'Hi all,\n\nThis adds foo.\n', '> This adds foo.\n', id='prose'
+            ),
+            pytest.param(
+                'Signed-off-by: Author <author@example.com>\n', '', id='only-trailers'
+            ),
+            pytest.param('', '', id='empty'),
+        ],
+    )
+    def test_trailer_only_body(self, cover_text: str, quote: str) -> None:
+        """A trailer-only reply quotes the start of the original below the
+        attribution.  With no prose to quote, the trailers follow the
+        attribution after one blank line instead of an empty quote."""
+        msg = review._build_review_email(
+            _review_series(), None, self._make_review(), cover_text, '', None
+        )
+        assert _email_body(msg) == (
+            'On Mon, 01 Jan 2024 00:00:00 +0000, Author <author@example.com> wrote:\n'
+            f'{quote}\n'
+            'Reviewed-by: Test <test@example.com>\n'
+            '\n'
+            '-- \n'
+            'sig'
+        )
 
     def test_explicit_reply_text_used(self) -> None:
         rev = self._make_review(reply='This is my explicit reply.')
